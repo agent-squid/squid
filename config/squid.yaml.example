@@ -12,6 +12,7 @@ server:
   # is always included.
   # /tmp/squid is substituted with /tmp/<your-username>/squid by start.sh on first run.
   localfile_roots:
+    - "~/"
     - "~/.squid"
     - "/tmp/squid"
 
@@ -57,8 +58,8 @@ routes:
   global_concurrency: 32
 
 worktree:
-  # Per-turn code-root isolation. Opt in with enabled: true; otherwise use direct writes.
-  enabled: false
+  # Per-turn code-root isolation. Set enabled: false to write directly to code roots.
+  enabled: true
   # Symlink allowlisted Git-ignored dependency/cache directories such as
   # .venv/node_modules into turn worktrees so local tools do not need
   # reinstalling there.

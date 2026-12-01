@@ -1000,7 +1000,7 @@ def _safe_document_preview_request(request: Request, *, render: bool, path: Path
 def _localfile_roots_from(config: dict) -> list[Path]:
     configured = [
         Path(root).expanduser().resolve()
-        for root in ((config.get("server") or {}).get("localfile_roots") or [])
+        for root in ((config.get("server") or {}).get("localfile_roots", ["~/"]) or [])
     ]
     # Squid's own state is intentionally visible to its single-user web UI.
     squid_state = _USER_CONFIG.parent.resolve()
