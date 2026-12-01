@@ -18,6 +18,9 @@ test('offline cold launch runs Squid and reconnects without losing the draft', a
   let mismatchedShell = false;
   let sessionExpired = false;
   let recoveryChecks = 0;
+  let updatedShell = false;
+  let releaseInstall;
+  const installGate = new Promise(resolve => { releaseInstall = resolve; });
 
   // Fail requests at the origin so the page and the service worker see the
   // same outage.
@@ -47,7 +50,14 @@ test('offline cold launch runs Squid and reconnects without losing the draft', a
     const contentType = contentTypes[extname(filename)];
     if (contentType) {
       try {
-        const data = await readFile(resolve(uiDir, '.' + filename));
+        let data = await readFile(resolve(uiDir, '.' + filename));
+        if (updatedShell && pathname === '/sw.js') {
+          data = data.toString().replace(/squid-pwa-v[^']+/, 'squid-pwa-vrefresh-test');
+        }
+        if (updatedShell && contentType === 'text/html') {
+          if (pathname === '/index.html') await installGate;
+          data = data.toString().replace('<body', '<body data-updated-shell="true"');
+        }
         if (contentType === 'text/html') {
           // Optional CDN assets should not affect this local outage test.
           response.setHeader('Content-Security-Policy', "script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'");
@@ -90,6 +100,8 @@ test('offline cold launch runs Squid and reconnects without losing the draft', a
     // Wait for the initial worker claim, then control the test's reloads.
     await page.addInitScript(() => {
       if (!navigator.serviceWorker.controller) sessionStorage.setItem('squid_skip_sw_reload', '1');
+      const launches = Number(sessionStorage.getItem('testLaunches') || 0);
+      sessionStorage.setItem('testLaunches', String(launches + 1));
     });
     await page.goto(origin, { waitUntil: 'domcontentloaded' });
     await page.waitForFunction(() => !!navigator.serviceWorker.controller);
@@ -119,12 +131,25 @@ test('offline cold launch runs Squid and reconnects without losing the draft', a
     await expect(banner).toBeHidden();
     await expect(input).toHaveValue('offline draft');
 
+    updatedShell = true;
+    const countLaunches = () => page.evaluate(() => Number(sessionStorage.getItem('testLaunches')));
+    const launchesBeforeRefresh = await countLaunches();
+    await page.locator('#hamburger-btn').click();
+    await page.locator('#hmenu-refresh').click();
+    await page.waitForFunction(async () => !!(await navigator.serviceWorker.getRegistration()).installing);
+    expect(await countLaunches()).toBe(launchesBeforeRefresh);
+    releaseInstall();
+    await expect(page.locator('body')).toHaveAttribute('data-updated-shell', 'true');
+    await expect(input).toHaveValue('offline draft');
+    expect(await countLaunches()).toBe(launchesBeforeRefresh + 1);
+
     sessionExpired = true;
     // An installed app can be resumed with its old dashboard still open.
     await page.evaluate(() => window.dispatchEvent(new Event('pageshow')));
     await expect(page).toHaveURL(origin + '/instance/pair');
     await expect(page.getByRole('heading', { name: 'Pair Squid browser' })).toBeVisible();
   } finally {
+    releaseInstall();
     const closed = new Promise(done => server.close(done));
     server.closeAllConnections();
     await closed;

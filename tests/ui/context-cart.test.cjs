@@ -82,10 +82,10 @@ test('staged files clear across trees and stay cleared on return', () => {
   assert.equal(cart.getAttachedFiles('work').length, 0);
 });
 
-test('automatic lookback only offers responses from the destination topic', () => {
+test('automatic lookback uses the last visible replies across routes', () => {
   const cart = setup();
-  assert.equal(cart._activeLookbackItems('work.first', true, 8).map(item => item.id).join(','), '2');
-  assert.equal(cart._activeLookbackItems('other', true, 8).map(item => item.id).join(','), '1');
+  assert.deepEqual(Array.from(cart._activeLookbackItems('work.first', true, 2), item => item.id), [2, 3]);
+  assert.deepEqual(Array.from(cart._activeLookbackItems('other', true, 1), item => item.id), [3]);
 });
 
 test('switching trees in another tab preserves staged files', () => {
@@ -99,29 +99,48 @@ test('switching trees in another tab preserves staged files', () => {
   assert.equal(secondTab.getAttachedFiles('other')[0].path, '/other.txt');
 });
 
-test('fresh sends send only lookback exclusions, leaving the window to the server', () => {
+test('fresh sends bypass server lookback even when the browser window is cleared', async () => {
   const cart = setup();
   const start = source.indexOf('  const lookbackKey =');
   const end = source.indexOf('  if (updateComposerRoute)', start);
-  const payloadStart = source.indexOf('  const chatPayload =', end);
+  const preparationStart = source.indexOf('  // Reloads remove the previous transcript', end);
+  const preparationEnd = source.indexOf('  const sendTime', preparationStart);
+  const payloadStart = source.indexOf('  const chatPayload =', preparationEnd);
   const payloadEnd = source.indexOf('  async function approveProvider', payloadStart);
   assert.ok(start >= 0 && end > start && payloadStart > end && payloadEnd > payloadStart);
   vm.runInContext(`
-    function makePayload(opts) {
+    let firstHistoryPage = null;
+    let firstHistoryPageFailed = false;
+    let historyGeneration = 0;
+    async function makePayload(opts) {
       const topic = 'work.first', agent = 'echo', adhoc = true, lookback = 3;
       const nativeShell = false, message = 'hello', source = 'human', flowRoute = null;
-      const _includeTopicMemory = false, _contextIds = [], _attachedFiles = [];
+      const _includeTopicMemory = false, _attachedFiles = [];
       ${source.slice(start, end)}
+      ${source.slice(preparationStart, preparationEnd)}
+      const _contextIds = opts.retryContext?.pins ?? lookbackIds;
       ${source.slice(payloadStart, payloadEnd)}
       return chatPayload;
     }
   `, cart);
   cart._setLookbackSelected('work.first', 3, 'echo', 2, false);
-  const payload = cart.makePayload({});
+  const payload = await cart.makePayload({});
   assert.equal(payload.lookback, 3);
-  assert.equal(payload.lookback_excluded_ids.join(','), '2');
-  assert.equal(payload.lookback_via_pins, undefined);
-  assert.equal(cart.makePayload({ retryContext: {} }).lookback_via_pins, true);
+  assert.equal(payload.pinned_ids.join(','), '1,3');
+  assert.equal(payload.lookback_via_pins, true);
+  assert.equal((await cart.makePayload({ retryContext: { pins: [9] } })).pinned_ids.join(','), '9');
+  vm.runInContext('firstHistoryPage = new Promise(resolve => { globalThis.finishHistory = resolve; })', cart);
+  const navigating = cart.makePayload({});
+  vm.runInContext('historyGeneration++; firstHistoryPage = null; finishHistory();', cart);
+  const afterNavigation = await navigating;
+  assert.equal(afterNavigation.lookback_via_pins, true);
+  assert.equal(afterNavigation.pinned_ids, undefined);
+  vm.runInContext('firstHistoryPageFailed = true', cart);
+  const fallback = await cart.makePayload({});
+  assert.equal(fallback.lookback_via_pins, undefined);
+  assert.deepEqual(Array.from(fallback.lookback_excluded_ids), [2]);
+  assert.equal(fallback.pinned_ids, undefined);
+
 
   cart._currentContextTarget = () => ({ topic: 'work.first', adhoc: true, lookback: 3, routeAgent: 'echo' });
   cart.pinPanel = { classList: { contains: () => false } };
@@ -132,8 +151,8 @@ test('fresh sends send only lookback exclusions, leaving the window to the serve
   const clearEnd = source.indexOf('function getInjectedInto()', clearStart);
   vm.runInContext(source.slice(clearStart, clearEnd), cart);
   cart.clearPinnedItems();
-  assert.equal(cart.makePayload({}).lookback_via_pins, true);
-  assert.equal(cart.makePayload({}).lookback_excluded_ids, undefined);
+  assert.equal((await cart.makePayload({})).lookback_via_pins, true);
+  assert.equal((await cart.makePayload({})).pinned_ids, undefined);
 });
 
 test('a rendered lookback deselection survives candidate changes', () => {
@@ -178,9 +197,9 @@ test('successful sign-in retry consumes the original staged attachment', async (
   const retryStart = source.indexOf('retryContext: {') + 'retryContext: '.length;
   const retryEnd = source.indexOf('\n    }));', retryStart);
   const retryContext = vm.runInContext(
-    '((_attachedFiles, _contextIds, lookbackViaPins, lookbackExcludedIds, _includeTopicMemory) => ('
+    '((_attachedFiles, _contextIds, serverLookbackExclusions, selectedLookbackItems, _includeTopicMemory) => ('
       + source.slice(retryStart, retryEnd).trim().replace(/,$/, '') + '))', cart,
-  )(stagedFiles, [], false, [], false);
+  )(stagedFiles, [], null, [], false);
 
   Object.assign(cart, {
     topic: target.topic, _effectiveAgent: target.agent, adhoc: false,
@@ -202,7 +221,7 @@ test('send preparation skips pins that start sending during file validation', as
   let finishValidation;
   Object.assign(cart, {
     topic: target.topic, _effectiveAgent: target.agent, adhoc: false, nativeShell: false,
-    opts: {}, stagedFiles: [], selectedPins: [{ id: 1 }], lookbackSelection: null, shellLookbackIds: [],
+    opts: {}, stagedFiles: [], selectedPins: [{ id: 1 }], lookbackIds: [], lookbackWindowIds: new Set(), serverLookbackExclusions: null,
     _topicMemoryStateForSend: async () => ({ selected: false }),
   });
   const start = source.indexOf('  const availability = opts.retryContext');
@@ -347,6 +366,16 @@ test('badge prioritizes ready items and excludes locked items', () => {
   assert.match(cart.pinBtn.title, /1 available to select/);
   cart.setAttachedFiles([{ path: '/missing.txt', unavailable: true }], target.topic);
   cart.updatePinCount();
+  assert.equal(cart.pinCountEl.textContent, '');
+
+  const adhocTarget = { ...target, adhoc: true, lookback: 0 };
+  cart._currentContextTarget = () => adhocTarget;
+  cart.setPinnedItems([]);
+  const settleLookback = cart.trackPendingCartContext(adhocTarget, [9], null, [
+    { id: 9, topic: 'other', agent: 'echo', content: 'Search reply' },
+  ]);
+  assert.match(cart.pinBtn.title, /1 sending/);
+  settleLookback();
   assert.equal(cart.pinCountEl.textContent, '');
 });
 

@@ -5,6 +5,8 @@
  */
 const { test, expect } = require('@playwright/test');
 
+test.use({ serviceWorkers: 'block' });
+
 async function expectFilterScope(page, scope) {
   if (!await page.locator('#search-bar').isVisible()) await page.locator('#chip-search-btn').click();
   await expect(page.locator('#search-bar-scope')).toHaveValue(scope);
@@ -308,6 +310,28 @@ test('composer filter icon highlights only while a filter is active', async ({ p
   await expect(page.locator('#chip-filter-btn')).toHaveAttribute('aria-pressed', 'false');
 });
 
+test('bare /f toggles history scope while explicit /f applies it', async ({ page }) => {
+  await mockBackend(page);
+  await page.route('**/history**', route => route.fulfill({ json: { items: [], has_more: false } }));
+  await page.goto('/');
+  await page.fill('#input', '#squid ');
+  await expect(page.locator('#topic-chip')).toContainText('#squid');
+
+  const filter = page.locator('#chip-filter-btn');
+  for (const [command, active] of [
+    ['/f', true],
+    ['/f', false],
+    ['/f', true],
+    ['/f #other', true],
+    ['/f', false],
+  ]) {
+    await page.fill('#input', command);
+    await page.keyboard.press('Enter');
+    await expect(filter).toHaveAttribute('aria-pressed', String(active));
+    if (command === '/f #other') await expectFilterScope(page, '#other');
+  }
+});
+
 test('composer filter action clears an active filter even when current route differs', async ({ page }) => {
   await mockBackend(page);
 
@@ -431,7 +455,6 @@ test('/bad highlights the shared thumbs-down toggle', async ({ page }) => {
   await page.goto('/');
   await page.fill('#input', '/bad');
   await page.keyboard.press('Enter');
-  await page.locator('#chip-search-btn').click();
   const toggle = page.getByRole('button', { name: 'Bad responses only', exact: true });
   await expect(toggle).toHaveAttribute('aria-pressed', 'true');
   await expect(toggle).toHaveClass(/active/);
@@ -439,7 +462,7 @@ test('/bad highlights the shared thumbs-down toggle', async ({ page }) => {
   await expect(icon).toHaveText('thumb_down');
   expect(await icon.evaluate(el => getComputedStyle(el).fontVariationSettings)).toMatch(/["']FILL["'] 1/);
   await toggle.click();
-  await expect(toggle).toHaveAttribute('aria-pressed', 'false');
+  await expect(page.locator('#search-bar-bad')).toHaveAttribute('aria-pressed', 'false');
 });
 
 test('message bookmark and bad-response buttons post marker-only payloads', async ({ page }) => {
@@ -762,20 +785,18 @@ test('/f #topic* filters the whole subtree and sends topic_subtree=true', async 
 
 test('/f #topic.cat* filters a nested subtree at any depth', async ({ page }) => {
   await mockBackend(page);
-
-  let capturedUrl = null;
-  await page.route('**/history**', async route => {
-    capturedUrl = route.request().url();
-    await route.fulfill({ json: { items: [], has_more: false } });
-  });
+  await page.route('**/history**', route => route.fulfill({ json: { items: [], has_more: false } }));
 
   await page.goto('/');
+  const filteredRequest = page.waitForRequest(request => {
+    const url = new URL(request.url());
+    return url.pathname === '/history' && url.searchParams.get('topic') === 'squid.cat1';
+  });
   await page.fill('#input', '/f #squid.cat1*');
   await page.keyboard.press('Enter');
 
-  await page.waitForTimeout(300);
-  expect(capturedUrl).toMatch(/topic=squid\.cat1/);
-  expect(capturedUrl).toMatch(/topic_subtree=true/);
+  const url = new URL((await filteredRequest).url());
+  expect(url.searchParams.get('topic_subtree')).toBe('true');
   await expectFilterScope(page, /\#squid\.cat1\*/);
 });
 
@@ -810,8 +831,8 @@ for (const width of [1280, 375]) {
     await page.goto('/');
     await page.fill('#input', '/f #squid@claude!');
     await page.keyboard.press('Enter');
+    await expect(page.locator('#search-bar')).toBeVisible();
     await page.fill('#input', 'keep my draft');
-    await page.locator('#chip-search-btn').click();
     await page.locator('#search-scope-toggle').click();
     await expect(page.locator('#search-scope-options')).toBeVisible();
     await page.locator('#search-scope-options [data-scope="#squid"]').click();
@@ -832,7 +853,7 @@ for (const width of [1280, 375]) {
     await expect(page.locator('#search-bar-bookmarks')).toHaveAttribute('aria-pressed', 'true');
     await page.fill('#input', '/f #squid');
     await page.locator('#input').press('Enter');
-    await page.locator('#chip-search-btn').click();
+    await expectFilterScope(page, '#squid');
     await page.locator('#search-bar-scope').focus();
     await page.locator('#search-bar-scope').press('Escape');
     await expect(page.locator('#search-scope-options')).not.toBeVisible();

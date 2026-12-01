@@ -1,5 +1,7 @@
 const { test, expect } = require('@playwright/test');
 
+test.use({ serviceWorkers: 'block' });
+
 async function mockApp(page) {
   await page.route('**/health', r => r.fulfill({ json: { status: 'ok', backends: {} } }));
   await page.route('**/config/agents', r => r.fulfill({ json: [] }));
@@ -95,7 +97,7 @@ test('reply on a message from a different route sets the composer route without 
   await expect(page.locator('#topic-chip')).toContainText('#squid');
   await expect(page.locator('#topic-chip')).toContainText('@claude');
   // ...and blinks to confirm the click did something.
-  await expect(page.locator('#topic-chip')).toHaveClass(/reply-blink/);
+  await expect(page.locator('#topic-chip')).toHaveClass(/route-blink/);
   // Same-route case is unpinned — this click should only navigate.
   await expect(page.locator('.msg-pin-btn')).not.toHaveClass(/pinned/);
 
@@ -134,7 +136,7 @@ test('reply on same route but a stale session pins the message into context', as
   await expect(page.locator('.msg-pin-btn')).toHaveClass(/pinned/);
   await expect(page.locator('#pin-count')).toHaveText('1');
   // Still blinks even though the route itself didn't change.
-  await expect(page.locator('#topic-chip')).toHaveClass(/reply-blink/);
+  await expect(page.locator('#topic-chip')).toHaveClass(/route-blink/);
 });
 
 test('reply on same route with no cached session (e.g. just cleared) pins the message', async ({ page }) => {
@@ -160,7 +162,7 @@ test('reply on same route with no cached session (e.g. just cleared) pins the me
 
   await expect(page.locator('.msg-pin-btn')).toHaveClass(/pinned/);
   await expect(page.locator('#pin-count')).toHaveText('1');
-  await expect(page.locator('#topic-chip')).toHaveClass(/reply-blink/);
+  await expect(page.locator('#topic-chip')).toHaveClass(/route-blink/);
 });
 
 test('reply on same route and same session is a no-op', async ({ page }) => {
@@ -188,5 +190,5 @@ test('reply on same route and same session is a no-op', async ({ page }) => {
 
   await expect(page.locator('.msg-pin-btn')).not.toHaveClass(/pinned/);
   await expect(page.locator('#pin-count')).not.toBeVisible();
-  await expect(page.locator('#topic-chip')).toHaveClass(/reply-blink/);
+  await expect(page.locator('#topic-chip')).toHaveClass(/route-blink/);
 });

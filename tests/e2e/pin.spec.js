@@ -4,6 +4,8 @@
  */
 const { test, expect } = require('@playwright/test');
 
+test.use({ serviceWorkers: 'block' });
+
 const SSE_HEADERS = {
   'Content-Type': 'text/event-stream',
   'Cache-Control': 'no-cache',
@@ -223,7 +225,7 @@ test('session send includes pinned_ids for cross-topic pins', async ({ page }) =
   await seedPin(page, { id: 77, topic: 'other', agent: 'codex', content: 'cross-topic context' });
 
   await page.fill('#input', '#squid@claude hello');
-  await page.keyboard.press('Enter');
+  await page.locator('#send-btn').click();
 
   await expect(page.locator('.msg.assistant:not(.msg-thinking)')).toBeVisible();
   expect(capturedBody?.pinned_ids).toContain(77);
@@ -715,7 +717,7 @@ test('adhoc send includes pinned_ids in POST /chat body', async ({ page }) => {
 });
 
 test('adhoc lookback selects recent visible responses as toggleable context pins', async ({ page }) => {
-  await mockBackend(page, { topic: 'squid', agent: 'claude' });
+  await mockBackend(page, { topic: 'squid', agent: null });
   await page.route('**/history**', r => r.fulfill({ json: {
     has_more: false,
     items: [
@@ -725,9 +727,31 @@ test('adhoc lookback selects recent visible responses as toggleable context pins
     ],
   }}));
 
-  let capturedBody = null;
+  await page.addInitScript(({ meta, done }) => {
+    const fetchOriginal = window.fetch;
+    window.fetch = async (url, options) => {
+      if (url !== '/chat') return fetchOriginal(url, options);
+      const payload = JSON.parse(options.body);
+      if (!payload.lookback) return fetchOriginal(url, options);
+      window.lookbackPayload = payload;
+      const stream = new ReadableStream({
+        start(controller) {
+          window.resolveLookbackAgent = () => controller.enqueue(new TextEncoder().encode(meta));
+          window.finishLookbackStream = () => {
+            controller.enqueue(new TextEncoder().encode(done));
+            controller.close();
+          };
+        },
+      });
+      return new Response(stream, {
+        headers: { 'Content-Type': 'text/event-stream', 'X-Squid-Msg-Id': '21' },
+      });
+    };
+  }, {
+    meta: sse({ event: 'meta', data: { agent: 'claude', backend: 'claude', msg_id: 21, adhoc: true } }),
+    done: sse({ data: 'comparison response' }, DONE),
+  });
   await page.route('**/chat', async route => {
-    capturedBody = route.request().postDataJSON();
     await route.fulfill({
       status: 200, headers: SSE_HEADERS,
       body: sse(
@@ -739,43 +763,184 @@ test('adhoc lookback selects recent visible responses as toggleable context pins
   });
 
   await page.goto('/');
+  await page.evaluate(() => reloadHistory({ topic: 'squid' }));
   await expect(page.locator('.history-item.msg.assistant')).toHaveCount(3);
-  await page.fill('#input', '#squid@claude!2 ');
+  await page.fill('#input', '#squid@claude! ');
+  await expect(page.locator('#topic-chip')).toContainText('!');
+  await page.fill('#input', 'fresh prompt');
+  await page.locator('#send-btn').click();
+  await expect(page.locator('.history-item.msg.assistant[data-msg-id="20"]')).toBeVisible();
+  await page.evaluate(() => clearTopicChip());
+
+  await page.fill('#input', '#squid!2 ');
   await expect(page.locator('#topic-chip')).toContainText('!2');
   await expect(page.locator('.msg-pin-btn.lookback-sel')).toHaveCount(2);
-  await expect(page.locator('.msg-pin-btn[data-msg-id="11"]')).toHaveClass(/lookback-sel/);
   await expect(page.locator('.msg-pin-btn[data-msg-id="12"]')).toHaveClass(/lookback-sel/);
+  await expect(page.locator('.msg-pin-btn[data-msg-id="20"]')).toHaveClass(/lookback-sel/);
 
+  await seedPin(page, { id: 12, topic: 'squid', agent: 'claude' });
   await page.click('#pin-btn');
   await expect(page.locator('.pin-item-lookback')).toHaveCount(2);
-  await expect(page.locator('.pin-item-lookback')).toContainText(['second response', 'third response']);
+  await expect(page.locator('.pin-item-lookback')).toContainText(['third response', 'response']);
 
-  await page.locator('[data-pin-select="11"]').click();
-  await expect(page.locator('.msg-pin-btn[data-msg-id="11"]')).not.toHaveClass(/lookback-sel/);
-  await expect(page.locator('.msg-pin-btn[data-msg-id="12"]')).toHaveClass(/lookback-sel/);
-  await expect(page.locator('[data-pin-select="11"]')).not.toBeChecked();
+  await page.locator('[data-pin-select="12"]').click();
+  await expect(page.locator('.msg-pin-btn[data-msg-id="12"]')).not.toHaveClass(/lookback-sel/);
+  await expect(page.locator('.msg.assistant[data-msg-id="12"]')).toHaveCSS('box-shadow', 'none');
+  await expect(page.locator('.msg-pin-btn[data-msg-id="12"]')).toHaveClass(/pinned/);
+  await expect(page.locator('.msg-pin-btn[data-msg-id="20"]')).toHaveClass(/lookback-sel/);
+  await expect(page.locator('[data-pin-select="20"]')).toBeEnabled();
+  await expect(page.locator('[data-pin-select="12"]')).not.toBeChecked();
   await page.click('#pin-btn');
 
   await page.focus('#input');
   await page.fill('#input', 'compare');
-  await page.keyboard.press('Enter');
-  await expect(page.locator('.msg.assistant:not(.msg-thinking)').last()).toBeVisible();
+  await page.locator('#send-btn').click();
+  const pin = page.locator('.msg-pin-btn[data-msg-id="12"]');
+  await expect(page.locator('.msg-thinking[data-msg-id="21"]')).toBeVisible();
+  await expect(pin).toHaveClass(/lookback-sel/);
+  await pin.click();
+  await expect(pin).not.toHaveClass(/lookback-sel/);
+  await page.click('#pin-btn');
+  await expect(page.locator('[data-pin-select="12"]')).not.toBeChecked();
 
-  expect(capturedBody?.adhoc).toBe(true);
-  expect(capturedBody?.lookback).toBe(2);
-  expect(capturedBody?.lookback_excluded_ids).toEqual([11]);
-  expect(capturedBody?.pinned_ids).toBeUndefined();
+  expect(await page.evaluate(() => window.lookbackPayload)).toMatchObject({
+    adhoc: true, lookback: 2, lookback_via_pins: true, pinned_ids: [20],
+  });
+  await page.evaluate(() => window.resolveLookbackAgent());
+  await expect(page.locator('#topic-chip')).toContainText('@claude');
+  const sendingStatus = page.locator('.pin-item-lookback[data-open-id="20"] .pin-item-status');
+  await expect(sendingStatus).toHaveText('Sending');
+  await expect(sendingStatus).toBeVisible();
+  await expect(page.locator('.pin-item-lookback[data-open-id="12"] .pin-item-status')).toBeHidden();
+  await expect(page.locator('[data-pin-select="20"]')).toBeEnabled();
+  expect(await page.evaluate(() => searchScopeText(historyFilter))).toBe('#squid');
+  await expect(page.locator('.msg-pin-btn[data-msg-id="20"]')).toHaveClass(/lookback-sel/);
+  await expect(pin).not.toHaveClass(/lookback-sel/);
+  await expect(page.locator('[data-pin-select="12"]')).not.toBeChecked();
+  await page.evaluate(() => reloadHistory({ topic: 'squid' }));
+  await expect(page.locator('.pin-item-lookback')).toContainText(['second response', 'third response']);
+  const pendingRow = page.locator('.pin-item[data-open-id="20"]');
+  await expect(pendingRow).toContainText('response');
+  await expect(pendingRow.locator('.pin-item-status')).toHaveText('Sending');
+  await expect(pendingRow.locator('input')).toBeDisabled();
+  await expect(page.locator('.pin-item-lookback .pin-item-status:visible')).toHaveCount(0);
+
+  await page.evaluate(() => window.finishLookbackStream());
+  await expect(pendingRow.locator('.pin-item-status')).toBeHidden();
 });
 
-test('adhoc lookback selects async search result responses without another keystroke', async ({ page }) => {
+for (const [outcome, reloadResponse, reselect] of [
+  ['includes the loaded replies', history => ({ json: history })],
+  ['uses an empty selection for empty history', () => ({ json: { items: [], has_more: false } })],
+  ['falls back to server lookback if history fails', () => ({ status: 503 })],
+  ['preserves a reselected reply if history fails', () => ({ status: 503 }), true],
+]) {
+  test(`adhoc lookback submitted during a transcript reload ${outcome}`, async ({ page }) => {
+    await mockBackend(page, { topic: 'squid', agent: null });
+    const history = {
+      items: [11, 12].map(id => ({
+        id, topic: 'squid', agent: 'claude', role: 'assistant', status: 'done', content: `Reply ${id}`,
+      })),
+      has_more: false,
+    };
+    const response = reloadResponse(history);
+    await page.route('**/history**', route => route.fulfill({ json: history }));
+    await page.route('**/chat', route => route.fulfill({
+      headers: SSE_HEADERS, body: sse(META, { data: 'Done' }, DONE),
+    }));
+    await page.goto('/');
+    await expect(page.locator('.history-item.msg.assistant')).toHaveCount(2);
+    await page.fill('#input', '#squid!2 ');
+    await expect(page.locator('#topic-chip')).toContainText('!2');
+
+    if (reselect) {
+      await page.evaluate(() => clearPinnedItems());
+      await page.locator('.msg-pin-btn[data-msg-id="11"]').click();
+      await expect(page.locator('.msg-pin-btn.lookback-sel')).toHaveCount(1);
+    }
+
+    let releaseHistory;
+    let markReloadRequested;
+    const historyGate = new Promise(resolve => { releaseHistory = resolve; });
+    const reloadRequested = new Promise(resolve => { markReloadRequested = resolve; });
+    await page.route('**/history?**topic=squid**', async route => {
+      markReloadRequested();
+      await historyGate;
+      await route.fulfill(response);
+    });
+    await page.evaluate(() => reloadHistory({ topic: 'squid' }));
+    await reloadRequested;
+    await expect(page.locator('.history-item.msg.assistant')).toHaveCount(0);
+    const chat = page.waitForRequest(request => new URL(request.url()).pathname === '/chat');
+    await page.fill('#input', 'compare');
+    await page.locator('#send-btn').click();
+    await expect(page.locator('#input')).toHaveValue('');
+    releaseHistory();
+    const payload = (await chat).postDataJSON();
+    expect(payload).toMatchObject({ adhoc: true, lookback: 2 });
+    if (reselect) {
+      expect(payload).toMatchObject({ lookback_via_pins: true, pinned_ids: [11] });
+    } else if (response.status === 503) {
+      expect(payload).not.toHaveProperty('lookback_via_pins');
+    } else {
+      expect(payload.lookback_via_pins).toBe(true);
+      expect(payload.pinned_ids).toEqual(response.json.items.length ? [11, 12] : undefined);
+    }
+  });
+}
+
+test('adhoc lookback highlights a freshly discovered completed reply', async ({ page }) => {
+  await mockBackend(page);
+  await page.route('**/history**', route => route.fulfill({ json: {
+    items: [{ id: 20, topic: 'squid', agent: 'claude', status: 'done', content: 'Previous reply' }],
+    has_more: false,
+  }}));
+  await page.route('**/chat/21/status', route => route.fulfill({ json: {
+    id: 21, topic: 'squid', agent: 'claude', status: 'done', content: 'Fresh reply', adhoc: true,
+  }}));
+
+  await page.goto('/');
+  await page.fill('#input', '#squid@claude!1 ');
+  await page.click('#pin-btn');
+  await expect(page.locator('.pin-item-lookback')).toHaveText(/Previous reply/);
+
+  await page.evaluate(() => discoverRealtimeTurn({ id: 21 }));
+
+  await expect(page.locator('.msg-pin-btn[data-msg-id="21"]')).toHaveClass(/lookback-sel/);
+  await expect(page.locator('.msg-pin-btn[data-msg-id="20"]')).not.toHaveClass(/lookback-sel/);
+  await expect(page.locator('.pin-item-lookback')).toHaveText(/Fresh reply/);
+});
+
+test('adhoc lookback refreshes the open cart when jumping to another history window', async ({ page }) => {
+  await mockBackend(page);
+  const reply = id => ({ id, topic: 'squid', agent: 'claude', role: 'assistant', status: 'done', content: `Response ${id}` });
+  await page.route('**/history**', route => route.fulfill({ json: {
+    items: [reply(30), reply(29)], has_more: false,
+  }}));
+  await page.route('**/history/around?**', route => route.fulfill({ json: {
+    found: true, items: [reply(12), reply(11), reply(10)], target_id: 10,
+  }}));
+
+  await page.goto('/');
+  await page.fill('#input', '#squid@claude!2 ');
+  await page.click('#pin-btn');
+  await expect(page.locator('.pin-item-lookback')).toContainText(['Response 29', 'Response 30']);
+
+  await page.evaluate(() => jumpToMessage(10));
+  await expect(page.locator('.msg-pin-btn.lookback-sel')).toHaveCount(2);
+  await expect(page.locator('.pin-item-lookback')).toContainText(['Response 11', 'Response 12']);
+});
+
+test('adhoc lookback selects async search replies and sends them after closing search', async ({ page }) => {
   await mockBackend(page, { topic: 'squid', agent: 'claude' });
-  await page.route('**/search**', r => r.fulfill({ json: {
-    items: [
+  await page.route('**/search**', r => {
+    if (new URL(r.request().url()).searchParams.has('bookmarked')) return r.fulfill({ status: 503 });
+    return r.fulfill({ json: { items: [
       { id: 21, topic: 'squid', agent: 'claude', role: 'assistant', status: 'done', prompt: 'p1', content: 'first search response', adhoc: false },
       { id: 22, topic: 'squid', agent: 'claude', role: 'assistant', status: 'done', prompt: 'p2', content: 'second search response', adhoc: false },
       { id: 23, topic: 'squid', agent: 'claude', role: 'assistant', status: 'done', prompt: 'p3', content: 'third search response', adhoc: false },
-    ],
-  }}));
+    ] } });
+  });
 
   await page.goto('/');
   await page.fill('#input', '#squid@claude!2 ');
@@ -788,6 +953,28 @@ test('adhoc lookback selects async search result responses without another keyst
   await expect(page.locator('.search-result-item.msg.assistant.lookback-sel')).toHaveCount(2);
   await expect(page.locator('.msg-pin-btn[data-msg-id="22"]')).toHaveClass(/lookback-sel/);
   await expect(page.locator('.msg-pin-btn[data-msg-id="23"]')).toHaveClass(/lookback-sel/);
+
+  await page.locator('#pin-btn').click();
+  await expect(page.locator('.pin-item-lookback')).toHaveCount(2);
+  const failedSearch = page.waitForResponse(response =>
+    new URL(response.url()).pathname === '/search' && response.status() === 503);
+  await page.evaluate(() => toggleBookmarkOnlyHistory());
+  await failedSearch;
+  await expect(page.locator('.pin-item-lookback')).toHaveCount(0);
+  await page.evaluate(() => toggleBookmarkOnlyHistory());
+  await expect(page.locator('.pin-item-lookback')).toHaveCount(2);
+  await page.locator('#pin-btn').click();
+
+  await page.route('**/chat', route => route.fulfill({
+    headers: SSE_HEADERS, body: sse(META, { data: 'Done' }, DONE),
+  }));
+  const chat = page.waitForRequest(request => new URL(request.url()).pathname === '/chat');
+  await page.fill('#input', 'compare');
+  await page.locator('#send-btn').click();
+  expect((await chat).postDataJSON()).toMatchObject({
+    adhoc: true, lookback: 2, lookback_via_pins: true, pinned_ids: [22, 23],
+  });
+  await expect(page.locator('.search-result-item')).toHaveCount(0);
 });
 
 test('fresh session send includes topic memory when memory exists', async ({ page }) => {

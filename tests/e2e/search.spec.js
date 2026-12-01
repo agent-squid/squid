@@ -1,4 +1,6 @@
 const { test, expect } = require('@playwright/test');
+
+test.use({ serviceWorkers: 'block' });
 const activeScope = page => page.locator('#search-bar-scope');
 async function editFilterScope(page, scope) {
   if (!await page.locator('#search-bar').isVisible()) await page.locator('#chip-search-btn').click();
@@ -433,6 +435,8 @@ test('search icon preserves composer draft and keyword clearing keeps the topic-
   await editFilterScope(page, '#squid');
   await expect(activeScope(page)).toHaveValue('#squid');
 
+  await page.locator('#chip-search-btn').click();
+  await expect(page.locator('#search-bar')).toBeHidden();
   await page.fill('#input', 'needle');
   await page.locator('#chip-search-btn').click();
   await expect(page.locator('#search-bar-scope')).toHaveValue('#squid');
@@ -473,7 +477,6 @@ test('bookmark search clear preserves topic-only filter after removing agent sco
   await expect(activeScope(page)).toHaveValue('#squid');
 
   await page.fill('#input', 'needle');
-  await page.locator('#chip-search-btn').click();
   await expect(page.locator('#search-bar-scope')).toHaveValue('#squid');
   await expect(page.locator('#input')).toHaveValue('needle');
   await page.fill('#search-bar-keywords', 'needle');
@@ -512,7 +515,6 @@ test('bookmark search clear does not restore filter removed during search', asyn
   await expect(activeScope(page)).toHaveValue('@codex');
 
   await page.fill('#input', 'needle');
-  await page.locator('#chip-search-btn').click();
   await expect(page.locator('#search-bar-scope')).toHaveValue('@codex');
   await expect(page.locator('#input')).toHaveValue('needle');
   await page.fill('#search-bar-keywords', 'needle');
@@ -738,7 +740,7 @@ test('opening search keeps routed composer drafts separate from history fields',
   await expect(page.locator('#search-bar-scope')).toHaveValue('#all');
 });
 
-test('blank scope removes the active filter and a filter change closes an unsubmitted panel', async ({ page }) => {
+test('blank scope removes the active filter and a new filter updates the panel', async ({ page }) => {
   await mockBackend(page);
   const urls = [];
   await page.route('**/search**', route => {
@@ -748,7 +750,6 @@ test('blank scope removes the active filter and a filter change closes an unsubm
   await page.goto('/');
   await page.fill('#input', '/f #squid@claude!');
   await page.locator('#input').press('Enter');
-  await page.locator('#chip-search-btn').click();
   await page.fill('#search-bar-scope', '');
   await page.fill('#search-bar-keywords', 'needle');
   await page.locator('#search-bar-keywords').press('Enter');
@@ -759,9 +760,8 @@ test('blank scope removes the active filter and a filter change closes an unsubm
   await page.locator('#chip-search-btn').click();
   await page.fill('#input', '/f #other');
   await page.locator('#input').press('Enter');
-  await expect(page.locator('#search-bar')).not.toBeVisible();
-  await expect(page.locator('#chip-search-btn')).toHaveAttribute('aria-expanded', 'false');
-  await page.locator('#chip-search-btn').click();
+  await expect(page.locator('#search-bar')).toBeVisible();
+  await expect(page.locator('#chip-search-btn')).toHaveAttribute('aria-expanded', 'true');
   await expect(page.locator('#search-bar-scope')).toHaveValue('#other');
 });
 
@@ -771,16 +771,10 @@ for (const selector of ['#chip-filter-btn', '#search-bar-clear']) {
     await page.goto('/');
     await page.fill('#input', '/f #squid@claude');
     await page.locator('#input').press('Enter');
-    await page.locator('#chip-search-btn').click();
     await page.locator(selector).click();
-    if (selector === '#chip-filter-btn') {
-      await expect(page.locator('#search-bar')).toBeVisible();
-      await expect(page.locator('#search-bar-scope')).toHaveValue('#all');
-      await expect(page.locator('#chip-filter-btn')).not.toHaveClass(/active/);
-    } else {
-      await expect(page.locator('#search-bar')).not.toBeVisible();
-      await expect(page.locator('#chip-search-btn')).toHaveAttribute('aria-expanded', 'false');
-    }
+    await expect(page.locator('#search-bar')).not.toBeVisible();
+    await expect(page.locator('#chip-search-btn')).toHaveAttribute('aria-expanded', 'false');
+    await expect(page.locator('#chip-filter-btn')).toHaveAttribute('aria-pressed', String(selector !== '#chip-filter-btn'));
   });
 }
 
@@ -796,7 +790,6 @@ test('scope dropdown always offers Search all and only expands matches when typi
   await page.goto('/');
   await page.fill('#input', '/f #squid');
   await page.locator('#input').press('Enter');
-  await page.locator('#chip-search-btn').click();
   await page.locator('#search-scope-toggle').click();
   await expect(page.locator('#search-scope-options')).toBeVisible();
   await expect(page.locator('#search-scope-options [role="option"]')).toHaveText(['Search all', 'This topic · #squid', 'This topic + subtopics · #squid*']);
@@ -838,7 +831,6 @@ for (const keywords of ['#other needle', '@claude needle']) {
     await page.goto('/');
     await page.fill('#input', '/f #squid');
     await page.locator('#input').press('Enter');
-    await page.locator('#chip-search-btn').click();
     await page.fill('#search-bar-scope', '');
     await page.fill('#search-bar-keywords', keywords);
     await page.locator('#search-bar-keywords').press('Enter');
@@ -853,7 +845,6 @@ test('related scopes cover parent topics and agent lanes without duplicates', as
   await page.goto('/');
   await page.fill('#input', '/f #squid.ux@claude!');
   await page.locator('#input').press('Enter');
-  await page.locator('#chip-search-btn').click();
   await page.locator('#search-scope-toggle').click();
   const options = page.locator('#search-scope-options [role="option"]');
   const values = await options.evaluateAll(nodes => nodes.map(n => n.dataset.scope));
@@ -868,7 +859,6 @@ test('flow route suggestions retain the flow without agent permutations', async 
   await page.goto('/');
   await page.fill('#input', '/f #squid@codex>@revu');
   await page.locator('#input').press('Enter');
-  await page.locator('#chip-search-btn').click();
   await page.locator('#search-scope-toggle').click();
   await expect(page.locator('#search-scope-options [role="option"]')).toHaveText(['Search all', 'Route · #squid@codex>@revu', 'This topic · #squid', 'This topic + subtopics · #squid*']);
 });
@@ -876,6 +866,7 @@ test('flow route suggestions retain the flow without agent permutations', async 
 test('delayed suggestions keep the highlighted option focused', async ({ page }) => {
   await mockBackend(page);
   await page.goto('/');
+  await page.addStyleTag({ content: '#chip-actions .material-symbols-outlined { font-family: sans-serif !important; }' });
   await page.locator('#chip-search-btn').click();
   await page.evaluate(() => {
     _acTopics = () => new Promise(resolve => { window.finishSearchTopics = resolve; });
@@ -898,7 +889,6 @@ test('a later command search uses its own route for related options', async ({ p
   await page.goto('/');
   await page.fill('#input', '/f #first@claude');
   await page.locator('#input').press('Enter');
-  await page.locator('#chip-search-btn').click();
   await page.locator('#search-bar-clear').click();
   await page.fill('#input', '/s #second@codex! needle');
   await page.locator('#input').press('Enter');
@@ -912,13 +902,23 @@ test('Search all keeps the original route choices available for narrowing again'
   await page.goto('/');
   await page.fill('#input', '/f #squid@claude');
   await page.locator('#input').press('Enter');
-  await page.locator('#chip-search-btn').click();
   await page.locator('#search-scope-toggle').click();
   await page.getByRole('option', { name: 'Search all', exact: true }).click();
   await page.fill('#search-bar-keywords', 'needle');
   await page.locator('#search-bar-keywords').press('Enter');
+  await page.locator('#search-bar-clear').click();
+  await expect(page.locator('#search-bar')).toBeHidden();
+  await page.keyboard.press('ControlOrMeta+f');
+  await expect(page.locator('#search-bar-keywords')).toHaveValue('needle');
   await page.locator('#search-scope-toggle').click();
-  await expect(page.getByRole('option', { name: 'Route · #squid@claude', exact: true })).toBeVisible();
+  const narrowed = page.waitForRequest(request => {
+    const { pathname, searchParams } = new URL(request.url());
+    return pathname === '/search' && searchParams.get('q') === 'needle'
+      && searchParams.get('topic') === 'squid' && searchParams.get('agent') === 'claude';
+  });
+  await page.getByRole('option', { name: 'Route · #squid@claude', exact: true }).click();
+  await page.locator('#search-bar-submit').click();
+  await narrowed;
 });
 
 for (const width of [1280, 375]) {
@@ -957,7 +957,6 @@ test('opening search stays neutral and submitting highlights the composer action
   await page.goto('/');
   await page.fill('#input', '/f #squid');
   await page.locator('#input').press('Enter');
-  await page.locator('#chip-search-btn').click();
   await expect(page.locator('#chip-search-btn')).not.toHaveClass(/active/);
   await expect(page.locator('#search-bar')).toBeVisible();
   await expect(page.locator('#search-bar')).not.toHaveClass(/search-filtered/);
@@ -970,8 +969,9 @@ test('opening search stays neutral and submitting highlights the composer action
   await expect(page.locator('#chip-search-btn')).toHaveClass(/active/);
   await page.locator('#search-bar-clear').click();
   await expect(page.locator('#chip-search-btn')).toHaveClass(/active/);
-  await page.locator('#chip-search-btn').click();
+  await page.keyboard.press('ControlOrMeta+f');
   await expect(page.locator('#search-bar')).toHaveClass(/search-filtered/);
+  await page.locator('#chip-search-btn').click();
   await page.fill('#input', '/f #other');
   await page.locator('#input').press('Enter');
   await expect(page.locator('#chip-search-btn')).not.toHaveClass(/active/);
@@ -1002,13 +1002,13 @@ for (const width of [1280, 375]) {
     await page.locator('#search-bar-keywords').focus();
     await expect(page.locator('#search-bar')).toHaveClass(/search-filtered/);
     await expect(composer).toHaveClass(/active/);
-    await expect.poll(appearance).toEqual(neutral);
+    await expect.poll(appearance).not.toEqual(neutral);
     await page.locator('#search-bar-clear').click();
     await expect(composer).toHaveAttribute('aria-expanded', 'false');
-    await composer.click();
+    await page.keyboard.press('ControlOrMeta+f');
     await page.mouse.move(0, 0);
     await page.locator('#search-bar-keywords').focus();
-    await expect.poll(appearance).toEqual(neutral);
+    await expect.poll(appearance).not.toEqual(neutral);
   });
 }
 
@@ -1018,7 +1018,6 @@ for (const suffix of ['', '!', '*']) {
     await page.goto('/');
     await page.fill('#input', `/f #squid.ux@claude${suffix}`);
     await page.locator('#input').press('Enter');
-    await page.locator('#chip-search-btn').click();
     await page.locator('#search-scope-toggle').click();
     const options = page.locator('#search-scope-options [role="option"]');
     await expect(options).toHaveText([
@@ -1059,7 +1058,6 @@ test('selecting all replaces the shared route without restoring an old filter', 
   const filter = page.locator('#chip-filter-btn');
   await page.fill('#input', '/f #squid@claude!');
   await page.locator('#input').press('Enter');
-  await page.locator('#chip-search-btn').click();
   await page.fill('#search-bar-keywords', 'needle');
   await page.locator('#search-bar-submit').click();
   await expect.poll(() => urls.at(-1)?.searchParams.get('topic')).toBe('squid');
@@ -1076,13 +1074,13 @@ test('selecting all replaces the shared route without restoring an old filter', 
   await expect(page.locator('#search-bar')).not.toBeVisible();
   await expect(filter).toHaveAttribute('aria-pressed', 'false');
   await expect(page.locator('#chip-search-btn')).toHaveClass(/active/);
-  await page.locator('#chip-search-btn').click();
+  await page.keyboard.press('ControlOrMeta+f');
   await expect(page.locator('#search-bar-scope')).toHaveValue('#all');
   await expect(page.locator('#search-bar-keywords')).toHaveValue('needle');
 });
 
 for (const width of [1280, 375]) {
-  test(`search submit stays neutral after searching and keywords avoid a native clear control at width ${width}`, async ({ page }) => {
+  test(`search submit highlights applied keywords and the field has no native clear control at width ${width}`, async ({ page }) => {
     await page.setViewportSize({ width, height: 812 });
     await mockBackend(page);
     await page.goto('/');
@@ -1108,25 +1106,25 @@ for (const width of [1280, 375]) {
     await page.mouse.move(0, 0);
     await expect(page.locator('#search-bar')).toHaveClass(/search-filtered/);
     await expect(page.locator('#chip-search-btn')).toHaveClass(/active/);
-    await expect.poll(color).toBe(neutral);
+    await expect.poll(color).toBe(accent);
     await submit.hover();
-    await expect.poll(color).toBe(neutral);
+    await expect.poll(color).toBe(accent);
     await submit.click();
-    await expect.poll(color).toBe(neutral);
+    await expect.poll(color).toBe(accent);
     await expect(submit).toHaveCSS('outline-style', 'none');
     await page.mouse.move(0, 0);
     await keywords.focus();
     await keywords.press('Tab');
     await expect(submit).toBeFocused();
     await expect(submit).toHaveCSS('outline-style', 'solid');
-    await expect.poll(color).toBe(neutral);
+    await expect.poll(color).toBe(accent);
     await keywords.focus();
-    await expect.poll(color).toBe(neutral);
-    await expect(page.locator('#chip-search-btn')).not.toHaveAttribute('aria-pressed', 'true');
+    await expect.poll(color).toBe(accent);
+    await expect(page.locator('#chip-search-btn')).toHaveAttribute('aria-pressed', 'true');
     await page.locator('#search-bar-clear').click();
-    await page.locator('#chip-search-btn').click();
+    await page.keyboard.press('ControlOrMeta+f');
     await page.mouse.move(0, 0);
-    await expect.poll(color).toBe(neutral);
+    await expect.poll(color).toBe(accent);
   });
 }
 
@@ -1207,7 +1205,6 @@ for (const kind of ['filter', 'search']) {
       await page.goto('/');
       await page.fill('#input', kind === 'filter' ? `/f #${topic}` : `/s #${topic} needle`);
       await page.locator('#input').press('Enter');
-      if (kind === 'filter') await page.locator('#chip-search-btn').click();
       await page.locator('#search-scope-toggle').click();
       const options = page.locator('#search-scope-options');
       await expect(options.locator(`[data-scope="#${topic}"]`)).toHaveText(`This topic · #${topic}`);
@@ -1245,7 +1242,7 @@ test('closing the panel preserves a pending search and reopening shows its resul
   await expect(page.locator('.search-result-item')).toHaveCount(1);
   await expect(page.locator('.search-result-item')).toContainText('Preserved needle result');
   await expect(page.locator('#search-bar')).not.toBeVisible();
-  await page.locator('#chip-search-btn').click();
+  await page.keyboard.press('ControlOrMeta+f');
   await expect(page.locator('#search-bar-keywords')).toHaveValue('needle');
   await expect(page.locator('.search-result-item')).toHaveCount(1);
 });

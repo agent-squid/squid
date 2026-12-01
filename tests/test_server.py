@@ -1267,6 +1267,44 @@ def test_backend_native_chat_commands_bypass_context_augmentation_for_any_agent(
         get_messages_by_ids.assert_not_called()
 
 
+def test_browser_lookback_dispatches_only_selected_exchange(tmp_path, monkeypatch):
+    monkeypatch.setattr(stats_db, "_DB_PATH", tmp_path / "squid.db")
+    stats_db.init_db()
+
+    resumable_prompt = stats_db.insert_user_message("work", "echo", "resumable prompt")
+    resumable_reply = stats_db.insert_assistant_message("work", "echo", resumable_prompt)
+    stats_db.update_assistant_message(resumable_reply, "resumable reply", None, "done")
+    fresh_prompt = stats_db.insert_user_message("work", "echo", "fresh prompt")
+    fresh_reply = stats_db.insert_assistant_message("work", "echo", fresh_prompt, adhoc=True)
+    stats_db.update_assistant_message(fresh_reply, "fresh reply", None, "done")
+    captured = {}
+
+    async def fake_dispatch(**kwargs):
+        captured.update(kwargs)
+        out_q = asyncio.Queue()
+        await out_q.put(None)
+        return out_q, 1, FinishedWorker()
+
+    with patch("agent.server.get_agent", return_value={"backend": "echo"}), \
+         patch("agent.server.topic_memory_squid_config", return_value={}), \
+         patch.object(server.dispatcher, "dispatch", fake_dispatch):
+        res = PairedBrowserClient(server.app).post("/chat", json={
+            "message": "compare",
+            "topic": "work",
+            "agent": "echo",
+            "adhoc": True,
+            "lookback": 2,
+            "lookback_via_pins": True,
+            "pinned_ids": [fresh_reply],
+        })
+
+    assert res.status_code == 200
+    assert [(item["role"], item["content"]) for item in captured["context_history"]] == [
+        ("user", "fresh prompt"),
+        ("assistant", "fresh reply"),
+    ]
+
+
 def test_chat_response_exposes_message_id_header():
     async def fake_dispatch(**kwargs):
         out_q = asyncio.Queue()

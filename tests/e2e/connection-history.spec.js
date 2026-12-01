@@ -669,6 +669,10 @@ test('SSE lifecycle recovery updates and deletes exact rows without rebuilding u
   await expect.poll(() => checks).toBeGreaterThan(0);
   await page.evaluate(() => Promise.all([initialHistoryReady, historyBootstrapSettled, bootBannerSettled]));
   await expect.poll(() => page.evaluate(() => renderedHistoryCheckBusy)).toBe(false);
+  await page.fill('#input', '#squid@claude!2 ');
+  const latestReply = page.locator('.assistant[data-msg-id="3"]');
+  await expect(latestReply).toHaveClass(/lookback-sel/);
+  await expect(latestReply.locator('.msg-pin-btn')).toHaveClass(/lookback-sel/);
   const before = await page.evaluate(() => {
     window.savedReadingRow = messages.querySelector('.assistant[data-msg-id="2"]');
     messages.scrollTop += savedReadingRow.getBoundingClientRect().top - messages.getBoundingClientRect().top + 60;
@@ -679,7 +683,9 @@ test('SSE lifecycle recovery updates and deletes exact rows without rebuilding u
   rows = rows.filter(row => row.id !== 1).map(row => row.id === 3 ? { ...row, content: 'Changed existing response' } : row);
   socket.send(JSON.stringify({ v: 1, type: 'message.changed', event_id: 2, msg_id: 3,
     scope: { topic: 'squid', agent: 'claude' }, payload: { role: 'assistant', status: 'done' } }));
-  await expect(page.locator('.assistant[data-msg-id="3"]')).toContainText('Changed existing response');
+  await expect(latestReply).toContainText('Changed existing response');
+  await expect(latestReply).toHaveClass(/lookback-sel/);
+  await expect(latestReply.locator('.msg-pin-btn')).toHaveClass(/lookback-sel/);
   await expect(page.locator('.assistant[data-msg-id="1"]')).toHaveCount(0);
   const after = await page.evaluate(() => ({ same: savedReadingRow === messages.querySelector('.assistant[data-msg-id="2"]'), top: savedReadingRow.getBoundingClientRect().top }));
   expect(after.same).toBe(true);

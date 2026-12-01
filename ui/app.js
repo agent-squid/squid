@@ -63,6 +63,7 @@ window.scrollTo(0, 0);
   (window.visualViewport || window).addEventListener('resize', setVh);
 }());
 
+let clientRefreshInProgress = false;
 if ('serviceWorker' in navigator) {
   window.addEventListener('load', () => {
     navigator.serviceWorker.register('/sw.js').then(reg => {
@@ -76,10 +77,8 @@ if ('serviceWorker' in navigator) {
   });
   let swRefreshing = false;
   navigator.serviceWorker.addEventListener('controllerchange', () => {
-    if (swRefreshing) return;
+    if (swRefreshing || clientRefreshInProgress) return;
     swRefreshing = true;
-    // doRefresh() already reloads once it deregisters the old worker; the fresh
-    // worker claiming control here would otherwise trigger a second reload.
     if (sessionStorage.getItem('squid_skip_sw_reload')) {
       sessionStorage.removeItem('squid_skip_sw_reload');
       return;
@@ -742,13 +741,35 @@ function initMobileViewNavigation() {
 }
 
 async function doRefresh() {
-  // Refresh must retain the installed shell so a failed navigation can recover.
-  // A new worker installs its versioned cache before replacing the old one.
+  if (clientRefreshInProgress) return;
+  clientRefreshInProgress = true;
+  // Keep the installed shell available if the update fails or Squid is offline.
   try {
-    sessionStorage.setItem('squid_skip_sw_reload', '1');
     if ('serviceWorker' in navigator) {
-      const reg = await navigator.serviceWorker.getRegistration();
-      if (reg) await reg.update();
+      const workers = navigator.serviceWorker;
+      const previous = workers.controller;
+      const reg = await workers.getRegistration();
+      if (reg) {
+        await reg.update();
+        const updating = reg.installing || reg.waiting || reg.active;
+        if (updating && updating !== previous && workers.controller === previous) {
+          await new Promise(resolve => {
+            const finish = () => {
+              clearTimeout(timeout);
+              workers.removeEventListener('controllerchange', finish);
+              updating.removeEventListener('statechange', checkFailure);
+              resolve();
+            };
+            const checkFailure = () => {
+              if (updating.state === 'redundant') finish();
+            };
+            const timeout = setTimeout(finish, 5000);
+            workers.addEventListener('controllerchange', finish);
+            updating.addEventListener('statechange', checkFailure);
+            checkFailure();
+          });
+        }
+      }
     }
   } catch (_) { /* Offline: reload through the existing worker and shell. */ }
   window.location.reload();
@@ -1987,7 +2008,7 @@ function openHistoryPanel(suppressFocus = false) {
     }
   }
   searchPanelOpen = true;
-  searchScopeContext = { ...historyFilter };
+  if (!searchState?.explicitAll || !searchScopeContext) searchScopeContext = { ...historyFilter };
   closeSearchScopes();
   document.getElementById('search-bar-scope').value = searchScopeText(historyFilter) || '#all';
   keywords.value = searchActive ? searchState.keywords : '';
@@ -2513,6 +2534,7 @@ function reloadHistory(filter = {}) {
   });
   setLiveGroupHidden(hasHistoryFilterScope() || hasResponseOnlyFilter());
   _updateFilterBadge();
+  refreshContextIndicators({ force: true });
   initHistoryScroll();
 }
 
@@ -2609,6 +2631,8 @@ function removeFilterSegment(kind) {
 let historyOffset = 0;
 let historyExhausted = false;
 let historyLoading = false;
+let firstHistoryPage = null;
+let firstHistoryPageFailed = false;
 let topSentinel = null;
 let bottomSentinel = null;
 let historyGeneration = 0;
@@ -2648,6 +2672,8 @@ function markHistoryBootstrapSettled() {
 function invalidateHistoryLoad() {
   historyGeneration++;
   historyLoading = false;
+  firstHistoryPage = null;
+  firstHistoryPageFailed = false;
   if (historyObserver) {
     historyObserver.disconnect();
     historyObserver = null;
@@ -2822,8 +2848,10 @@ async function loadHistory() {
     const res = await fetch(url, { cache: 'no-store', signal: AbortSignal.timeout(8000) });
     if (!res.ok) throw new Error('History unavailable');
     data = await res.json();
+    if (!Array.isArray(data?.items)) throw new Error('Invalid history');
   } catch {
     if (generation === historyGeneration) {
+      if (historyOffset === 0) firstHistoryPageFailed = true;
       historyLoading = false;
       markInitialHistoryReady();
       markHistoryBootstrapSettled();
@@ -2832,10 +2860,13 @@ async function loadHistory() {
   }
 
   // Search/filter navigation may have superseded this request while it was in flight.
-  if (generation !== historyGeneration) { historyLoading = false; return; }
+  if (generation !== historyGeneration) return;
 
   const { items, has_more } = data;
-  if (historyOffset === 0) connectionLastSync = Date.now();
+  if (historyOffset === 0) {
+    firstHistoryPageFailed = false;
+    connectionLastSync = Date.now();
+  }
   const prevHeight = messages.scrollHeight;
   const fragment = document.createDocumentFragment();
   const bookmarkPage = historyOffset !== 0 && bookmarkOnlyHistory;
@@ -2863,7 +2894,7 @@ async function loadHistory() {
   historyOffset += items.length;
   historyExhausted = !has_more;
   historyLoading = false;
-  updateInContextMarkers();
+  refreshContextIndicators({ force: true });
   refreshAllRevertButtons();
   evaluateAdvisory();
   refreshDateDividers();
@@ -2949,7 +2980,7 @@ async function loadHistoryWindow(direction) {
   }
 
   historyLoading = false;
-  updateInContextMarkers();
+  refreshContextIndicators({ force: true });
   refreshAllRevertButtons();
   evaluateAdvisory();
   refreshDateDividers();
@@ -3030,7 +3061,7 @@ async function resetHistoryToLatest({ data = null, followLatest = true } = {}) {
   }
 
   _updateFilterBadge();
-  updateInContextMarkers();
+  refreshContextIndicators({ force: true });
   refreshAllRevertButtons();
   evaluateAdvisory();
   refreshDateDividers();
@@ -3063,7 +3094,11 @@ function initHistoryScroll() {
   historyObserver.observe(topSentinel);
   // Retained live turns and banners can leave this sentinel above the viewport.
   // Explicit filter/reload navigation still needs its first page immediately.
-  void loadHistory();
+  const page = loadHistory();
+  firstHistoryPage = page;
+  void page.finally(() => {
+    if (firstHistoryPage === page) firstHistoryPage = null;
+  });
 }
 
 function updateHistoryWindowSentinels() {
@@ -3258,7 +3293,7 @@ async function jumpToMessage(msgId, flowRunId = null, clearForJump = null) {
     historyLoading = false;
     initHistoryWindowScroll(jumpAnchor || null);
     _updateFilterBadge();
-    updateInContextMarkers();
+    refreshContextIndicators({ force: true });
     refreshAllRevertButtons();
     evaluateAdvisory();
     refreshDateDividers();
@@ -3488,6 +3523,7 @@ function clearSearch() {
   invalidateHistoryLoad();
   setLiveGroupHidden(hasHistoryFilterScope() || hasResponseOnlyFilter());
   _updateFilterBadge();
+  refreshContextIndicators({ force: true });
   initHistoryScroll();
 }
 
@@ -4080,6 +4116,7 @@ async function loadPromptHistory() {
 async function loadSearchResults() {
   if (!searchActive || !searchState) return;
   const generation = ++searchLoadGeneration;
+  refreshContextIndicators({ force: true });
 
   const searchRole = promptOnlyHistory ? 'user' : 'assistant';
   let url = `/search?limit=100&q=${encodeURIComponent(searchState.keywords)}&role=${searchRole}&operator=${searchState.operator || 'and'}`;
@@ -4103,7 +4140,7 @@ async function loadSearchResults() {
   // A newer search or an exit invalidates every older response.
   if (generation !== searchLoadGeneration || !searchActive || !searchState) return;
 
-  const { items } = data;
+  const items = data?.items;
   if (!Array.isArray(items)) return;
 
   const kws = searchState.keywords.trim().split(/\s+/).filter(Boolean);
@@ -4135,9 +4172,7 @@ async function loadSearchResults() {
     messages.appendChild(cap);
   }
   messages.scrollTop = messages.scrollHeight;
-  updateInContextMarkers();
-  updatePinCount();
-  if (pinPanel.classList.contains('open')) renderPinPanel();
+  refreshContextIndicators({ force: true });
 }
 
 // ── live chat ────────────────────────────────────────────────────────────────
@@ -4275,7 +4310,8 @@ async function handleCommand(cmd, topic, agent, adhoc = false, lookback = 0, opt
       showCmdFeedback('Usage: /f [#topic[*][@agent[!|*]] | #topic@agent>@agent | @agent[!|*] | reset]');
       return;
     }
-    if (scope?.flow_route) filterByFlowRoute(scope.flow_route);
+    if (!scope && hasHistoryFilterScope()) clearFilter();
+    else if (scope?.flow_route) filterByFlowRoute(scope.flow_route);
     else if (scope) applyHistoryFilter(scope);
     else if (agent) applyHistoryFilter({ topic, agent, adhoc });
     else applyHistoryFilter({ topic, agent: null, adhoc: null });
@@ -4620,6 +4656,9 @@ form.addEventListener('submit', async (e) => {
   input.value = '';
   resizeComposer();
   hideAutocomplete();
+  const searchLookbackItems = searchActive && adhoc && lookback > 0
+    ? _allLookbackItems(adhoc, lookback).map(({ id, topic, agent, content }) => ({ id, topic, agent, content }))
+    : null;
   if (searchActive) clearSearch();
   invalidateTopicsCache();
   invalidateTopicsManageCache();
@@ -4639,7 +4678,7 @@ form.addEventListener('submit', async (e) => {
   if (broadcastAgents || (flowOrigins && flowOrigins.length > 1)) {
     sendOriginBroadcast(text);
   } else {
-    sendMessage(text);
+    sendMessage(text, { searchLookbackItems });
   }
 });
 
@@ -4723,11 +4762,10 @@ function _setLookbackSelected(topic, lookback, routeAgent, id, selected) {
 }
 let _lastContextIndicatorKey = '';
 
-function _allLookbackItems(topic, adhoc, lookback, agent = null) {
+function _allLookbackItems(adhoc, lookback) {
   if (!adhoc || lookback <= 0) return [];
-  return [...document.querySelectorAll('#messages .history-item.assistant:not(.msg-thinking)')]
-    .filter(el => el.dataset.msgId && (el.dataset.topic || 'default') === topic
-      && el.dataset.lookbackEligible !== 'false' && (!agent || el.dataset.agent === agent))
+  return [...document.querySelectorAll('#messages .history-item.assistant:not(.msg-thinking, .live-hidden)')]
+    .filter(el => el.dataset.msgId && el.dataset.lookbackEligible !== 'false')
     .map(el => {
       const id = parseInt(el.dataset.msgId);
       return { id, el, topic: el.dataset.topic || 'default', agent: el.dataset.agent || null, session_id: el.dataset.sessionId || null, content: _messageBodyText(el) };
@@ -4745,9 +4783,9 @@ function _messageBodyText(bubbleEl) {
   return bodyEls[bodyEls.length - 1]?.innerText || '';
 }
 
-function _activeLookbackItems(topic, adhoc, lookback, agent = null, routeAgent = agent) {
-  const selection = _lookbackSelections.get(_lookbackSelectionKey(topic, lookback, routeAgent));
-  return _allLookbackItems(topic, adhoc, lookback, agent).filter(item =>
+function _activeLookbackItems(topic, adhoc, lookback, routeAgent, items = _allLookbackItems(adhoc, lookback),
+  selection = _lookbackSelections.get(_lookbackSelectionKey(topic, lookback, routeAgent))) {
+  return items.filter(item =>
     !selection || selection.ids.has(item.id) === selection.cleared);
 }
 
@@ -4770,11 +4808,14 @@ function updateInContextMarkers() {
 
   // Lookback selection is a single-target-only concept — broadcast heads
   // don't carry a numeric lookback.
-  const activeItems = singleTarget?.adhoc && singleTarget.lookback > 0
-    ? _activeLookbackItems(singleTarget.topic, singleTarget.adhoc, singleTarget.lookback, singleTarget.agent, singleTarget.routeAgent) : [];
+  const lookbackItems = singleTarget ? _allLookbackItems(singleTarget.adhoc, singleTarget.lookback) : [];
+  const activeItems = singleTarget
+    ? _activeLookbackItems(singleTarget.topic, singleTarget.adhoc, singleTarget.lookback, singleTarget.routeAgent, lookbackItems) : [];
   const activeIdSet = new Set(activeItems.map(i => i.id));
+  const lookbackWindowIds = new Set(lookbackItems.map(i => i.id));
+  const selectedPinIds = new Set(targets.flatMap(({ topic }) => getSelectedPins(topic).map(item => Number(item.id))));
 
-  document.querySelectorAll('#messages .history-item.assistant:not(.msg-thinking)').forEach(el => {
+  document.querySelectorAll('#messages .msg.assistant:not(.msg-thinking)').forEach(el => {
     const ctxSpan = el.querySelector('.user-ctx');
     const msgId = el.dataset.msgId ? parseInt(el.dataset.msgId) : null;
 
@@ -4794,6 +4835,7 @@ function updateInContextMarkers() {
 
     // Reflect lookback selection state on the pin button
     const pinBtn = el.querySelector('.msg-pin-btn');
+    el.classList.toggle('pinned-sel', selectedPinIds.has(msgId) && !lookbackWindowIds.has(msgId));
     el.classList.toggle('lookback-sel', selectedForLookback);
     if (pinBtn) pinBtn.classList.toggle('lookback-sel', selectedForLookback);
   });
@@ -6039,23 +6081,40 @@ async function sendMessage(text, opts = {}) {
   let flowRunIdEmitted = false;
   const lookbackKey = _lookbackSelectionKey(topic, lookback, agent);
   const lookbackSelection = adhoc && lookback > 0 && !opts.retryContext
-    ? _lookbackSelections.get(lookbackKey) : null;
-  const lookbackExcludedIds = opts.retryContext?.lookbackExcludedIds
-    ?? (lookbackSelection?.cleared ? [] : [...(lookbackSelection?.ids || [])]);
-  const lookbackViaPins = opts.retryContext?.lookbackViaPins
-    ?? (!!opts.retryContext || !!lookbackSelection?.cleared);
+    ? (_lookbackSelections.get(lookbackKey) ?? null) : null;
   const consumeLookbackSelection = () => {
     if (lookbackSelection && _lookbackSelections.get(lookbackKey) === lookbackSelection) {
       _lookbackSelections.delete(lookbackKey);
+      refreshContextIndicators({ force: true });
     }
   };
-  const shellLookbackIds = nativeShell && !opts.retryContext
-    ? _activeLookbackItems(topic, adhoc, lookback, agent).map(item => item.id) : [];
   if (updateComposerRoute) {
     setTopicChip(topic, agent, adhoc, lookback, { route, chainTarget, chainTargetFresh, chainOperator, chainRounds, chainTargetTopic, broadcastAgents, flowOrigins, suppressTurnCount: suppressChipTurnCount });
   }
   const submittedChip = stickyChip;
   const { selectedPins, stagedFiles } = opts.cartSnapshot || contextCartSnapshot(topic);
+  // Reloads remove the previous transcript before the first page arrives.
+  const searchLookbackItems = opts.searchLookbackItems;
+  const submittedHistoryGeneration = historyGeneration;
+  if (adhoc && lookback > 0 && !opts.retryContext && !searchLookbackItems && firstHistoryPage) {
+    await firstHistoryPage;
+  }
+  // A later navigation must not supply context to an already submitted turn.
+  const historyChanged = submittedHistoryGeneration !== historyGeneration;
+  const historyLookbackFailed = !searchLookbackItems && !historyChanged && firstHistoryPageFailed;
+  const serverLookbackExclusions = opts.retryContext
+    ? opts.retryContext.serverLookbackExclusions
+    : !nativeShell && adhoc && lookback > 0 && historyLookbackFailed && !lookbackSelection?.cleared
+      ? [...(lookbackSelection?.ids ?? [])] : null;
+  const lookbackItems = opts.retryContext || serverLookbackExclusions
+    ? [] : (searchLookbackItems ?? (historyChanged ? [] : _allLookbackItems(adhoc, lookback)));
+  const lookbackWindowIds = new Set(lookbackItems.map(item => item.id));
+  const selectedLookbackItems = opts.retryContext?.lookbackItems
+    ?? _activeLookbackItems(topic, adhoc, lookback, agent, lookbackItems, lookbackSelection)
+      .map(({ id, topic, agent, content }) => ({ id, topic, agent, content: content.replace(/\s+/g, ' ').slice(0, 90) }));
+  const lookbackIds = !nativeShell && adhoc && lookback > 0 && historyLookbackFailed && lookbackSelection?.cleared
+    ? [...lookbackSelection.ids].sort((a, b) => a - b)
+    : selectedLookbackItems.map(item => item.id);
   const sendTime = new Date().toISOString();
   const liveHiddenByScope = !shouldShowPendingTurn({ topic, agent, adhoc, flow_route: flowRoute });
 
@@ -6582,8 +6641,8 @@ async function sendMessage(text, opts = {}) {
       updateComposerRoute: false,
       retryContext: {
         pins: _contextIds,
-        lookbackViaPins,
-        lookbackExcludedIds,
+        serverLookbackExclusions,
+        lookbackItems: selectedLookbackItems,
         mem: _includeTopicMemory,
         attachedFiles: _attachedFiles,
       },
@@ -6777,8 +6836,9 @@ async function sendMessage(text, opts = {}) {
     const fileIds = _attachedFiles.map(file => file.id).filter(Boolean);
     const pinIds = nativeShell ? [] : adhoc ? (reportedContextIds ?? _contextIds) : _contextIds;
     const revision = !nativeShell && _includeTopicMemory ? _topicMemoryForSend.revision : null;
+    const cartAgent = adhoc ? (resolvedAgent || _effectiveAgent) : _effectiveAgent;
     savePendingCartTurn(msgId, fileIds.length || pinIds.length || revision
-      ? { topic, agent: _effectiveAgent, adhoc, fileIds, pinIds, revision, lookback }
+      ? { topic, agent: cartAgent, adhoc, fileIds, pinIds, revision, lookback, lookbackItems: selectedLookbackItems }
       : null);
   }
 
@@ -6787,9 +6847,10 @@ async function sendMessage(text, opts = {}) {
     saveCartTurn();
     clearPendingContext();
     clearPendingContext = trackPendingCartContext(
-      { topic, agent: _effectiveAgent, adhoc },
+      { topic, agent: adhoc ? (resolvedAgent || _effectiveAgent) : _effectiveAgent, adhoc },
       adhoc ? (reportedContextIds ?? _contextIds) : _contextIds,
       _includeTopicMemory ? _topicMemoryForSend.revision : null,
+      selectedLookbackItems,
     );
   }
 
@@ -6846,6 +6907,7 @@ async function sendMessage(text, opts = {}) {
             return;
           }
           bubble.classList.add('history-item');
+          if (resolvedAgent) bubble.dataset.agent = resolvedAgent;
           bubble._historyContent = raw;
           addPinButton(bubble, msgId, topic, resolvedAgent, data.session_id || null);
           addBookmarkButton(bubble, msgId, topic, resolvedAgent);
@@ -6882,6 +6944,7 @@ async function sendMessage(text, opts = {}) {
           liveCtxSpan.dataset.hasTrace = _hasTraceContent(data.status_raw, storedTools.length ? storedTools : liveToolEvents, data.content || '') ? 'true' : 'false';
           renderCompletionTools(storedTools.length ? storedTools : liveToolEvents);
           addCompletionTimestamp();
+          refreshContextIndicators({ force: true });
           if (wasAtBottom) scrollToRevealBubble(bubble);
           else restoreTranscriptPosition(position);
           if (flowRunId && msgId) watchFlowRun(flowRunId, msgId, flowRoute || route);
@@ -6985,8 +7048,8 @@ async function sendMessage(text, opts = {}) {
       ? selectedPins.map(item => item.id)
       : _injectablePinnedIds(topic, _effectiveAgent, adhoc, selectedPins);
     const extraPinnedIds = Array.isArray(opts.extraPinnedIds) ? opts.extraPinnedIds : [];
-    const explicitLookbackIds = lookbackSelection?.cleared ? lookbackSelection.ids : shellLookbackIds;
-    _contextIds = [...new Set([...explicitLookbackIds, ...pinnedIds, ...extraPinnedIds])];
+    const excludedIds = new Set(serverLookbackExclusions ?? lookbackWindowIds);
+    _contextIds = [...new Set([...lookbackIds, ...pinnedIds.filter(id => !excludedIds.has(id)), ...extraPinnedIds])];
     _attachedFiles = getAttachmentsForSend(topic, stagedFiles, availability, opts.broadcastTarget);
   }
   if (!nativeShell) {
@@ -7001,9 +7064,9 @@ async function sendMessage(text, opts = {}) {
   const chatPayload = {
     message, topic, agent, lookback, adhoc, source,
     ...(flowRoute ? { flow_route: flowRoute, ...(flowRunId ? { flow_run_id: flowRunId } : {}) } : {}),
-    ...(!nativeShell && adhoc && lookback > 0 && lookbackViaPins ? { lookback_via_pins: true } : {}),
-    ...(!nativeShell && adhoc && lookback > 0 && !lookbackViaPins && lookbackExcludedIds.length
-      ? { lookback_excluded_ids: lookbackExcludedIds } : {}),
+    ...(!nativeShell && adhoc && lookback > 0
+      ? (serverLookbackExclusions ? { lookback_excluded_ids: serverLookbackExclusions } : { lookback_via_pins: true })
+      : {}),
     ...(_includeTopicMemory ? { include_topic_memory: true } : {}),
     ...(_contextIds.length ? { pinned_ids: _contextIds } : {}),
     ...(_attachedFiles.length ? { attached_paths: _attachedFiles.map(f => f.path) } : {}),
@@ -7236,6 +7299,12 @@ async function sendMessage(text, opts = {}) {
                 }
               }
               if (updateComposerRoute && stickyChip === submittedChip) {
+                const resolvedLookbackKey = _lookbackSelectionKey(topic, lookback, resolvedAgent);
+                const currentSelection = _lookbackSelections.get(lookbackKey);
+                if (adhoc && lookback > 0 && resolvedLookbackKey !== lookbackKey && currentSelection) {
+                  _lookbackSelections.set(resolvedLookbackKey, currentSelection);
+                  _lookbackSelections.delete(lookbackKey);
+                }
                 setTopicChip(topic, resolvedAgent, resolvedAdhoc, lookback, {
                   route,
                   chainTarget,
@@ -7243,6 +7312,7 @@ async function sendMessage(text, opts = {}) {
                   chainOperator,
                   chainRounds,
                   chainTargetTopic,
+                  followHistoryFilter: !(adhoc && lookback > 0),
                   suppressTurnCount: suppressChipTurnCount,
                 });
               }
@@ -7413,7 +7483,7 @@ async function sendMessage(text, opts = {}) {
             renderLiveContext();
             liveCtxSpan.dataset.mem = _includeTopicMemory ? 'true' : 'false';
             markSessionContextDelivered(lastSessionId);
-            updateInContextMarkers();
+            refreshContextIndicators({ force: true });
             eventName = null;
 
           } else if (eventName === 'error') {
@@ -9100,7 +9170,7 @@ function appendHistoryItem(item, container) {
   if (item.id) asstBubble.dataset.msgId = String(item.id);
   asstBubble.dataset.topic = item.topic || 'default';
   if (item.agent) asstBubble.dataset.agent = item.agent;
-  asstBubble.dataset.lookbackEligible = String(!item.adhoc && (!item.status || item.status === 'done'));
+  asstBubble.dataset.lookbackEligible = String(!item.status || item.status === 'done');
   if (item.session_id) asstBubble.dataset.sessionId = item.session_id;
 
   const asstHeader = document.createElement('div');
@@ -9236,6 +9306,7 @@ function insertCompletedHistoryItem(item, { reconcile = false, followBottom = is
     else scrollToRevealBubble(bubble);
   }
   else if (anchorAboveViewport) messages.scrollTop += messages.scrollHeight - previousHeight;
+  refreshContextIndicators({ force: true });
   return bubble;
 }
 
@@ -9345,9 +9416,6 @@ async function replacePendingWithStoredItem(item, wipBubble, onStored = null, on
     insertCompletedHistoryItem(data, { followBottom: position.atBottom });
     if (!position.atBottom) restoreTranscriptPosition(position);
     if (data.agent && !data.adhoc) refreshComposerSessionCount(data.topic || item.topic || 'default', data.agent);
-    updateInContextMarkers();
-    updatePinCount();
-    if (pinPanel.classList.contains('open')) renderPinPanel();
     refreshAllRevertButtons();
   } catch {} finally {
     // Local WS sends already refresh through their completion callbacks.
@@ -9931,6 +9999,7 @@ async function reconcileRenderedHistory() {
         messages.insertBefore(replacement, next);
       }
       if (changed) {
+        refreshContextIndicators({ force: true });
         refreshDateDividers();
         restoreTranscriptPosition(position);
         updateScrollButtonVisibility();
@@ -18198,9 +18267,6 @@ function refreshPinnedContextUi() {
   document.querySelectorAll('.msg-pin-btn[data-msg-id]').forEach(btn => {
     btn.classList.toggle('pinned', pinnedIds.has(Number(btn.dataset.msgId)));
   });
-  document.querySelectorAll('.msg.assistant[data-msg-id]').forEach(bubble => {
-    bubble.classList.toggle('pinned-sel', pinnedIds.has(Number(bubble.dataset.msgId)));
-  });
   updateInContextMarkers();
   updatePinCount();
   if (pinPanel.classList.contains('open')) renderPinPanel();
@@ -18667,11 +18733,11 @@ function hasPendingCartMemory(target, revision) {
   return !!turns && Array.from(turns).some(turn => turn.revision === revision);
 }
 
-function trackPendingCartContext(target, pinIds, revision) {
+function trackPendingCartContext(target, pinIds, revision, lookbackItems = []) {
   if (!pinIds.length && !revision) return () => {};
   const key = contextCartRouteKey(target);
   const turns = pendingCartContextByRoute.get(key) || new Set();
-  const turn = { pinIds, revision };
+  const turn = { pinIds, revision, lookbackItems: lookbackItems.filter(item => pinIds.includes(item.id)) };
   turns.add(turn);
   pendingCartContextByRoute.set(key, turns);
   refreshContextCartUi();
@@ -18702,7 +18768,7 @@ function restorePendingCartTurns() {
   for (const [id, turn] of Object.entries(readPendingCartTurns())) {
     const { fileIds, pinIds, revision, topic, agent, adhoc, lookback } = turn;
     const settleFiles = trackAttachmentSend(turn, fileIds.map(id => ({ id })));
-    const clearContext = trackPendingCartContext(turn, pinIds, revision);
+    const clearContext = trackPendingCartContext(turn, pinIds, revision, turn.lookbackItems);
     async function reconcile() {
       try {
         const res = await fetch(`/chat/${id}/status`);
@@ -18783,21 +18849,28 @@ function _attachedFilesState(target = _currentContextTarget(), files = getAttach
 
 function updatePinCount() {
   const target = _currentContextTarget();
-  const { topic, agent, adhoc, lookback, routeAgent } = target;
+  const { topic, adhoc, lookback, routeAgent } = target;
   const heads = stickyChip?.broadcastAgents;
   const targets = heads
     ? heads.map(head => ({ topic: head.topic, agent: head.agent, adhoc: !!head.fresh }))
     : [target];
-  const lookbackItems = heads ? [] : _allLookbackItems(topic, adhoc, lookback, agent);
-  const queuedLookback = new Set(heads ? []
-    : _activeLookbackItems(topic, adhoc, lookback, agent, routeAgent).map(item => item.id));
-  const pins = new Map([...getPinnedItems(), ...lookbackItems].map(item => [item.id, item]));
-  let ready = 0;
+  const lookbackItems = heads ? [] : _allLookbackItems(adhoc, lookback);
+  const lookbackWindowIds = new Set(lookbackItems.map(item => item.id));
+  let ready = _activeLookbackItems(topic, adhoc, lookback, routeAgent, lookbackItems).length;
   let sending = 0;
-  let available = 0;
+  let available = lookbackItems.length - ready;
+  const pins = new Map(getPinnedItems().map(item => [item.id, item]));
+  for (const destination of targets) {
+    for (const turn of pendingCartContextByRoute.get(contextCartRouteKey(destination)) || []) {
+      for (const item of turn.lookbackItems) {
+        if (!pins.has(item.id)) pins.set(item.id, item);
+      }
+    }
+  }
   for (const item of pins.values()) {
+    if (lookbackWindowIds.has(item.id)) continue;
     const states = targets.map(destination => _pinStatus(item, destination,
-      queuedLookback.has(item.id) || item.selectedTrees?.includes(_memoryRootTopic(destination.topic))));
+      item.selectedTrees?.includes(_memoryRootTopic(destination.topic))));
     if (states.some(state => !state.disabled && state.checked)) ready++;
     else if (states.some(state => state.text === 'Sending')) sending++;
     else if (states.some(state => !state.disabled)) available++;
@@ -18866,15 +18939,21 @@ function renderPinPanel() {
   const clearBtn = document.getElementById('pin-panel-clear');
   const clearFilesBtn = document.getElementById('pin-panel-clear-files');
   const target = _currentContextTarget();
-  const { topic, agent, adhoc, lookback, routeAgent } = target;
-  const lookbackItems = _allLookbackItems(topic, adhoc, lookback, agent);
+  const { topic, adhoc, lookback, routeAgent } = target;
+  const lookbackItems = _allLookbackItems(adhoc, lookback);
   const lookbackIds = new Set(lookbackItems.map(item => item.id));
   const selectedIds = new Set([
-    ..._activeLookbackItems(topic, adhoc, lookback, agent, routeAgent).map(item => item.id),
-    ...getSelectedPins(topic).map(item => item.id),
+    ..._activeLookbackItems(topic, adhoc, lookback, routeAgent, lookbackItems).map(item => item.id),
+    ...getSelectedPins(topic).filter(item => !lookbackIds.has(item.id)).map(item => item.id),
   ]);
   const manualPinIds = new Set(items.map(item => item.id));
-  const mergedItems = [...lookbackItems, ...items.filter(item => !lookbackIds.has(item.id))];
+  const pendingLookbackItems = new Map();
+  for (const turn of pendingCartContextByRoute.get(contextCartRouteKey(target)) || []) {
+    for (const item of turn.lookbackItems) {
+      if (!lookbackIds.has(item.id) && !manualPinIds.has(item.id)) pendingLookbackItems.set(item.id, item);
+    }
+  }
+  const mergedItems = [...lookbackItems, ...items.filter(item => !lookbackIds.has(item.id)), ...pendingLookbackItems.values()];
   if (clearBtn) clearBtn.disabled = mergedItems.length === 0 && !(adhoc && lookback > 0);
   let html = '';
   const memoryState = _topicMemoryState();
@@ -18896,7 +18975,13 @@ function renderPinPanel() {
   if (mergedItems.length) {
     html += `<div class="pin-section-label">Pinned</div>`;
     mergedItems.forEach(item => {
-      const st = _pinStatus(item, target, selectedIds.has(item.id));
+      const st = lookbackIds.has(item.id)
+        ? {
+          text: hasPendingCartPin(target, item.id) ? 'Sending' : '',
+          checked: selectedIds.has(item.id),
+          disabled: false,
+        }
+        : _pinStatus(item, target, selectedIds.has(item.id));
       const tag = _pinTagStr(item);
       const preview = (item.content || '').replace(/\s+/g, ' ').slice(0, 90);
       const itemCls = lookbackIds.has(item.id) ? 'pin-item pin-item-lookback' : 'pin-item';
@@ -18959,11 +19044,9 @@ function renderPinPanel() {
       const id = Number(checkbox.dataset.pinSelect);
       if (lookbackIds.has(id)) {
         _setLookbackSelected(topic, lookback, routeAgent, id, selected);
-      }
-      if (manualPinIds.has(id)) {
-        setPinSelected(id, topic, selected);
-      } else {
         refreshPinnedContextUi();
+      } else {
+        setPinSelected(id, topic, selected);
       }
       listEl.querySelector(`[data-pin-select="${id}"]`)?.focus({ preventScroll: true });
     });
@@ -18990,12 +19073,6 @@ function renderPinPanel() {
     btn.addEventListener('click', () => {
       const id = Number(btn.dataset.id);
       setPinnedItems(getPinnedItems().filter(i => i.id !== id));
-      document.querySelectorAll(`.msg-pin-btn[data-msg-id="${id}"]`)
-        .forEach(b => b.classList.remove('pinned'));
-      document.querySelectorAll(`.msg.assistant[data-msg-id="${id}"]`)
-        .forEach(b => b.classList.remove('pinned-sel'));
-      updatePinCount();
-      renderPinPanel();
     });
   });
 }
@@ -19300,25 +19377,24 @@ function addPinButton(bubbleEl, msgId, topic, agent, sessionId = null) {
   if (sessionId) bubbleEl.dataset.sessionId = sessionId;
   if (getPinnedItems().find(i => i.id === msgId)) {
     btn.classList.add('pinned');
-    bubbleEl.classList.add('pinned-sel');
+    bubbleEl.classList.toggle('pinned-sel', getSelectedPins(_currentContextTarget().topic).some(item => item.id === msgId));
   }
   btn.addEventListener('click', e => {
     e.stopPropagation();
+    const target = _currentContextTarget();
     const pinned = getPinnedItems();
-    if (pinned.find(i => i.id === msgId)) {
-      setPinnedItems(pinned.filter(i => i.id !== msgId));
-      btn.classList.remove('pinned');
-      bubbleEl.classList.remove('pinned-sel');
-    } else if (btn.classList.contains('lookback-sel')) {
-      const target = _currentContextTarget();
-      _setLookbackSelected(target.topic, target.lookback, target.routeAgent, msgId, false);
+    const lookbackItems = _allLookbackItems(target.adhoc, target.lookback);
+    if (lookbackItems.some(item => item.id === msgId)) {
+      const selected = _activeLookbackItems(target.topic, target.adhoc, target.lookback, target.routeAgent, lookbackItems)
+        .some(item => item.id === msgId);
+      _setLookbackSelected(target.topic, target.lookback, target.routeAgent, msgId, !selected);
       updateInContextMarkers();
+    } else if (pinned.find(i => i.id === msgId)) {
+      setPinnedItems(pinned.filter(i => i.id !== msgId));
     } else {
       const text = _messageBodyText(bubbleEl).slice(0, 300);
       const sid = bubbleEl.dataset.sessionId || null;
-      setPinnedItems([...pinned, { id: msgId, topic, agent: agent || null, session_id: sid, content: text, selectedTrees: [_memoryRootTopic(_currentContextTarget().topic)] }]);
-      btn.classList.add('pinned');
-      bubbleEl.classList.add('pinned-sel');
+      setPinnedItems([...pinned, { id: msgId, topic, agent: agent || null, session_id: sid, content: text, selectedTrees: [_memoryRootTopic(target.topic)] }]);
     }
     updatePinCount();
     if (pinPanel.classList.contains('open')) renderPinPanel();
@@ -19420,10 +19496,6 @@ async function replyToMessage(bubbleEl, topic, agent, adhoc) {
   }
   const text = _messageBodyText(bubbleEl).slice(0, 300);
   setPinnedItems([...pinned, { id: msgId, topic: msgTopic, agent: msgAgent, session_id: sid, content: text, selectedTrees: [_memoryRootTopic(msgTopic)] }]);
-  bubbleEl.querySelector(`.msg-pin-btn[data-msg-id="${msgId}"]`)?.classList.add('pinned');
-  bubbleEl.classList.add('pinned-sel');
-  updatePinCount();
-  if (pinPanel.classList.contains('open')) renderPinPanel();
 }
 
 async function _navigateToDeepDive(topic, agent, adhoc, status = 'done') {
@@ -19794,7 +19866,11 @@ async function showScopeOptions(kind, query = '') {
             if (document.getElementById('filter-scope-picker').hidden) input.focus();
             else { scopeInput.focus(); closeScopeOptions(kind); }
           } else {
-            if (value === '#all') applyHistoryFilter({ explicitAll: true });
+            if (value === '#all') {
+              const suggestedScope = searchScopeContext;
+              applyHistoryFilter({ explicitAll: true });
+              searchScopeContext = suggestedScope;
+            }
             document.getElementById('search-bar-keywords').focus();
           }
         });

@@ -4892,6 +4892,7 @@ body {
   background: var(--surface-3);
 }
 .composer-tool-btn[hidden] { display: none; }
+#chip-actions .composer-tool-btn { overflow: hidden; }
 #chip-actions .composer-tool-btn svg,
 #pin-btn svg {
   width: 16px;
