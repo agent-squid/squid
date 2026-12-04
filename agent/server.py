@@ -564,6 +564,11 @@ _HOST_ENDPOINTS = {
 _PUBLIC_ENDPOINTS = {
     ("GET", "/instance/pair"),
     ("GET", "/favicon.png"),
+    ("GET", "/manifest.webmanifest"),
+    ("GET", "/icons/icon-192.png"),
+    ("GET", "/icons/icon-512.png"),
+    ("GET", "/icons/maskable-192.png"),
+    ("GET", "/icons/maskable-512.png"),
     ("POST", "/instance/exchange"),
     ("GET", "/sw.js"),
 }

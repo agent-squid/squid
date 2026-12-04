@@ -100,6 +100,15 @@ def test_browser_gate_protects_http_and_websocket(tmp_path, monkeypatch):
     assert "Generate pairing QR" in guide.text
     assert "Locked out remotely?" in guide.text
     assert client.get("/favicon.png").status_code == 200
+    manifest = client.get("/manifest.webmanifest")
+    assert manifest.status_code == 200
+    for icon in manifest.json()["icons"]:
+        assert client.get(icon["src"]).status_code == 200
+        assert client.head(icon["src"]).status_code == 200
+    assert client.head("/manifest.webmanifest").status_code == 200
+    assert client.get("/icons/private.png").status_code == 401
+    assert client.get("/app.js").status_code == 401
+    assert client.post("/manifest.webmanifest").status_code == 401
     assert client.get("/topics").status_code == 401
     assert client.post("/cmd", headers=origin, json={"command": "list"}).status_code == 401
     assert set(client.get("/health").json()) == {"status", "boot_time"}
