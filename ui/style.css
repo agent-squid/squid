@@ -3612,8 +3612,33 @@ body {
     border: none;
   }
   #file-modal-header {
+    display: grid;
+    grid-template-columns: auto minmax(0, 1fr);
+    reading-flow: grid-rows;
     gap: 0.25rem;
     padding: 0.3rem 0.45rem;
+  }
+  #file-modal-header .fv-header-actions {
+    justify-content: flex-end;
+    flex-wrap: wrap;
+    min-width: 0;
+  }
+  #file-modal-breadcrumb {
+    grid-area: 2 / 1 / 3 / -1;
+    display: block;
+    overflow: visible;
+    white-space: normal;
+  }
+  #file-modal-breadcrumb .fv-crumb {
+    display: inline-block;
+    max-width: 100%;
+    overflow-wrap: anywhere;
+    vertical-align: top;
+    color: var(--text-muted);
+  }
+  #file-modal-breadcrumb .fv-crumb-current {
+    color: var(--text);
+    font-weight: 600;
   }
   #file-modal-header .fv-nav-btn,
   #file-modal-header .fv-action-btn,
@@ -5351,6 +5376,7 @@ button {
   }
 
   .view { padding-top: var(--mobile-view-top-space); }
+  #view-files { padding-top: 0; }
   #view-chat {
     padding-top: 0;
     --composer-controls-height: calc(2 * var(--composer-button-height) + var(--composer-row-gap));

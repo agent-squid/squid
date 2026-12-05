@@ -20771,19 +20771,22 @@ function openFileViewer(initialPath, initialLine, initialEndLine, inlineContaine
       const el = document.createElement(isLast ? 'span' : 'a');
       el.className = 'fv-crumb' + (isLast ? ' fv-crumb-current' : '');
       el.textContent = label;
-      if (!isLast) {
+      if (isLast) {
+        el.setAttribute('aria-current', 'location');
+      } else {
         el.href = '#';
+        if (crumbPath === '/') el.setAttribute('aria-label', 'Root directory');
         el.addEventListener('click', e => { e.preventDefault(); navigate(crumbPath); });
       }
       breadcrumb.appendChild(el);
     };
     addCrumb('/', parts.length ? '/' : null);
     parts.forEach((part, i) => {
-      addSep();
+      if (i > 0) addSep();
       const isLast = i === parts.length - 1;
       addCrumb(part, isLast ? null : '/' + parts.slice(0, i + 1).join('/'));
     });
-    if (window.matchMedia?.('(max-width: 768px)').matches) {
+    if (window.matchMedia?.('(720px < width <= 768px)').matches) {
       requestAnimationFrame(() => { breadcrumb.scrollLeft = breadcrumb.scrollWidth; });
     }
   }
