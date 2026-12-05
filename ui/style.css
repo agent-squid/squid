@@ -278,6 +278,8 @@ body {
 #view-chat {
   position: relative;
   container: chat / size;
+  --chat-row-gap: 1rem;
+  row-gap: var(--chat-row-gap);
   --composer-button-height: 40px;
   --composer-controls-height: var(--composer-button-height);
   --composer-row-gap: 0.4rem;
@@ -4803,12 +4805,18 @@ body {
   padding: 0 0.35rem;
 }
 #tag-bar {
-  display: flex;
+  display: none;
   flex-shrink: 0;
   flex-wrap: wrap;
   align-items: center;
   gap: 0.4rem;
   min-height: 0;
+}
+#tag-bar:has(> :is(#session-advisory:not([hidden]), #search-bar.active, .restore-hint)) {
+  display: flex;
+}
+#tag-bar:has(> #search-bar.active) {
+  margin-bottom: calc(var(--composer-row-gap) - var(--chat-row-gap));
 }
 #auth-panel,
 #agents-auth-panel {

@@ -19927,7 +19927,8 @@ async function stashComposerAndEdit(command) {
     document.getElementById('tag-bar').appendChild(hint);
     setTimeout(() => {
       hint.classList.add('fade');
-      hint.addEventListener('transitionend', () => hint.remove(), { once: true });
+      // A hidden tag bar can prevent the fade transition from completing.
+      setTimeout(() => hint.remove(), 600);
     }, 1800);
   }
   input.value = command;
