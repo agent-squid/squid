@@ -201,6 +201,15 @@ def pairing_page():
   .bubble p {{ font-size: clamp(.82rem, 2vw, 1rem); line-height: 1.35; }}
   section {{ border-top: 1px solid var(--line); margin-top: 1.5rem; padding-top: 1rem; }}
   h2 {{ font-size: 1rem; margin: 0 0 .55rem; }}
+  form {{ display: flex; flex-wrap: wrap; gap: .5rem; }}
+  form label {{ flex-basis: 100%; }}
+  form input, form button {{
+    box-sizing: border-box; min-height: 2.75rem; padding: .5rem .75rem;
+    font: inherit; border: 1px solid var(--line); border-radius: .4rem;
+  }}
+  form input {{ flex: 1 1 15rem; min-width: 0; background: var(--bubble); color: inherit; }}
+  form button {{ background: var(--accent); color: #0f0f13; cursor: pointer; }}
+  form button:disabled {{ opacity: .65; }}
   ol {{ margin: 0; padding-left: 1.3rem; }}
   li + li {{ margin-top: .4rem; }}
   code {{
@@ -216,17 +225,24 @@ def pairing_page():
     </div>
   </header>
   <section>
+    <form id="pair-link-form">
+      <label for="pair-link">Pairing link</label>
+      <input id="pair-link" type="url" required autocomplete="off" autocapitalize="none" spellcheck="false">
+      <button type="submit">Connect</button>
+    </form>
+  </section>
+  <section>
     <h2>On the Squid host</h2>
     <ol>
       <li>Run <code>agentsquid pair-browser</code> in a terminal.</li>
-      <li>Open the link it prints in this browser within five minutes.</li>
+      <li>Open the link it prints or paste it above within five minutes.</li>
     </ol>
   </section>
   <section>
     <h2>On a phone or another Tailscale device</h2>
     <ol>
       <li>In an already paired browser, enter <code>/remote</code> and select Tailscale.</li>
-      <li>Choose <strong>Generate pairing QR</strong>, then scan it or open the copied HTTPS link on this device.</li>
+      <li>Choose <strong>Generate pairing QR</strong>, then scan it, open the copied HTTPS link, or paste it above.</li>
     </ol>
   </section>
   <section>
@@ -237,26 +253,69 @@ def pairing_page():
   </section>
 </main>
 <script nonce="{nonce}">
-  const code = new URLSearchParams(location.hash.slice(1)).get('code');
-  history.replaceState(null, '', location.pathname);
-  if (code) {{
-    const status = document.getElementById('status');
-    status.textContent = 'Pairing browser…';
-    fetch('/instance/exchange', {{
-      method: 'POST',
-      headers: {{'Content-Type': 'application/json'}},
-      body: JSON.stringify({{code}})
-    }}).then(response => {{
-      if (response.ok) location.replace('/');
-      else status.textContent = 'Pairing failed. Generate a fresh link with agentsquid pair-browser.';
-    }}).catch(() => {{
-      status.textContent = 'Could not reach Squid. Generate a fresh pairing link and try again.';
-    }});
+  const form = document.getElementById('pair-link-form');
+  const input = document.getElementById('pair-link');
+  const button = form.querySelector('button');
+  const status = document.getElementById('status');
+
+  function pairingCode(url) {{
+    return new URLSearchParams(url.hash.slice(1)).get('code');
   }}
+
+  async function exchange(code) {{
+    if (button.disabled) return;
+    button.disabled = true;
+    status.textContent = 'Pairing browser…';
+    try {{
+      const response = await fetch('/instance/exchange', {{
+        method: 'POST',
+        headers: {{'Content-Type': 'application/json'}},
+        body: JSON.stringify({{code}})
+      }});
+      if (response.ok) {{
+        input.value = '';
+        location.replace('/');
+        return;
+      }}
+      status.textContent = 'Pairing failed. The link may be invalid, expired, or already used. Generate a fresh link.';
+    }} catch {{
+      status.textContent = 'Could not reach Squid. Try again.';
+    }}
+    button.disabled = false;
+  }}
+
+  form.addEventListener('submit', event => {{
+    event.preventDefault();
+    let link;
+    try {{
+      link = new URL(input.value.trim());
+    }} catch {{
+      status.textContent = 'Paste the full Squid pairing link.';
+      return;
+    }}
+    const localHosts = ['localhost', '127.0.0.1'];
+    const sameLocalInstance = localHosts.includes(link.hostname)
+      && localHosts.includes(location.hostname)
+      && link.protocol === location.protocol && link.port === location.port;
+    if (link.origin !== location.origin && !sameLocalInstance) {{
+      status.textContent = 'This pairing link uses a different Squid address.';
+      return;
+    }}
+    const code = pairingCode(link);
+    if (link.pathname !== location.pathname || !code) {{
+      status.textContent = 'Paste the full Squid pairing link.';
+      return;
+    }}
+    exchange(code);
+  }});
+
+  const code = pairingCode(location);
+  history.replaceState(null, '', location.pathname);
+  if (code) exchange(code);
 </script>
 </html>""", headers={
         "Cache-Control": "no-store",
-        "Content-Security-Policy": f"default-src 'none'; script-src 'nonce-{nonce}'; style-src 'nonce-{nonce}'; img-src 'self'; connect-src 'self'; frame-ancestors 'none'",
+        "Content-Security-Policy": f"default-src 'none'; script-src 'nonce-{nonce}'; style-src 'nonce-{nonce}'; img-src 'self'; connect-src 'self'; form-action 'none'; frame-ancestors 'none'",
         "Referrer-Policy": "no-referrer",
     })
 
