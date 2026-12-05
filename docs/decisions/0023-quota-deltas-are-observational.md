@@ -41,6 +41,13 @@ per-session ledger.
   retry timers must never launch the quota command. Antigravity samples once
   after a successful turn or on an explicit gauge refresh. Its delta covers
   consecutive successful readings of the same bucket and reset window.
+- Share gauge readings across browsers and devices on the server. Each
+  provider gets at most one upstream read every 30 seconds. Turn-boundary
+  samples may request a reading as recent as 5 seconds. After an upstream
+  failure, serve the last good reading for up to 30 minutes, marked
+  stale. A stale reading is displayed but never bounds a quota delta. Back off for
+  60 seconds, or 5 minutes and any longer `Retry-After` after a rate limit.
+  Do not cache credential failures.
 
 - Treat `quota_before`, `quota_after`, and `quota_delta` as observations of the
   backend-wide quota meter during a prompt's wall-clock interval.

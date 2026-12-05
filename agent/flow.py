@@ -884,6 +884,7 @@ async def _dispatch_claimed_durable_step(flow_run_id: str, step: dict) -> bool:
         else:
             prompt = route_prompt + '\nRoute: ' + dispatch['route'] + '\nCurrent origin step: @' + dispatch['agent']
     running = False
+    prepared = None
     try:
         prepared = await _prepare_chat_turn(
             message=prompt, topic=dispatch["topic"], agent=dispatch["agent"],
@@ -919,6 +920,11 @@ async def _dispatch_claimed_durable_step(flow_run_id: str, step: dict) -> bool:
             pass
         return True
     except Exception as exc:
+        run = get_flow_run(flow_run_id)
+        if isinstance(prepared, dict) and run and run["status"] == "cancelled":
+            from .stats_db import mark_assistant_cancelled
+            mark_assistant_cancelled(prepared["asst_msg_id"], "Flow stopped")
+            return False
         log.exception("durable Flow dispatch failed flow_run_id=%s step_id=%s", flow_run_id, step["step_id"])
         transition_flow_step(
             flow_run_id, step["step_id"], "running" if running else "claimed",
@@ -1184,10 +1190,41 @@ async def recover_durable_flows(*, startup: bool = False) -> dict[str, int]:
     return {"reconciled": reconciled, "dispatched": dispatched}
 
 
+FLOW_STOP_REASON = "Stopped by user"
+
+
+async def drain_stopped_flows(dispatcher, flow_run_id=None):
+    """Retry stopping active turns after the durable Flow freeze commits."""
+    from . import continuations, stats_db
+    from .runners import get_active_msg_ids
+
+    def pending():
+        active = set(get_active_msg_ids())
+        with stats_db._connection() as conn:
+            rows = conn.execute("""
+                SELECT m.id AS child_id,m.topic,m.status
+                FROM flow_runs r JOIN flow_steps s USING (flow_run_id)
+                JOIN chat_messages m ON m.id=s.assistant_msg_id
+                WHERE r.status='cancelled' AND r.cancellation_reason=?
+                  AND (? IS NULL OR r.flow_run_id=?)
+                  AND m.status IN ('pending','cancelled')
+            """, (FLOW_STOP_REASON, flow_run_id, flow_run_id))
+            return [dict(row, cancel_requested=True) for row in rows
+                    if row['status'] == 'pending' or row['child_id'] in active]
+
+    await continuations.cancel_descendants(dispatcher, await continuations.call(pending), reason="Flow stopped")
+
+
 async def maintain_durable_flows() -> None:
     """Periodic safety scan; notifications and sleepers remain optimizations."""
+    from .server import dispatcher
+
     while True:
         await asyncio.sleep(20)
+        try:
+            await drain_stopped_flows(dispatcher)
+        except Exception:
+            log.exception("durable Flow stop maintenance failed")
         try:
             await recover_durable_flows()
         except Exception:

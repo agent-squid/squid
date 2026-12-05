@@ -77,7 +77,9 @@ def initialize(conn=None):
     for name, kind in (('origin_parent_id', 'INTEGER'), ('remaining_json', "TEXT NOT NULL DEFAULT '[]'"),
                        ('request_json', 'TEXT'), ('requires_result', 'INTEGER NOT NULL DEFAULT 0'),
                        ('result_success', 'INTEGER'), ('deadline_at', 'REAL'),
-                       ('cancel_requested', 'INTEGER NOT NULL DEFAULT 0')):
+                       ('cancel_requested', 'INTEGER NOT NULL DEFAULT 0'),
+                       ('loop_passes', 'INTEGER NOT NULL DEFAULT 0'), ('loop_history_json', 'TEXT'),
+                       ('loop_complete', 'INTEGER NOT NULL DEFAULT 0'), ('loop_route', 'TEXT')):
         if name not in db._table_columns(conn, 'continuations'):
             conn.execute(f'ALTER TABLE continuations ADD COLUMN {name} {kind}')
 
@@ -143,22 +145,27 @@ def scope_matches(row, actual=None):
     return expected == current_scope(row['topic'], row['agent']) and (actual is None or expected == actual)
 
 
-def check_execution_scope(msg_id, code_roots, configured_cwd):
+def check_execution_scope(msg_id, code_roots, configured_cwd, *, protocol='oneshot-cli'):
     # Disabling new continuations must not bypass persisted child authority.
     with _connection() as conn:
         from . import routes
         if not routes.execution_allowed(conn, msg_id, capture_scope(code_roots, configured_cwd)):
             return False
-        row = conn.execute('SELECT * FROM continuations WHERE child_id=?', (msg_id,)).fetchone()
+        row = conn.execute('''SELECT * FROM continuations WHERE child_id=?
+            OR (parent_id=? AND origin_parent_id=parent_id AND loop_passes>0)''', (msg_id, msg_id)).fetchone()
         if row is None:
             return True
-        if row['state'] != 'running':
+        initial_loop_pass = row['loop_passes'] and row['parent_id'] == msg_id
+        if row['state'] != ('waiting' if initial_loop_pass else 'running'):
             return False
         child = conn.execute('SELECT status FROM chat_messages WHERE id=?', (msg_id,)).fetchone()
         if child is None or child['status'] != 'pending':
             conn.execute("UPDATE continuations SET state='blocked',reason='child_unavailable' WHERE id=?", (row['id'],))
             return False
-        reason = authorization_error(conn, row, capture_scope(code_roots, configured_cwd))
+        if row['loop_passes'] and protocol != 'oneshot-cli':
+            reason = 'loop_requires_standalone_oneshot_agent'
+        else:
+            reason = authorization_error(conn, row, capture_scope(code_roots, configured_cwd))
         if reason:
             conn.execute("UPDATE continuations SET state='blocked',reason=? WHERE id=?", (reason, row['id']))
         return reason is None
@@ -205,6 +212,19 @@ def authorization_error(conn, row, actual=None):
     return None
 
 
+def loop_status(msg_id):
+    with db._connection() as conn:
+        row = conn.execute("""SELECT state,reason,cancel_requested,loop_passes
+            FROM continuations WHERE origin_parent_id=(
+                SELECT origin_parent_id FROM continuations
+                WHERE loop_passes>0 AND (parent_id=? OR child_id=?) LIMIT 1
+            ) ORDER BY rowid DESC LIMIT 1""", (msg_id, msg_id)).fetchone()
+        if row is None:
+            return None
+        return dict(state='cancelled' if row['cancel_requested'] else row['state'],
+                    reason=row['reason'], limit=row['loop_passes'])
+
+
 def child_owner(msg_id):
     with _connection() as conn:
         row = conn.execute('SELECT owner_json FROM continuations WHERE child_id=?', (msg_id,)).fetchone()
@@ -239,6 +259,10 @@ def sequence_outcome(conn, parent_id):
         visited.add(cursor)
         final = by_parent[cursor]
         cursor = final['child_id']
+    if final and len(visited) == len(rows) and final['state'] == 'successful' and final['reason'] in ('loop_complete', 'loop_limit_reached'):
+        # Every pass succeeded. Reaching the pass limit is still a success;
+        # the reason tells a finished task apart from one that used all passes.
+        return 'succeeded', final['reason']
     if (len(visited) != len(rows) or cursor in visited or final is None
             or final['child_id'] is None or final['state'] != 'successful'
             or json.loads(final['remaining_json'])):
@@ -334,7 +358,7 @@ def mint(parent_id, scope=None, response_timeout=None, *, history_only=False):
         return None
     with _connection() as conn:
         parent = conn.execute('SELECT * FROM chat_messages WHERE id=?', (parent_id,)).fetchone()
-        step = conn.execute("SELECT * FROM continuations WHERE child_id=? AND state='running' AND requires_result=1", (parent_id,)).fetchone()
+        step = _result_step(conn, parent_id)
         if (not parent or parent['role'] != 'assistant'
                 or parent['status'] != 'pending'
                 or (not step and conn.execute('SELECT 1 FROM continuations WHERE child_id=?', (parent_id,)).fetchone())):
@@ -408,6 +432,8 @@ def create(token, body):
         parent_id = principal(conn, token)
         existing = conn.execute('SELECT * FROM continuations WHERE parent_id=?', (parent_id,)).fetchone()
         if existing:
+            if existing['loop_passes']:
+                raise ValueError('continuation_conflict')
             matches = (existing['request_json'] == request_json if existing['request_json'] else
                        set(body) == {'request_key', 'prompt', 'mode'} and
                        all(existing[k] == body[k] for k in body))
@@ -485,22 +511,98 @@ def create(token, body):
         return dict(conn.execute('SELECT * FROM continuations WHERE id=?', (identifier,)).fetchone())
 
 
+LOOP_INSTRUCTIONS = (
+    'This prompt loop already occupies the turn’s durable sequence. '
+    'Before responding, run `agentsquid continue result --input -` with '
+    '{"success":true,"complete":true} if the task is finished, '
+    '{"success":true,"complete":false} if this pass succeeded and work remains, '
+    'or {"success":false,"complete":false} if this pass failed.'
+)
+
+
+def register_loop(parent_id, prompt, passes, scope, history, *, route=None):
+    """Freeze a human loop and its initial history before the first launch."""
+    with _connection() as conn:
+        conn.execute('BEGIN IMMEDIATE')
+        parent = conn.execute('SELECT * FROM chat_messages WHERE id=?', (parent_id,)).fetchone()
+        owner = owners.record(conn, parent_id)
+        if (not _enabled or not parent or parent['status'] != 'pending'
+                or not owners.valid(conn, owner, topic=parent['topic'], agent=parent['agent'])):
+            raise PermissionError('continuation_not_authorized')
+        remaining = [dict(mode='isolated', prompt=prompt)] * max(0, passes - 2)
+        conn.execute("""INSERT INTO continuations(id,parent_id,request_key,prompt,mode,topic,agent,created,
+                     scope_json,origin_parent_id,remaining_json,loop_history_json,requires_result,owner_json,loop_passes,loop_route)
+                     VALUES(?,?,?,?,'isolated',?,?,?,?,?,?,?,?,?,?,?)""",
+                     (uuid4().hex, parent_id, 'prompt-loop', prompt, parent['topic'], parent['agent'], time.time(),
+                      json.dumps(scope), parent_id, json.dumps(remaining), json.dumps(history), 1, owner, passes, route))
+
+
+def _result_step(conn, msg_id):
+    return conn.execute("""SELECT * FROM continuations WHERE requires_result=1
+        AND ((child_id=? AND state='running') OR (parent_id=? AND loop_passes>0 AND state='waiting'))""",
+        (msg_id, msg_id)).fetchone()
+
+
 def result(token, body):
     """A step can acknowledge its own outcome, never authorize additional work."""
-    if not isinstance(body, dict) or set(body) != {'success'} or type(body['success']) is not bool:
+    if (not isinstance(body, dict) or set(body) not in ({'success'}, {'success', 'complete'})
+            or type(body['success']) is not bool
+            or ('complete' in body and (type(body['complete']) is not bool
+                                        or (body['complete'] and not body['success'])))):
         raise ValueError('invalid_continuation_request')
     with _connection() as conn:
         conn.execute('BEGIN IMMEDIATE')
         child_id = principal(conn, token)
-        row = conn.execute("SELECT * FROM continuations WHERE child_id=? AND state='running' AND requires_result=1", (child_id,)).fetchone()
+        row = _result_step(conn, child_id)
         message = conn.execute('SELECT status FROM chat_messages WHERE id=?', (child_id,)).fetchone()
         if not row or not message or message['status'] != 'pending':
             raise ValueError('step_not_running')
-        success = int(body['success'])
-        if row['result_success'] is not None and row['result_success'] != success:
+        if bool(row['loop_passes']) != ('complete' in body):
+            raise ValueError('invalid_continuation_request')
+        success, finished = int(body['success']), int(body.get('complete', False))
+        if row['result_success'] is not None and (row['result_success'], row['loop_complete']) != (success, finished):
             raise ValueError('continuation_conflict')
-        conn.execute('UPDATE continuations SET result_success=? WHERE id=?', (success, row['id']))
-        return {'id': row['id'], 'success': body['success']}
+        conn.execute('UPDATE continuations SET result_success=?,loop_complete=? WHERE id=?',
+                     (success, finished, row['id']))
+        return {'id': row['id'], **body}
+
+
+def cancel_sequence(conn, origin, reason):
+    """Freeze a sequence inside the caller's cancellation transaction."""
+    conn.execute("UPDATE continuations SET remaining_json='[]',cancel_requested=1 WHERE COALESCE(origin_parent_id,parent_id)=?", (origin,))
+    conn.execute("UPDATE continuations SET state='cancelled',reason=? WHERE COALESCE(origin_parent_id,parent_id)=? AND state IN ('waiting','eligible','claimed')", (reason, origin))
+
+
+def cancel_loop_for_message(msg_id):
+    """Freeze an active loop even when cancellation arrives between passes."""
+    with _connection() as conn:
+        conn.execute('BEGIN IMMEDIATE')
+        row = conn.execute("""SELECT origin_parent_id FROM continuations WHERE loop_passes>0
+            AND (parent_id=? OR child_id=?)""", (msg_id, msg_id)).fetchone()
+        if not row:
+            return []
+        origin = row['origin_parent_id']
+        active = conn.execute("""SELECT 1 FROM continuations WHERE origin_parent_id=?
+            AND state IN ('waiting','eligible','claimed','running')""", (origin,)).fetchone()
+        if not active:
+            return []
+        cancel_sequence(conn, origin, 'loop_cancelled')
+        return [dict(r) for r in conn.execute('SELECT * FROM continuations WHERE origin_parent_id=?', (origin,))]
+
+
+def cancel_topic_loops(topic, agent=None, adhoc=None):
+    """Freeze active loops in the same scope as /stopall."""
+    with _connection() as conn:
+        conn.execute('BEGIN IMMEDIATE')
+        origins = conn.execute("""SELECT DISTINCT c.origin_parent_id
+            FROM continuations c JOIN chat_messages origin ON origin.id=c.origin_parent_id
+            WHERE c.loop_passes>0 AND c.topic=?
+              AND (? IS NULL OR c.agent=?) AND (? IS NULL OR origin.adhoc=?)
+              AND c.state IN ('waiting','eligible','claimed','running')""",
+            (topic, agent, agent, adhoc, adhoc)).fetchall()
+        for row in origins:
+            cancel_sequence(conn, row['origin_parent_id'], 'loop_cancelled')
+        return len(origins)
 
 
 def inspect(token, identifier=None, cancel=False):
@@ -520,30 +622,30 @@ def inspect(token, identifier=None, cancel=False):
         if cancel:
             origin = rows[0]['origin_parent_id'] or rows[0]['parent_id']
             # Persist the freeze before queue/process cancellation outside this transaction.
-            conn.execute("UPDATE continuations SET remaining_json='[]',cancel_requested=1 WHERE COALESCE(origin_parent_id,parent_id)=?", (origin,))
-            conn.execute("UPDATE continuations SET state='cancelled',reason='cancelled_by_parent' WHERE COALESCE(origin_parent_id,parent_id)=? AND state IN ('waiting','eligible','claimed')", (origin,))
-            return [dict(r) for r in conn.execute('SELECT * FROM continuations WHERE COALESCE(origin_parent_id,parent_id)=? ORDER BY created', (origin,))]
-        return [dict(r) for r in rows]
+            cancel_sequence(conn, origin, 'cancelled_by_parent')
+            rows = conn.execute('SELECT * FROM continuations WHERE COALESCE(origin_parent_id,parent_id)=? ORDER BY created', (origin,))
+        return [{key: row[key] for key in row.keys() if key != 'loop_history_json'} for row in rows]
 
 
 def inspect_result(conn, parent_id):
-    return [dict(r) for r in conn.execute('SELECT * FROM continuations WHERE parent_id=?', (parent_id,))]
+    rows = conn.execute('SELECT * FROM continuations WHERE parent_id=?', (parent_id,))
+    return [{key: row[key] for key in row.keys() if key != 'loop_history_json'} for row in rows]
 
 
 def _advance(conn, row):
     """Persist the next step in the same transaction as its completion evidence."""
-    if row['mode'] == 'task_publication' or row['cancel_requested']:
+    if row['mode'] == 'task_publication' or row['cancel_requested'] or row['loop_complete']:
         return
     remaining = json.loads(row['remaining_json'])
     if not remaining:
         return
     step = remaining[0]
     conn.execute('''INSERT OR IGNORE INTO continuations(id,parent_id,request_key,prompt,mode,topic,agent,
-                    state,reason,created,scope_json,origin_parent_id,remaining_json,requires_result,owner_json,deadline_at)
-                    VALUES(?,?,?,?,?,?,?,'eligible','completed_and_synced',?,?,?,?,1,?,?)''',
+                    state,reason,created,scope_json,origin_parent_id,remaining_json,requires_result,owner_json,deadline_at,loop_passes)
+                    VALUES(?,?,?,?,?,?,?,'eligible','completed_and_synced',?,?,?,?,1,?,?,?)''',
                  (uuid4().hex, row['child_id'], row['request_key'], step['prompt'], step['mode'],
                   row['topic'], row['agent'], time.time(), row['scope_json'],
-                  row['origin_parent_id'] or row['parent_id'], json.dumps(remaining[1:]), row['owner_json'], row['deadline_at']))
+                  row['origin_parent_id'] or row['parent_id'], json.dumps(remaining[1:]), row['owner_json'], row['deadline_at'], row['loop_passes']))
 
 
 def complete(parent_id, success, reason):
@@ -559,8 +661,18 @@ def complete(parent_id, success, reason):
         message = conn.execute('SELECT status FROM chat_messages WHERE id=?', (parent_id,)).fetchone()
         success = success and message is not None and message['status'] == 'done'
         step = conn.execute('SELECT * FROM continuations WHERE child_id=?', (parent_id,)).fetchone()
-        if success and step and step['requires_result'] and step['result_success'] != 1:
-            success, reason = False, 'step_failed' if step['result_success'] == 0 else 'step_result_missing'
+        root_loop = conn.execute("SELECT * FROM continuations WHERE parent_id=? AND loop_passes>0 AND state='waiting'",
+                                 (parent_id,)).fetchone()
+        result_step = root_loop or step
+        if success and result_step and result_step['requires_result']:
+            result = result_step['result_success']
+            if result != 1:
+                success, reason = False, 'step_failed' if result == 0 else 'step_result_missing'
+            elif result_step['loop_passes']:
+                if result_step['loop_complete']:
+                    reason = 'loop_complete'
+                elif (root_loop and root_loop['loop_passes'] == 1) or (not root_loop and not json.loads(step['remaining_json'])):
+                    reason = 'loop_limit_reached'
         if success and step and step['mode'] == 'task_review':
             from .task_publication import finish_review
             if not finish_review(conn, step):
@@ -571,13 +683,21 @@ def complete(parent_id, success, reason):
                      (parent_id, int(success), reason))
         gate = conn.execute('SELECT * FROM turn_completion_gates WHERE parent_id=?', (parent_id,)).fetchone()
         success, reason = gate['success'], gate['reason']
-        conn.execute("UPDATE continuations SET state=?,reason=? WHERE parent_id=? AND state='waiting'",
-                     ('eligible' if success else 'blocked', reason, parent_id))
+        if root_loop and success and reason in ('loop_complete', 'loop_limit_reached'):
+            conn.execute("UPDATE continuations SET state='successful',reason=?,remaining_json='[]' WHERE id=?",
+                         (reason, root_loop['id']))
+        else:
+            conn.execute("""UPDATE continuations SET state=?,reason=?,
+                result_success=CASE WHEN loop_passes>0 AND ? THEN NULL ELSE result_success END
+                WHERE parent_id=? AND state='waiting'""",
+                ('eligible' if success else 'blocked', reason, success, parent_id))
         row = conn.execute("SELECT * FROM continuations WHERE child_id=? AND state='running'", (parent_id,)).fetchone()
         if row:
             conn.execute("UPDATE continuations SET state=?,reason=? WHERE id=?",
                          ('successful' if success else 'failed', reason, row['id']))
             if success:
+                if reason == 'loop_complete':
+                    conn.execute("UPDATE continuations SET remaining_json='[]' WHERE id=?", (row['id'],))
                 _advance(conn, row)
 
 
@@ -589,10 +709,13 @@ def _reconcile_gates(conn):
     for row in rows:
         if row['state'] == 'waiting':
             state = 'eligible' if row['gate_success'] else 'blocked'
+            if row['loop_passes'] and row['gate_success'] and row['gate_reason'] in ('loop_complete', 'loop_limit_reached'):
+                state = 'successful'
         else:
             state = 'successful' if row['gate_success'] else 'failed'
-        conn.execute('UPDATE continuations SET state=?,reason=? WHERE id=?',
-                     (state, row['gate_reason'], row['id']))
+        conn.execute('''UPDATE continuations SET state=?,reason=?,
+            result_success=CASE WHEN loop_passes>0 AND ? THEN NULL ELSE result_success END
+            WHERE id=?''', (state, row['gate_reason'], state == 'eligible', row['id']))
         if state == 'successful':
             _advance(conn, row)
     return len(rows)
@@ -787,7 +910,9 @@ async def dispatch(row, dispatcher):
     )
     if json.loads(row['remaining_json']):
         prompt += "\nRun only this step. Later steps depend on successful completion and sync."
-    if row['requires_result']:
+    if row['loop_passes']:
+        prompt += '\n' + LOOP_INSTRUCTIONS
+    elif row['requires_result']:
         prompt += (
             '\nBefore responding, use `agentsquid continue result --input -` with JSON '
             '{"success":true} after all required actions and checks succeed, '
@@ -830,6 +955,11 @@ async def dispatch(row, dispatcher):
         # Ad hoc dispatch skips both regular-session lookup and publication.
         # Resume only the immediately preceding turn in this sequence.
         prepared['resume_session_id'] = parent.get('session_id')
+        if row['loop_passes']:
+            with _connection() as conn:
+                root = conn.execute('SELECT loop_history_json FROM continuations WHERE parent_id=?',
+                                    (row['origin_parent_id'],)).fetchone()
+            history = json.loads(root['loop_history_json']) + history
         prepared['context_history'] = history
     actual = capture_scope(prepared['code_roots'], prepared['configured_cwd'])
     if not await asyncio.to_thread(scope_matches, row, actual):
@@ -854,9 +984,15 @@ async def dispatch(row, dispatcher):
     # The accepted turn already carries the host's configured deadline. A
     # shorter hidden cap aborts long edits and revokes their result credential
     # while the CLI may still be finishing tool work.
-    out, _, _ = await dispatcher.dispatch(prompt=prepared['effective_message'], msg_id=prepared['asst_msg_id'], **kwargs)
-    while await out.get() is not None:
-        pass
+    child_id = prepared['asst_msg_id']
+    out, _, _ = await dispatcher.dispatch(prompt=prepared['effective_message'], msg_id=child_id, **kwargs)
+    error = None
+    while (event := await out.get()) is not None:
+        if isinstance(event, dict) and '_error' in event:
+            error = event['_error']
+    if error is not None:
+        await asyncio.to_thread(db.update_assistant_message, child_id, error, None, 'error', only_if_pending=True)
+        await asyncio.to_thread(complete, child_id, False, 'turn_failed')
     with _connection() as conn:
         conn.execute("UPDATE continuations SET state='ambiguous',reason='missing_completion_evidence' WHERE id=? AND state='running'", (row['id'],))
     if owner.get('flow') and owner['kind'] == 'human_flow':
@@ -909,23 +1045,27 @@ async def _maintain_dispatch(dispatcher):
         await asyncio.sleep(.5)
 
 
-async def cancel_descendants(dispatcher, rows=None):
+async def cancel_descendants(dispatcher, rows=None, *, reason='Sequence cancelled'):
     """Drain/stop only after cancellation commits; periodic calls retry interruptions."""
     if rows is None:
         def pending():
             with _connection() as conn:
                 return [dict(r) for r in conn.execute('''SELECT c.* FROM continuations c
-                    LEFT JOIN chat_messages m ON m.id=c.child_id
-                    WHERE c.cancel_requested=1 AND c.child_id IS NOT NULL
+                    LEFT JOIN chat_messages m ON m.id=COALESCE(c.child_id,
+                        CASE WHEN c.loop_passes>0 AND c.parent_id=c.origin_parent_id THEN c.parent_id END)
+                    WHERE c.cancel_requested=1
+                    AND (c.child_id IS NOT NULL OR (c.loop_passes>0 AND c.parent_id=c.origin_parent_id))
                     AND (m.id IS NULL OR m.status IN ('pending','cancelled'))''')]
         rows = await call(pending)
     from .runners import kill_proc_by_msg_id
     for row in rows:
-        if not row['cancel_requested'] or not row['child_id']:
-            continue
         child = row['child_id']
+        if not child and row.get('loop_passes') and row['parent_id'] == row['origin_parent_id']:
+            child = row['parent_id']
+        if not row['cancel_requested'] or not child:
+            continue
         try:
-            await call(db.mark_assistant_cancelled, child, 'Sequence cancelled')
+            await call(db.mark_assistant_cancelled, child, reason)
             # Completion may win the race with the cancellation update. Preserve
             # terminal work rather than acting on an earlier pending snapshot.
             message = await call(db.get_message, child)
@@ -963,4 +1103,4 @@ def read_only(msg_id, *, durable=False):
 
 def sequence_step(msg_id):
     with _connection() as conn:
-        return conn.execute('SELECT 1 FROM continuations WHERE child_id=? AND requires_result=1', (msg_id,)).fetchone() is not None
+        return _result_step(conn, msg_id) is not None

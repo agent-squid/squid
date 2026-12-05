@@ -268,6 +268,9 @@ class TopicWorker:
         pos: Optional[int] = None,
         topic: Optional[str] = None,
         msg_id: Optional[int] = None,
+        *,
+        agent: Optional[str] = None,
+        adhoc: Optional[bool] = None,
     ) -> int:
         """Remove pending items from the queue (not the currently-running one).
         msg_id=N  → remove that exact queued message
@@ -297,7 +300,9 @@ class TopicWorker:
             item.out_q.put_nowait(None)
 
         def _in_scope(item):
-            return topic is None or item.topic == topic
+            return ((topic is None or item.topic == topic)
+                    and (agent is None or item.agent == agent)
+                    and (adhoc is None or item.adhoc == adhoc))
 
         real = [i for i in pending if i is not None]
 
@@ -566,8 +571,8 @@ class TopicWorker:
             try:
                 if binding.error:
                     raise ValueError(binding.error)
-                if item.watch_run_id and binding.account == codex_subscription.CLAUDE_UNVERIFIED:
-                    raise ValueError("This Claude login supports fresh manual turns only")
+                if binding.account == codex_subscription.CLAUDE_UNVERIFIED:
+                    raise ValueError(codex_subscription.CLAUDE_UNVERIFIED_DETAIL)
                 if resolved.provider.dedicated_login != dedicated or binding.harness != harness:
                     raise ValueError("Subscription provider changed while queued. Resubmit the turn.")
                 mode = get_agent_home_mode(item.agent) if item.agent else "user_home"
@@ -601,8 +606,10 @@ class TopicWorker:
             stored = get_topic_session(item.topic, item.agent)
             if stored:
                 stored_fingerprint = stored.get("runtime_fingerprint")
-                if (binding and not binding.can_reuse) or (
-                    (stored_fingerprint or dedicated) and stored_fingerprint != runtime_fingerprint
+                # Shell turns borrow the cwd without binding to the model's login.
+                if not item.native_shell and (
+                    (binding and not binding.can_reuse)
+                    or ((stored_fingerprint or dedicated) and stored_fingerprint != runtime_fingerprint)
                 ):
                     clear_topic_session(item.topic, item.agent)
                 else:
@@ -696,8 +703,9 @@ class TopicWorker:
             except Exception:
                 log.debug("worktree lookup skipped topic=%s msg_id=%s", item.topic, item.msg_id, exc_info=True)
         source_roots = [remap_worktree_paths(root, worktree_sources) for root in item.code_roots or []]
+        protocol = effective_protocol(resolved, adhoc=item.adhoc)
         runtime_blocks = assemble_runtime(
-            protocol=effective_protocol(resolved, adhoc=item.adhoc),
+            protocol=protocol,
             native_shell=item.native_shell,
             code_roots=tracking_roots,
             worktree_isolated=item.worktree_isolated,
@@ -794,8 +802,9 @@ class TopicWorker:
             await asyncio.to_thread(task_workspaces.for_turn, item.msg_id)
             await asyncio.to_thread(task_workspaces.check_recovery, item.msg_id, effective_cwd)
             if not await asyncio.to_thread(continuations.check_execution_scope, item.msg_id,
-                                           execution_scope['code_roots'], execution_scope['configured_cwd']):
-                raise RuntimeError('Continuation repository scope changed; execution blocked.')
+                                           execution_scope['code_roots'], execution_scope['configured_cwd'],
+                                           protocol=protocol):
+                raise RuntimeError('Continuation execution is no longer authorized.')
             if item.watch_run_id:
                 from .watch_dispatch import authorized_run
                 if not await authorized_run(item.watch_run_id):
@@ -1373,7 +1382,7 @@ class TopicDispatcher:
         for msg_id in active_msg_ids_by_topic(topic, agent=agent, adhoc=adhoc):
             mark_assistant_cancelled(msg_id, "Cancelled")
         killed = kill_procs_by_topic(topic, agent=agent, adhoc=adhoc)
-        drained = sum(w.drain(topic=topic) for w in self._workers_for_topic(topic))
+        drained = sum(w.drain(topic=topic, agent=agent, adhoc=adhoc) for w in self._workers_for_topic(topic))
         return {"killed": killed, "drained": drained}
 
     def drain_topic(

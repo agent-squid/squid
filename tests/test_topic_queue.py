@@ -991,6 +991,7 @@ def test_queued_turn_clears_session_with_stale_runtime_fingerprint():
 
 
 def test_queued_native_shell_inherits_latest_session_cwd_without_resuming():
+    stats_db.init_db()
     captured = {}
 
     async def fake_shell(_prompt, **kwargs):
@@ -1010,19 +1011,20 @@ def test_queued_native_shell_inherits_latest_session_cwd_without_resuming():
              patch("agent.stats_db.get_topic_session", return_value={
                  "session_id": "session-from-first-turn",
                  "cwd": "/new/cwd",
-                 "runtime_fingerprint": None,
+                 "runtime_fingerprint": "model-runtime:/dedicated/home:account",
              }), \
+             patch("agent.stats_db.clear_topic_session") as clear_session, \
              patch("agent.stats_db.rebind_pending_assistant_session") as rebind_session, \
              patch("agent.stats_db.insert_run_event"), \
              patch("agent.stats_db.update_assistant_message"), \
              patch("agent.stats_db.get_worktrees", return_value=[]):
             await worker._process(item)
-        return rebind_session.call_args
+            clear_session.assert_not_called()
+            rebind_session.assert_not_called()
 
-    rebind_call = asyncio.run(run())
+    asyncio.run(run())
     assert captured["cwd"] == "/new/cwd"
     assert "resume_session_id" not in captured
-    assert rebind_call is None
 
 
 def test_queued_turn_drops_stale_session_when_preceding_turn_cleared_it():
@@ -1606,3 +1608,23 @@ def test_sync_local_model_treats_implicit_latest_as_resident_and_unchanged():
     quiet, posted = asyncio.run(run())
     assert quiet is True
     assert posted == []
+
+
+def test_stopall_only_drains_matching_agent_and_mode():
+    async def run():
+        dispatcher = TopicDispatcher()
+        worker = TopicWorker("work")
+        dispatcher._workers["work"] = worker
+        for seq, (agent, adhoc) in enumerate([("codex", False), ("codex", True), ("other", False)], 1):
+            worker.q.put_nowait(QueueItem(
+                seq=seq, topic="work", agent=agent, adhoc=adhoc,
+                prompt="p", context_history=[], backend="codex", msg_id=seq,
+            ))
+        result = dispatcher.stopall_topic("work", agent="codex", adhoc=False)
+        return result, worker.queue_items()
+
+    with patch("agent.stats_db.mark_assistant_cancelled") as cancel:
+        result, remaining = asyncio.run(run())
+    cancel.assert_called_once_with(1, "Cancelled before start")
+    assert result["drained"] == 1
+    assert [item["msg_id"] for item in remaining] == [2, 3]

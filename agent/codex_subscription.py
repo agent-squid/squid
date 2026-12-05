@@ -103,6 +103,8 @@ def config_args(home: Path, harness: str = "codex") -> list[str]:
 
 
 CLAUDE_UNVERIFIED = "claude-signed-in-identity-unverified"
+CLAUDE_UNVERIFIED_DETAIL = ("This Claude login was not made through Squid, so its account cannot be verified. "
+                            "Sign in again to this provider in Squid.")
 
 
 class ClaudeIdentityUnavailable(ValueError):
@@ -447,6 +449,15 @@ def session_fingerprint(runtime_fingerprint: str, binding: Binding) -> str:
     return f"{runtime_fingerprint}:{binding.home}:{binding.account}"
 
 
+# Advances when a provider's dedicated login changes, so cached readings
+# such as the usage gauge never outlive the login they came from.
+_provider_generations: dict[str, int] = {}
+
+
+def provider_generation(provider_id: str) -> int:
+    return _provider_generations.get(provider_id, 0)
+
+
 def invalidate_provider(provider_id: str) -> None:
     from .providers import get_provider
     from .resolve import split_agent_ref
@@ -455,6 +466,7 @@ def invalidate_provider(provider_id: str) -> None:
     provider = get_provider(provider_id)
     if provider is None or not provider.dedicated_login:
         return
+    _provider_generations[provider_id] = provider_generation(provider_id) + 1
     for agent in list_agents():
         harness, selected_provider = split_agent_ref(agent["harness"], agent.get("provider"))
         from .harnesses import default_provider_for

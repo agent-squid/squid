@@ -636,6 +636,7 @@ class ChatRequest(BaseModel):
     source: str = Field("human")
     lookback: int = Field(0)
     lookback_via_pins: bool = Field(False)
+    loop_passes: Optional[int] = Field(None, ge=1, le=31, strict=True)
     lookback_excluded_ids: Optional[list[int]] = None
     adhoc: bool = Field(False)
     pinned_ids: Optional[list[int]] = None
@@ -1125,6 +1126,7 @@ async def _prepare_chat_turn(
     adhoc: bool = False,
     lookback: int = 0,
     lookback_via_pins: bool = False,
+    loop_passes: Optional[int] = None,
     lookback_excluded_ids: Optional[list[int]] = None,
     pinned_ids: Optional[list[int]] = None,
     attached_paths: Optional[list[str]] = None,
@@ -1193,6 +1195,11 @@ async def _prepare_chat_turn(
         return JSONResponse({"error": str(exc)}, status_code=400)
     provider_id = resolved_runtime.provider.id if rule else None
     decision = rule.decision(provider_id) if rule else None
+    if loop_passes and loop_passes > 1 and decision == "provider_approval_required":
+        return JSONResponse({
+            "error": "loop_requires_provider_without_per_turn_approval",
+            "detail": "Multi-pass loops require a provider that can run without per-turn approval.",
+        }, status_code=409)
     if decision and (decision != "provider_approval_required" or not provider_confirmation or source != "human"):
         return policy_error(decision, provider_id)
     if decision is None and provider_confirmation and provider_confirmation[2]:
@@ -1208,12 +1215,8 @@ async def _prepare_chat_turn(
         if revision != codex_subscription.agent_revision(resolved_agent):
             return JSONResponse({"error": "Subscription provider changed during preparation. Resubmit the turn."},
                                 status_code=409)
-    if (codex_binding and codex_binding.account == codex_subscription.CLAUDE_UNVERIFIED
-            and source != "human"):
-        return JSONResponse(
-            {"error": "This Claude login supports fresh manual turns only because its credential identity cannot be verified"},
-            status_code=409,
-        )
+    if codex_binding and codex_binding.account == codex_subscription.CLAUDE_UNVERIFIED:
+        return JSONResponse({"error": codex_subscription.CLAUDE_UNVERIFIED_DETAIL}, status_code=409)
     runtime_fingerprint = (
         codex_subscription.session_fingerprint(resolved_runtime.fingerprint, codex_binding)
         if codex_binding is not None else resolved_runtime.fingerprint
@@ -1229,6 +1232,22 @@ async def _prepare_chat_turn(
                                 approval_token=provider_policy.challenge(session, request_digest, runtime))
         approved_runtime = runtime
     native_backend_command = _is_backend_native_chat_command(message)
+
+    if loop_passes is not None:
+        from .runners import effective_protocol
+        if (source != "human" or flow_run_id or flow_route or watch_run_id or not resolved_agent
+                or native_shell or native_backend_command or harness == "echo"
+                or task_workspace is not None or task_id is not None
+                or effective_protocol(resolved_runtime, adhoc=adhoc) != "oneshot-cli"):
+            return JSONResponse({
+                "error": "loop_requires_standalone_oneshot_agent",
+                "detail": "Loops require a standalone prompt on a one-shot agent.",
+            }, status_code=400)
+        if not WORKTREE_ISOLATION_ENABLED:
+            return JSONResponse({
+                "error": "loop_requires_worktree_isolation",
+                "detail": "Enable worktree isolation to use prompt loops.",
+            }, status_code=409)
 
     if watch_run_id is None and source != "continuation":
         upsert_topic(topic, resolved_agent, last_prompt=message,
@@ -1456,6 +1475,24 @@ async def _prepare_chat_turn(
             effective_message,
             "Files:\n" + "\n".join(f"- {path}" for path in attached_paths),
         ])
+
+    if loop_passes is not None:
+        from . import continuations
+        loop_route = f"#{topic}"
+        if agent:
+            loop_route += f"@{agent}"
+        if adhoc:
+            loop_route += f"!{lookback or ''}"
+        loop_route += f"*{loop_passes}"
+        try:
+            await asyncio.to_thread(
+                continuations.register_loop, asst_msg_id, message, loop_passes,
+                continuations.capture_scope(tracking_roots, agent_cwd), context_history, route=loop_route,
+            )
+        except PermissionError:
+            update_assistant_message(asst_msg_id, "Loop registration denied", None, status="error")
+            return JSONResponse({"error": "loop_registration_denied", "msg_id": asst_msg_id}, status_code=409)
+        effective_message += "\n\n" + continuations.LOOP_INSTRUCTIONS
 
     log.info(
         "chat  topic=%s  agent=%s  harness=%s  provider=%s  backend=%s  model=%s  adhoc=%s  resume=%s  ctx=%d  pinned=%d  memory=%s  msg=%.80r",
@@ -1712,7 +1749,7 @@ async def stream_response(
                 now = time.monotonic()
                 if raw and now - last_partial_save >= 0.5:
                     context_json = json.dumps(tool_events) if tool_events else None
-                    update_assistant_message(asst_msg_id, raw, session_id, "pending", context=context_json, status_raw=status_raw)
+                    update_assistant_message(asst_msg_id, raw, session_id, "pending", context=context_json, status_raw=status_raw, only_if_pending=True)
                     last_partial_save = now
 
             await asyncio.sleep(0)
@@ -1727,7 +1764,7 @@ async def stream_response(
         err_text = f"Internal error: {exc}"
         yield sse_event("error", err_text)
         context_json = json.dumps(tool_events) if tool_events else None
-        update_assistant_message(asst_msg_id, err_text, session_id, "error", context=context_json, status_raw=status_raw)
+        update_assistant_message(asst_msg_id, err_text, session_id, "error", context=context_json, status_raw=status_raw, only_if_pending=True)
         _completed = True
 
     finally:
@@ -1793,6 +1830,7 @@ async def chat(req: ChatRequest, request: Request = None):
         adhoc=req.adhoc,
         lookback=req.lookback,
         lookback_via_pins=req.lookback_via_pins,
+        loop_passes=req.loop_passes,
         lookback_excluded_ids=req.lookback_excluded_ids,
         pinned_ids=req.pinned_ids,
         attached_paths=req.attached_paths,
@@ -1876,7 +1914,11 @@ async def run_cmd(req: CmdRequest):
     if req.command == "stop_msg":
         drained = 0
         if req.msg_id:
+            from . import continuations
+            loop_rows = await asyncio.to_thread(continuations.cancel_loop_for_message, req.msg_id)
             mark_assistant_cancelled(req.msg_id, "Cancelled")
+            if loop_rows:
+                await continuations.cancel_descendants(dispatcher, loop_rows)
             # A message still sitting in the topic queue (never started) has no
             # registered process for kill_proc_by_msg_id to find, so it would
             # otherwise linger in /queue and keep the status dot blinking after
@@ -1893,6 +1935,8 @@ async def run_cmd(req: CmdRequest):
         log.info("cmd stop topic=%s agent=%s adhoc=%s source=%s killed=%s", topic, req.agent, req.adhoc, req.source or "unspecified", killed)
         return JSONResponse({"ok": True, "killed": killed})
     if req.command == "stopall":
+        from . import continuations
+        await asyncio.to_thread(continuations.cancel_topic_loops, topic, req.agent, req.adhoc)
         result = dispatcher.stopall_topic(topic, agent=req.agent, adhoc=req.adhoc)
         log.info(
             "cmd stopall topic=%s agent=%s adhoc=%s source=%s killed=%s drained=%s",
@@ -2673,6 +2717,27 @@ async def message_events(msg_id: int, after_seq: int = -1):
     )
 
 
+def _can_stop_chat_flow(run):
+    from .routes import managed
+
+    return bool(run and run["execution_mode"] == "durable" and not run["watch_owned"]
+                and not managed(run["flow_run_id"]))
+
+
+@app.post("/chat/flow/{flow_run_id}/stop")
+async def stop_chat_flow(flow_run_id: str):
+    from .flow import FLOW_STOP_REASON, drain_stopped_flows
+
+    run = await asyncio.to_thread(get_flow_run, flow_run_id)
+    if not await asyncio.to_thread(_can_stop_chat_flow, run):
+        return JSONResponse({"error": "Flow run not found"}, status_code=404)
+    await asyncio.to_thread(cancel_flow_run, flow_run_id, _utc_now_iso(), FLOW_STOP_REASON,
+                            cancel_continuations=True)
+    await drain_stopped_flows(dispatcher, flow_run_id)
+    run = await asyncio.to_thread(get_flow_run, flow_run_id)
+    return {"status": run["status"]}
+
+
 @app.get("/chat/flow/{flow_run_id}/steps")
 async def flow_run_steps(flow_run_id: str, after_id: int = 0):
     """Poll target for a Squid Flow route chain (ADR-0032): steps now run
@@ -2682,6 +2747,7 @@ async def flow_run_steps(flow_run_id: str, after_id: int = 0):
     from .flow import expected_row_count
     rows = get_flow_run_messages(flow_run_id)
     new_rows = [r for r in rows if r["id"] > after_id]
+    run = get_flow_run(flow_run_id)
 
     expected_rows = expected_row_count(rows[0]["flow_route"]) if rows else 0
     last_status = rows[-1]["status"] if rows else None
@@ -2691,6 +2757,8 @@ async def flow_run_steps(flow_run_id: str, after_id: int = 0):
         or (not expected_rows)
         or len(rows) >= expected_rows
     )
+    if run and run["status"] == "cancelled":
+        complete = True
 
     return JSONResponse({
         "messages": [
@@ -2704,6 +2772,7 @@ async def flow_run_steps(flow_run_id: str, after_id: int = 0):
             for r in new_rows
         ],
         "complete": complete,
+        "can_stop": bool(run and run["status"] in {"scheduled", "running"} and _can_stop_chat_flow(run)),
     })
 
 
@@ -2870,10 +2939,15 @@ async def context_view(topic: str, agent: str):
 
 @app.get('/chat/{msg_id}/context')
 async def turn_context_view(msg_id: int):
+    from .continuations import loop_status
     from .turn_context import recorded_context
     if not await asyncio.to_thread(get_message, msg_id):
         return JSONResponse({'error': 'message not found'}, status_code=404)
-    return JSONResponse(await asyncio.to_thread(recorded_context, msg_id))
+    context, loop = await asyncio.gather(asyncio.to_thread(recorded_context, msg_id),
+                                         asyncio.to_thread(loop_status, msg_id))
+    if loop:
+        context['loop'] = loop
+    return JSONResponse(context)
 
 
 @app.get("/config/agents/{name}/sessions")
@@ -3945,6 +4019,7 @@ async def confirm_claude_meter(request: Request, req: ClaudeMeterConfirmation):
         return JSONResponse({"error": "The review expired or the saved session changed. Review the account again."}, status_code=409)
     try:
         creds.save(org_id, session_key, email)
+        _clear_quota_snapshots()
     except OSError:
         log.exception("Could not write Claude meter credentials")
         return JSONResponse({"error": "Could not save the Claude meter credentials. The saved meter was not changed."},
@@ -3955,6 +4030,7 @@ async def confirm_claude_meter(request: Request, req: ClaudeMeterConfirmation):
 @app.post("/config/creds/codex")
 async def save_codex_creds(req: CodexCredsRequest):
     creds.save_codex(req.token.strip(), req.account_id.strip())
+    _clear_quota_snapshots()
     return JSONResponse({"ok": True})
 
 
@@ -4082,8 +4158,10 @@ async def shore_revoke_device(request: Request, req: ShoreRevokeDeviceRequest):
 @app.get("/quota")
 @app.get("/quota/claude")
 async def quota_claude():
-    org_id = creds.get_org_id()
-    session_key = creds.get_session_key()
+    return await _host_claude_quota(creds.get_org_id(), creds.get_session_key())
+
+
+async def _host_claude_quota(org_id, session_key):
     if not org_id or not session_key:
         return JSONResponse({"error": "credentials not configured"}, status_code=400)
     return await _fetch_claude_web_usage(org_id, session_key)
@@ -4119,6 +4197,8 @@ async def _fetch_claude_web_usage(org_id: str, session_key: str) -> JSONResponse
                 allow_redirects=False,
                 timeout=15,
             )
+        if r.status_code == 429:
+            return _rate_limited("claude.ai", r.headers.get("retry-after"))
         if r.status_code != 200:
             return JSONResponse({"error": f"claude.ai returned {r.status_code}"}, status_code=502)
         return JSONResponse(r.json())
@@ -4129,6 +4209,10 @@ async def _fetch_claude_web_usage(org_id: str, session_key: str) -> JSONResponse
 
 @app.get("/quota/codex")
 async def quota_codex():
+    return await _fetch_codex_quota(*_host_codex_quota_credentials())
+
+
+def _host_codex_quota_credentials():
     codex_auth = creds.get_codex_cli_auth()
     saved_token = creds.get_codex_token()
     saved_account_id = creds.get_codex_account_id()
@@ -4137,7 +4221,7 @@ async def quota_codex():
     use_saved = bool(saved_token and (saved_account_id is not None or not codex_auth.get("access_token")))
     token = saved_token if use_saved else codex_auth.get("access_token")
     account_id = saved_account_id if use_saved else codex_auth.get("account_id")
-    return await _fetch_codex_quota(token, account_id)
+    return token, account_id
 
 
 async def _fetch_codex_quota(token: Optional[str], account_id: Optional[str]) -> JSONResponse:
@@ -4165,6 +4249,8 @@ async def _fetch_codex_quota(token: Optional[str], account_id: Optional[str]) ->
                 impersonate="chrome",
                 allow_redirects=False,
             )
+        if r.status_code == 429:
+            return _rate_limited("wham/usage", r.headers.get("retry-after"))
         if r.status_code != 200:
             if r.status_code == 401:
                 return JSONResponse({"error": "Codex token expired"}, status_code=401)
@@ -4177,7 +4263,10 @@ async def _fetch_codex_quota(token: Optional[str], account_id: Optional[str]) ->
 
 @app.get("/quota/cursor")
 async def quota_cursor():
-    token = creds.get_cursor_token()
+    return await _fetch_cursor_quota(creds.get_cursor_token())
+
+
+async def _fetch_cursor_quota(token):
     if not token:
         return JSONResponse({"error": "Cursor not logged in — run cursor-agent to authenticate"}, status_code=400)
     try:
@@ -4187,6 +4276,8 @@ async def quota_cursor():
                 "https://api2.cursor.sh/auth/usage-summary",
                 headers={"Authorization": f"Bearer {token}"},
             )
+        if r.status_code == 429:
+            return _rate_limited("cursor.sh", r.headers.get("retry-after"))
         if r.status_code != 200:
             return JSONResponse({"error": f"cursor.sh returned {r.status_code}"}, status_code=502)
         return JSONResponse(r.json())
@@ -4228,6 +4319,7 @@ async def set_max_budget(gauge: str, body: dict):
     if not amount or amount <= 0:
         return JSONResponse({"error": "invalid amount"}, status_code=400)
     creds.save_max_budget(gauge, amount)
+    _clear_quota_snapshots()
     return JSONResponse({"status": "ok"})
 
 
@@ -4236,6 +4328,7 @@ async def clear_max_budget(gauge: str):
     if gauge not in _BALANCE_GAUGES:
         return JSONResponse({"error": f"unknown balance gauge {gauge!r}"}, status_code=404)
     creds.clear_max_budget(gauge)
+    _clear_quota_snapshots()
     return JSONResponse({"status": "ok"})
 
 
@@ -4294,6 +4387,8 @@ async def _balance_snapshot(provider: Provider, ref: str, spec: dict) -> JSONRes
             response = await client.get(
                 url, headers={"Authorization": f"Bearer {api_key}"}, timeout=10,
             )
+        if response.status_code == 429:
+            return _rate_limited(spec["label"], response.headers.get("retry-after"))
         if response.status_code != 200:
             return JSONResponse({"error": f"{spec['label']} returned {response.status_code}"}, status_code=502)
         balance, symbol = spec["parse"](response.json(), urllib.parse.urlparse(url).netloc)
@@ -4464,6 +4559,8 @@ async def _fetch_claude_oauth_quota(token: str) -> JSONResponse:
             )
         if response.status_code in (401, 403):
             return JSONResponse({"error": "Claude login could not authorize usage"}, status_code=401)
+        if response.status_code == 429:
+            return _rate_limited("Claude usage", response.headers.get("retry-after"))
         if response.status_code != 200:
             return JSONResponse({"error": f"Claude usage returned {response.status_code}"}, status_code=502)
         data = response.json()
@@ -4503,7 +4600,90 @@ async def _dedicated_claude_quota(provider: Provider) -> JSONResponse:
         return JSONResponse({"error": "Provider credentials unavailable"}, status_code=401)
 
 
-async def _quota_snapshot_for_provider(provider: Provider, ref: str) -> JSONResponse:
+def _rate_limited(label: str, retry_after: str | None) -> JSONResponse:
+    return JSONResponse({"error": f"{label} is rate limited"}, status_code=429,
+                        headers={"x-retry-after": retry_after or ""})
+
+
+# Every browser and device polls gauges independently, and usage endpoints
+# are rate-limited per account. Share one upstream read per provider across
+# all clients: reuse a recent snapshot, and after an upstream failure keep
+# serving the last good snapshot until the backoff ends.
+_QUOTA_SNAPSHOT_TTL = 30.0
+_QUOTA_FRESH_MIN_AGE = 5.0
+_QUOTA_ERROR_BACKOFF = 60.0
+_QUOTA_RATE_LIMIT_BACKOFF = 300.0
+_QUOTA_STALE_LIMIT = 1800.0
+_quota_snapshot_cache: dict[str, dict] = {}
+_quota_snapshot_locks: dict[str, asyncio.Lock] = {}
+
+
+def _clear_quota_snapshots() -> None:
+    _quota_snapshot_cache.clear()
+    _quota_snapshot_locks.clear()
+
+
+def _quota_backoff(response: JSONResponse) -> float:
+    if response.status_code != 429:
+        return _QUOTA_ERROR_BACKOFF
+    try:
+        seconds = float(response.headers.get("x-retry-after") or 0)
+    except ValueError:
+        seconds = 0.0
+    return min(max(seconds, _QUOTA_RATE_LIMIT_BACKOFF), 3600.0)
+
+
+async def _shared_quota_snapshot(key: str, fetch: Callable[[], Any], *,
+                                 fresh: bool = False, credential_fingerprint: str | None = None) -> JSONResponse:
+    lock = _quota_snapshot_locks.setdefault(key, asyncio.Lock())
+    async with lock:
+        if _quota_snapshot_locks.get(key) is not lock:
+            return JSONResponse({"error": "Quota snapshot invalidated"}, status_code=503)
+        now = time.monotonic()
+        entry = _quota_snapshot_cache.get(key)
+        if entry and entry.get("credential_fingerprint") != credential_fingerprint:
+            _quota_snapshot_cache.pop(key)
+            entry = None
+        if entry:
+            age = now - entry["fetched_at"]
+            backing_off = now < entry.get("retry_at", 0.0)
+            usable = entry.get("data") is not None and age < _QUOTA_STALE_LIMIT
+            reuse = age < (_QUOTA_FRESH_MIN_AGE if fresh else _QUOTA_SNAPSHOT_TTL)
+            if usable and backing_off:
+                return JSONResponse({**entry["data"], "stale": True})
+            if usable and reuse:
+                return JSONResponse(entry["data"])
+            if backing_off:
+                return JSONResponse(entry["error"], status_code=entry["error_status"])
+        response = await fetch()
+        # Invalidation retires this lock, even if another request already
+        # fetched a snapshot using the updated credentials or settings.
+        if _quota_snapshot_locks.get(key) is not lock:
+            return JSONResponse({"error": "Quota snapshot invalidated"}, status_code=503)
+        now = time.monotonic()
+        if response.status_code < 400:
+            _quota_snapshot_cache[key] = {
+                "fetched_at": now, "data": _json_response_data(response),
+                "credential_fingerprint": credential_fingerprint,
+            }
+            return response
+        if response.status_code in (400, 401, 403):
+            # Credentials are missing or rejected. Show that now and let the
+            # next request retry after the user signs in again.
+            _quota_snapshot_cache.pop(key, None)
+            return response
+        entry = _quota_snapshot_cache.setdefault(key, {
+            "fetched_at": 0.0, "data": None, "credential_fingerprint": credential_fingerprint,
+        })
+        entry["retry_at"] = now + _quota_backoff(response)
+        entry["error"] = _json_response_data(response) or {"error": "Usage unavailable"}
+        entry["error_status"] = 502
+        if entry.get("data") is not None and now - entry["fetched_at"] < _QUOTA_STALE_LIMIT:
+            return JSONResponse({**entry["data"], "stale": True})
+        return JSONResponse(entry["error"], status_code=502)
+
+
+async def _quota_snapshot_for_provider(provider: Provider, ref: str, *, fresh: bool = False) -> JSONResponse:
     """Return a normalized gauge snapshot for one provider. Quota is a provider
     attribute (ADR-0028) — this never needs to know which harness is using it."""
     gauge = provider.gauge
@@ -4529,6 +4709,43 @@ async def _quota_snapshot_for_provider(provider: Provider, ref: str) -> JSONResp
     if gauge.type == "antigravity":
         return JSONResponse({"status": "none"})
 
+    host_request = None
+    fingerprint = None
+    if not dedicated_gauge and gauge.type not in _BALANCE_GAUGES:
+        host_request = _host_quota_request(gauge.type)
+        # Keep a single cache entry per gauge, with only a digest of the exact
+        # credentials captured for its upstream request.
+        fingerprint = hashlib.sha256(json.dumps(host_request[1]).encode()).hexdigest()
+    return await _shared_quota_snapshot(
+        _quota_snapshot_key(provider, ref, dedicated_gauge),
+        lambda: _fetch_quota_snapshot(provider, ref, dedicated_gauge, host_request),
+        fresh=fresh, credential_fingerprint=fingerprint,
+    )
+
+
+def _host_quota_request(gauge_type):
+    if gauge_type == "claude":
+        return _host_claude_quota, (creds.get_org_id(), creds.get_session_key())
+    if gauge_type == "codex":
+        return _fetch_codex_quota, _host_codex_quota_credentials()
+    if gauge_type == "cursor":
+        return _fetch_cursor_quota, (creds.get_cursor_token(),)
+    raise ValueError(f"Unsupported host quota gauge: {gauge_type}")
+
+
+def _quota_snapshot_key(provider: Provider, ref: str, dedicated_gauge: bool) -> str:
+    gauge_type = provider.gauge.type
+    if dedicated_gauge:
+        return f"login:{ref}:{gauge_type}:{codex_subscription.provider_generation(provider.id)}"
+    if gauge_type in _BALANCE_GAUGES:
+        # Each provider carries its own API key.
+        return f"balance:{ref}:{gauge_type}"
+    # Host Claude, Codex and Cursor gauges read one shared host credential.
+    return f"host:{gauge_type}"
+
+
+async def _fetch_quota_snapshot(provider: Provider, ref: str, dedicated_gauge: bool, host_request) -> JSONResponse:
+    gauge = provider.gauge
     if gauge.type in _BALANCE_GAUGES:
         return await _balance_snapshot(provider, ref, _BALANCE_GAUGES[gauge.type])
 
@@ -4536,7 +4753,8 @@ async def _quota_snapshot_for_provider(provider: Provider, ref: str) -> JSONResp
         fetch = {"claude": _dedicated_claude_quota, "codex": _dedicated_codex_quota}[gauge.type]
         raw_response = await fetch(provider)
     else:
-        raw_response = await {"claude": quota_claude, "codex": quota_codex, "cursor": quota_cursor}[gauge.type]()
+        fetch, credentials = host_request
+        raw_response = await fetch(*credentials)
     if raw_response.status_code >= 400:
         return raw_response
     data = _json_response_data(raw_response)
@@ -4600,13 +4818,13 @@ async def claude_quota_account(request: Request, provider_id: str):
 
 
 @app.get("/quota/provider/{provider_id}")
-async def quota_provider(provider_id: str):
+async def quota_provider(provider_id: str, fresh: bool = False):
     """Return a normalized gauge snapshot for one configured provider, with no
     harness involved — quota is an account fact, not tied to any particular CLI."""
     provider = get_provider(provider_id)
     if provider is None:
         return JSONResponse({"error": f"Unknown provider {provider_id!r}"}, status_code=404)
-    return await _quota_snapshot_for_provider(provider, provider_id)
+    return await _quota_snapshot_for_provider(provider, provider_id, fresh=fresh)
 
 
 class NativeQuotaRefreshRequest(BaseModel):
@@ -5508,6 +5726,7 @@ async def _realtime_chat_start(payload: dict, browser_session_id: Optional[str] 
     prepared = await _prepare_chat_turn(
         message=req.message, topic=topic, agent=req.agent, adhoc=req.adhoc,
         lookback=req.lookback, lookback_via_pins=req.lookback_via_pins,
+        loop_passes=req.loop_passes,
         lookback_excluded_ids=req.lookback_excluded_ids,
         pinned_ids=req.pinned_ids, attached_paths=req.attached_paths,
         include_topic_memory=req.include_topic_memory, source=req.source,
@@ -5730,7 +5949,11 @@ async def _handle_realtime_mutation(websocket: WebSocket, frame: dict, principal
         if not isinstance(msg_id, int):
             result = {"ok": False, "error": "invalid_frame"}
         else:
+            from . import continuations
+            loop_rows = await asyncio.to_thread(continuations.cancel_loop_for_message, msg_id)
             changed = await asyncio.to_thread(mark_assistant_cancelled, msg_id, "Cancelled")
+            if loop_rows:
+                await continuations.cancel_descendants(dispatcher, loop_rows)
             # A message still sitting in the topic queue (never started) has no
             # registered process for kill_proc_by_msg_id to find, so without this
             # it lingers in /queue and keeps the status dot blinking after the

@@ -46,3 +46,14 @@ def _isolated_instance_credentials(tmp_path, monkeypatch):
 @pytest.fixture(autouse=True)
 def _isolated_topic_memory(tmp_path, monkeypatch):
     monkeypatch.setattr("agent.memory.TOPICS_CONTEXT_DIR", tmp_path / "topics")
+
+
+@pytest.fixture(autouse=True)
+def _isolated_quota_snapshots(monkeypatch):
+    """Gauge snapshots are shared process-wide; keep each test's reads fresh."""
+    import sys
+
+    server = sys.modules.get("agent.server")
+    if server is not None:
+        monkeypatch.setattr(server, "_quota_snapshot_cache", {})
+        monkeypatch.setattr(server, "_quota_snapshot_locks", {})

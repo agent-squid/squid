@@ -681,6 +681,33 @@ def test_claude_unverified_metadata_leaves_login_available(isolated, monkeypatch
 
 
 
+def test_unverified_claude_login_blocks_manual_turns(isolated, monkeypatch):
+    claude_provider(monkeypatch)
+    home = subscription.ensure_home("clape", "claudecode")
+    stats_db.upsert_agent("clape", "claudecode", "clape", None, None)
+    binding = subscription.Binding(True, subscription.agent_revision("clape"), home,
+                                   subscription.CLAUDE_UNVERIFIED, harness="claudecode")
+    user = stats_db.insert_user_message("test", "clape", "test")
+    assistant = stats_db.insert_assistant_message("test", "clape", user)
+
+    async def exercise():
+        dispatcher = TopicDispatcher()
+        queue, _, worker = await dispatcher.dispatch(
+            topic="test", prompt="test", context_history=[], harness="claudecode", provider="clape",
+            agent="clape", codex_binding=binding, msg_id=assistant,
+        )
+        try:
+            results = []
+            while (item := await asyncio.wait_for(queue.get(), timeout=3)) is not None:
+                results.append(item)
+            assert any("Sign in again" in item.get("_error", "") for item in results if isinstance(item, dict))
+        finally:
+            await worker.q.put(None)
+
+    asyncio.run(exercise())
+    assert stats_db.get_message(assistant)["status"] == "error"
+
+
 def test_health_keeps_provider_snapshot_during_reload(isolated, monkeypatch):
     claude_provider(monkeypatch)
     subscription.ensure_home("clape", "claudecode")

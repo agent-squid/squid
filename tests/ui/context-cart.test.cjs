@@ -124,6 +124,7 @@ test('fresh sends bypass server lookback even when the browser window is cleared
     let firstHistoryPageFailed = false;
     let historyGeneration = 0;
     async function makePayload(opts) {
+      const parsed = opts.parsedInput ?? {};
       const topic = 'work.first', agent = 'echo', adhoc = true, lookback = 3;
       const nativeShell = false, message = 'hello', source = 'human', flowRoute = null;
       const _includeTopicMemory = false, _attachedFiles = [];
@@ -139,6 +140,12 @@ test('fresh sends bypass server lookback even when the browser window is cleared
   assert.equal(payload.lookback, 3);
   assert.equal(payload.pinned_ids.join(','), '1,3');
   assert.equal(payload.lookback_via_pins, true);
+  const loop = await cart.makePayload({
+    parsedInput: { loopPasses: 3 }, searchLookbackItems: [{ id: 2, content: 'Frozen context' }],
+    loopLookbackSelection: null,
+  });
+  assert.equal(loop.loop_passes, 3);
+  assert.deepEqual(Array.from(loop.pinned_ids), [2]);
   assert.equal((await cart.makePayload({ retryContext: { pins: [9] } })).pinned_ids.join(','), '9');
   vm.runInContext('firstHistoryPage = new Promise(resolve => { globalThis.finishHistory = resolve; })', cart);
   const navigating = cart.makePayload({});

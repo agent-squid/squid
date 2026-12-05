@@ -1649,7 +1649,8 @@ function setTopicChip(topic, agent, adhoc = false, lookback = 0, opts = {}) {
   const chainTargetTopic = opts.chainTargetTopic || null;
   const broadcastAgents = opts.broadcastAgents || null;
   const flowOrigins = opts.flowOrigins || null;
-  const suppressTurnCount = !!opts.suppressTurnCount;
+  const loop = parseLoopRoute(opts.loopRoute);
+  const suppressTurnCount = !!opts.suppressTurnCount || !!loop;
   const route = broadcastAgents
     ? (opts.route || _broadcastRouteText(broadcastAgents))
     : (chainTarget && agent
@@ -1658,6 +1659,7 @@ function setTopicChip(topic, agent, adhoc = false, lookback = 0, opts = {}) {
   const parsedRoute = route ? parseRouteChain(route) : null;
   stickyChip = {
     topic, agent, adhoc, lookback, suppressTurnCount,
+    ...(loop ? { loopRoute: loop.loopRoute } : {}),
     ...(route
       ? (broadcastAgents ? { route, broadcastAgents } : { route, chainTarget, chainTargetFresh, chainOperator, chainRounds, chainTargetTopic, flowOrigins })
       : {}),
@@ -1788,6 +1790,12 @@ function setTopicChip(topic, agent, adhoc = false, lookback = 0, opts = {}) {
       _renderChipTurnCount(0);
     }
   }
+  if (loop) {
+    const suffix = document.createElement('span');
+    suffix.className = 'chip-adhoc';
+    suffix.textContent = `*${loop.loopPasses}`;
+    topicChipEl.appendChild(suffix);
+  }
   topicChipEl.classList.add('visible');
   topicChipEl.classList.remove('needs-agent');
   chipRow.hidden = false;
@@ -1892,8 +1900,8 @@ function expandTopicChip() {
   if (!stickyChip) return;
   const prompt = input.value;
   const lookback = stickyChip.lookback;
-  let tag = stickyChip.route || `#${stickyChip.topic}`;
-  if (!stickyChip.route) {
+  let tag = stickyChip.loopRoute || stickyChip.route || `#${stickyChip.topic}`;
+  if (!stickyChip.loopRoute && !stickyChip.route) {
     if (stickyChip.agent) tag += `@${stickyChip.agent}`;
     if (stickyChip.adhoc) tag += `!${stickyChip.lookback || ''}`;
   }
@@ -2085,7 +2093,34 @@ chipStashBtn.addEventListener('click', async e => {
   input.focus();
 });
 
+function parseLoopRoute(route) {
+  const match = String(route || '').match(/^(#[^\s*><=,+]+)\*(\d+)$/);
+  if (!match) return null;
+  const target = match[1].match(new RegExp(`^#(${TOPIC_SLUG_SRC})(?:@(${AGENT_SLUG_SRC}))?(?:!(\\d*))?$`));
+  const count = Number(match[2]);
+  if (!target || count < 1 || count > 31) return null;
+  const lookback = Math.min(Number(target[3] || 0), 20);
+  return {
+    topic: target[1].toLowerCase(), agent: target[2] || null, adhoc: target[3] !== undefined,
+    lookback, loopPasses: count,
+    loopRoute: `#${target[1].toLowerCase()}${target[2] ? '@' + target[2] : ''}${target[3] !== undefined ? '!' + (lookback || '') : ''}*${count}`,
+  };
+}
+
 function parseInput(text) {
+  const loopInput = String(text || '').trimStart().match(/^(#[^\s*]*\*\S*)(?:\s+([\s\S]*))?$/);
+  if (loopInput) {
+    const loop = parseLoopRoute(loopInput[1]);
+    const message = (loopInput[2] || '').trim();
+    if (!loop || message.startsWith('!')) {
+      return {
+        ...(loop || { topic: 'default', agent: null, adhoc: false, lookback: 0 }),
+        message,
+        loopError: 'Use #topic@agent!5*5 followed by a prompt. Loops take 1–31 passes.',
+      };
+    }
+    return { ...loop, message };
+  }
   if (stickyChip) {
     const explicit = String(text || '').trimStart();
     if (explicit.startsWith('#')) {
@@ -2097,6 +2132,11 @@ function parseInput(text) {
       } finally {
         stickyChip = activeChip;
       }
+    }
+    const loop = parseLoopRoute(stickyChip.loopRoute);
+    if (loop) {
+      const message = text.trim();
+      return { ...loop, message, ...(message.startsWith('!') ? { loopError: 'Loops require an agent prompt.' } : {}) };
     }
     const adhoc = !!stickyChip.adhoc;
     return {
@@ -3650,6 +3690,8 @@ function promptHistoryRoute(topic, agent, adhoc) {
 }
 
 function normalizePromptHistoryRoute(route) {
+  const loop = parseLoopRoute(route);
+  if (loop) return loop.loopRoute;
   const chain = parseRouteChain(route);
   if (chain) return chain.route;
   const broadcast = parseOriginBroadcast(route);
@@ -3679,6 +3721,11 @@ function lastPromptForFlowRoute(route) {
 
 function applyPromptHistoryEntry(entry) {
   const { route, prompt } = splitPromptHistoryEntry(entry);
+  const loop = parseLoopRoute(route);
+  if (loop) {
+    applyRouteTarget(loop, prompt);
+    return;
+  }
   if (route) {
     const chain = parseRouteChain(route);
     if (chain) {
@@ -3715,12 +3762,14 @@ function applyPromptHistoryEntry(entry) {
 }
 
 function routeFromParsedInput(parsed) {
+  if (parsed.loopRoute) return parsed.loopRoute;
   if (parsed.route) return parsed.route;
   return promptHistoryRoute(parsed.topic, parsed.agent, parsed.adhoc);
 }
 
 function currentPromptHistoryRoute() {
   if (!stickyChip) return '';
+  if (stickyChip.loopRoute) return stickyChip.loopRoute;
   if (stickyChip.route) return stickyChip.route;
   return promptHistoryRoute(stickyChip.topic, stickyChip.agent, stickyChip.adhoc);
 }
@@ -3760,7 +3809,7 @@ function promptHistoryAutocompleteItems(entries) {
       label: `<span class="ac-history-prompt">${escapeHtml(truncate(promptText, 55))}</span>`,
       labelClass: 'ac-prompt-label',
       rowClass: 'ac-prompt-row',
-      insert: promptText,
+      insert: parseLoopRoute(route) ? ph : promptText,
       trail: false,
       deletePromptEntry: ph,
       ...(routeHtml ? {
@@ -3773,6 +3822,8 @@ function promptHistoryAutocompleteItems(entries) {
 }
 
 function parseHistoryRouteTarget(route) {
+  const loop = parseLoopRoute(route);
+  if (loop) return loop;
   const chain = parseRouteChain(route);
   if (chain) {
     return {
@@ -3812,6 +3863,13 @@ function parseHistoryRouteTarget(route) {
 
 function applyRouteTarget(routeTarget, prompt = '') {
   if (!routeTarget) return;
+  if (routeTarget.loopRoute) {
+    input.value = prompt;
+    setTopicChip(routeTarget.topic, routeTarget.agent, routeTarget.adhoc, routeTarget.lookback, routeTarget);
+    input.setSelectionRange(prompt.length, prompt.length);
+    resizeComposer();
+    return;
+  }
   setTopicChip(routeTarget.topic, routeTarget.agent, routeTarget.adhoc, routeTarget.lookback || 0, {
     route: routeTarget.route,
     chainTarget: routeTarget.chainTarget,
@@ -3864,7 +3922,7 @@ function routeHistoryAutocompleteItems(currentRoute = '', lookback = 0) {
     if (!routeKey || !routeTarget || seen.has(dedupeKey)) return;
     if (!current && hiddenRouteKeys.has(dedupeKey)) return;
     seen.add(dedupeKey);
-    if (current && routeTarget.adhoc) routeTarget.lookback = lookback;
+    if (current && routeTarget.adhoc && !routeTarget.loopRoute) routeTarget.lookback = lookback;
     items.push({
       routeHtml: _acRouteHtml(routeKey),
       routeSwitchIcon: false,
@@ -3926,13 +3984,15 @@ function appendMatchingRouteHistoryItems(items, prefix, seenRoutes = null) {
 
 function composerHasOnlyRoute() {
   const value = input.value.trim();
-  if (!value) return true;
+  if (!value || parseLoopRoute(value)) return true;
   return new RegExp(`^#${TOPIC_SLUG_SRC}(?:@${AGENT_SLUG_SRC})?(?:!\\d*)?$`).test(value) || !!parseRouteChain(value) || !!parseOriginBroadcast(value);
 }
 
 function composerRouteForRouteHistory() {
   const value = input.value.trim();
   if (value) {
+    const loop = parseLoopRoute(value);
+    if (loop) return loop.loopRoute;
     const chain = parseRouteChain(value);
     if (chain) return chain.route;
     const broadcast = parseOriginBroadcast(value);
@@ -4633,13 +4693,27 @@ function resizeComposer() {
   if (input.value) input.style.height = `${input.scrollHeight}px`;
 }
 
+const composerError = document.getElementById('composer-error');
+
+function reportComposerError(message) {
+  composerError.hidden = !message;
+  composerError.textContent = message;
+}
+
+input.addEventListener('input', () => reportComposerError(''));
+
 const pendingCodeRoots = new Set();
 form.addEventListener('submit', async (e) => {
   e.preventDefault();
+  reportComposerError('');
   // Resolve command availability before parseInput/parseCommand classify /pair.
   await featureFlags;
   const text = input.value.trim();
   const parsed = parseInput(text);
+  if (parsed.loopError) {
+    reportComposerError(parsed.loopError);
+    return;
+  }
   const { topic, agent, adhoc, lookback, route, chainTarget, chainTargetFresh, chainOperator, chainRounds, chainTargetTopic, broadcastAgents, flowOrigins, message } = parsed;
   // An incomplete route falls back to plain message text in parseInput.
   if (editingExpandedSlug && text.startsWith('#') && message === text) return;
@@ -4651,15 +4725,19 @@ form.addEventListener('submit', async (e) => {
   }
   commandEditRestore = null;
   if (!message) {
-    recordHistoryRoute(route || promptHistoryRoute(topic, agent, adhoc));
+    recordHistoryRoute(routeFromParsedInput(parsed));
     input.value = '';
     saveComposerDraft();
     resizeComposer();
     hideAutocomplete();
-    setTopicChip(topic, agent, adhoc, lookback, { route, chainTarget, chainTargetFresh, chainOperator, chainRounds, chainTargetTopic, broadcastAgents, flowOrigins });
+    setTopicChip(topic, agent, adhoc, lookback, { loopRoute: parsed.loopRoute, route, chainTarget, chainTargetFresh, chainOperator, chainRounds, chainTargetTopic, broadcastAgents, flowOrigins });
     return;
   }
   const cmd = parseCommand(message);
+  if (cmd && parsed.loopPasses) {
+    reportComposerError('Loops require an agent prompt.');
+    return;
+  }
   if (cmd) {
     input.value = '';
     resizeComposer();
@@ -4678,10 +4756,12 @@ form.addEventListener('submit', async (e) => {
     .filter(root => !hasCodeRootsDecision(_knownMemoryMeta(root)));
   if (rootTopics.some(root => pendingCodeRoots.has(root))) return;
   const submittedChip = stickyChip;
-  const searchLookbackItems = searchActive && adhoc && lookback > 0
+  const searchLookbackItems = (searchActive || parsed.loopPasses) && adhoc && lookback > 0
     ? _allLookbackItems(adhoc, lookback).map(({ id, topic, agent, content }) => ({ id, topic, agent, content }))
     : null;
-  const cartSnapshots = rootTopics.length
+  const loopLookbackSelection = parsed.loopPasses && lookback > 0
+    ? (_lookbackSelections.get(_lookbackSelectionKey(topic, lookback, agent)) ?? null) : undefined;
+  const cartSnapshots = rootTopics.length || parsed.loopPasses
     ? new Map(targetTopics.map(target => [target, contextCartSnapshot(target)]))
     : null;
   // Record what was literally typed, not the canonical/reduced route —
@@ -4690,7 +4770,8 @@ form.addEventListener('submit', async (e) => {
   // A sticky chip has no route text in `text` at all (the composer holds
   // only the free-text message then), so that case still has to
   // reconstruct from the chip's own (already-canonical) route.
-  const historyEntry = !stickyChip ? text : (route ? `${route} ${message}` : formatPromptHistoryEntry(topic, agent, adhoc, lookback, message));
+  const historyEntry = parsed.loopRoute ? `${parsed.loopRoute} ${message}`
+    : !stickyChip ? text : (route ? `${route} ${message}` : formatPromptHistoryEntry(topic, agent, adhoc, lookback, message));
   if (rootTopics.length) {
     if (searchActive) clearSearch();
     rootTopics.forEach(root => pendingCodeRoots.add(root));
@@ -4719,7 +4800,7 @@ form.addEventListener('submit', async (e) => {
     sendOriginBroadcast(text, { parsedInput: parsed, cartSnapshots, updateComposerRoute: sameComposer });
   } else {
     sendMessage(text, {
-      parsedInput: parsed, searchLookbackItems, cartSnapshot: cartSnapshots?.get(topic),
+      parsedInput: parsed, searchLookbackItems, loopLookbackSelection, cartSnapshot: cartSnapshots?.get(topic),
       updateComposerRoute: sameComposer,
     });
   }
@@ -4833,8 +4914,8 @@ function _activeLookbackItems(topic, adhoc, lookback, routeAgent, items = _allLo
 }
 
 function updateInContextMarkers() {
-  const broadcastAgents = stickyChip?.broadcastAgents || null;
-  const singleTarget = broadcastAgents ? null : _currentContextTarget();
+  const singleTarget = _currentContextTarget();
+  const broadcastAgents = singleTarget.loopRoute ? null : stickyChip?.broadcastAgents;
   const targets = broadcastAgents
     ? broadcastAgents.map(a => ({ topic: a.topic, agent: a.agent, adhoc: !!a.fresh }))
     : [singleTarget];
@@ -4996,9 +5077,23 @@ async function _maybeCollapseExpandedSlug(force = false, allowCompletedPrompt = 
   // (same rule as _maybePromoteSlug and parseInput's own stickyChip
   // branch), so ordinary message text that happens to start with "#" must
   // not silently swap it out from under the user.
+  const val = input.value;
+  const loopMatch = val.match(/^\s*(\S+)\s+([\s\S]*)$/);
+  const loop = loopMatch && parseLoopRoute(loopMatch[1]);
+  if (loop) {
+    const prompt = loopMatch[2];
+    const promptStart = val.length - prompt.length;
+    if (!force && (input.selectionStart < promptStart || input.selectionEnd < promptStart)) return;
+    const selectionStart = input.selectionStart - promptStart;
+    const selectionEnd = input.selectionEnd - promptStart;
+    applyRouteTarget(loop, prompt);
+    input.setSelectionRange(Math.max(0, selectionStart), Math.max(0, selectionEnd));
+    recordHistoryRoute(loop.loopRoute);
+    hideAutocomplete();
+    return;
+  }
   if (!editingExpandedSlug && (!allowCompletedPrompt || stickyChip)) return;
 
-  const val = input.value;
   const chainMatch = val.match(/^(\S+)\s+([\s\S]+)$/);
   const chain = chainMatch ? parseRouteChain(chainMatch[1]) : null;
   if (chain) {
@@ -5080,7 +5175,8 @@ function handleComposerInput(showSuggestions = updateAutocomplete) {
   showSuggestions();
   // Expanded #topic@agent!N text is still being edited. The chip creation path
   // is the commit point that selects lookback responses.
-  if (!input.value.trimStart().startsWith('#')) refreshContextIndicators();
+  const value = input.value.trimStart();
+  if (!value.startsWith('#') || parseLoopRoute(value.split(/\s/, 1)[0])) refreshContextIndicators();
   updateActiveQuotaGauge();
   _maybePromoteSlug(input.value);
   _maybeCollapseExpandedSlug(false, true);
@@ -6106,6 +6202,10 @@ async function sendMessage(text, opts = {}) {
   const updateComposerRoute = source === 'human' && opts.updateComposerRoute !== false;
   const suppressChipTurnCount = !!opts.suppressChipTurnCount;
   const parsed = opts.parsedInput ?? parseInput(text);
+  if (parsed.loopError) {
+    reportComposerError(parsed.loopError);
+    return;
+  }
   const { lookback, route, chainTarget, chainTargetFresh, chainOperator, chainRounds, chainTargetTopic, broadcastAgents, flowOrigins, message } = parsed;
   const nativeShell = message.trimStart().startsWith('!');
   // Origin Broadcast (ADR-0032): N independent origins, one per sendMessage
@@ -6134,7 +6234,8 @@ async function sendMessage(text, opts = {}) {
   let flowRunIdEmitted = false;
   const lookbackKey = _lookbackSelectionKey(topic, lookback, agent);
   const lookbackSelection = adhoc && lookback > 0 && !opts.retryContext
-    ? (_lookbackSelections.get(lookbackKey) ?? null) : null;
+    ? (opts.loopLookbackSelection !== undefined
+        ? opts.loopLookbackSelection : (_lookbackSelections.get(lookbackKey) ?? null)) : null;
   const consumeLookbackSelection = () => {
     if (lookbackSelection && _lookbackSelections.get(lookbackKey) === lookbackSelection) {
       _lookbackSelections.delete(lookbackKey);
@@ -7120,6 +7221,7 @@ async function sendMessage(text, opts = {}) {
   }
   const chatPayload = {
     message, topic, agent, lookback, adhoc, source,
+    ...(parsed.loopPasses ? { loop_passes: parsed.loopPasses } : {}),
     ...(flowRoute ? { flow_route: flowRoute, ...(flowRunId ? { flow_run_id: flowRunId } : {}) } : {}),
     ...(!nativeShell && adhoc && lookback > 0
       ? (serverLookbackExclusions ? { lookback_excluded_ids: serverLookbackExclusions } : { lookback_via_pins: true })
@@ -10583,12 +10685,12 @@ async function pollMessageStatus(msgId, contentEl, bubbleEl, stopBtn = null) {
 function makeUserBubble(text, topic, agent, backendFallback = null, adhoc = false, lookback = 0, source = 'human', broadcastAgents = null, flowRoute = null) {
   const div = document.createElement('div');
   div.className = 'msg user';
-  if (source === 'workflow' || source === 'diff_viewer') {
+  if (['workflow', 'diff_viewer', 'continuation'].includes(source)) {
     div.classList.add('user-system-generated');
     div.dataset.source = source;
     const label = document.createElement('div');
     label.className = 'user-source-label';
-    label.textContent = source === 'diff_viewer' ? 'DIFF VIEWER' : 'WORKFLOW';
+    label.textContent = ({ diff_viewer: 'DIFF VIEWER', workflow: 'WORKFLOW', continuation: 'CONTINUATION' })[source];
     div.appendChild(label);
   }
   const content = document.createElement('div');
@@ -11689,8 +11791,8 @@ async function fetchQuotaForBackend(backend, explicitRefresh = false, turnId = n
   const state = quotaStateFor(provider);
   const nativeQuota = gaugeTypeFor(provider) === 'antigravity';
   if (nativeQuota && !explicitRefresh) return null;
-  // Serialize explicit native reads so turn completions get fresh samples.
-  if (state.inFlight && nativeQuota) {
+  // Turn samples must pass the freshness check after any outstanding poll.
+  if (state.inFlight && explicitRefresh) {
     await state.requestDone;
     return fetchQuotaForBackend(provider, true, turnId);
   }
@@ -11700,7 +11802,9 @@ async function fetchQuotaForBackend(backend, explicitRefresh = false, turnId = n
   state.requestDone = new Promise(resolve => { finishRequest = resolve; });
   const label = backendDisplayName(provider);
   try {
-    const url = `/quota/provider/${encodeURIComponent(provider)}`;
+    // Turn-boundary samples ask the server for a recent reading; passive
+    // polls reuse the snapshot it shares across browsers.
+    const url = `/quota/provider/${encodeURIComponent(provider)}${explicitRefresh && !nativeQuota ? '?fresh=1' : ''}`;
     const options = nativeQuota ? { method: 'POST' } : {};
     if (nativeQuota && turnId != null) {
       options.headers = { 'Content-Type': 'application/json' };
@@ -11791,6 +11895,8 @@ async function fetchQuotaForBackend(backend, explicitRefresh = false, turnId = n
       state.readingKey = readingKey;
     }
     renderQuotaLoaded(provider, snapshot);
+    // A stale reading is shown, but it cannot bound a turn's quota delta.
+    if (data.stale && explicitRefresh) return null;
     return { backend: provider, ...state, previousRaw };
   } catch {
     if (nativeQuota) showQuotaError(provider, `${label} usage unavailable`);
@@ -15515,7 +15621,7 @@ function renderProvidersCatalog() {
     const subscriptionName = info.subscription_harness === 'claudecode' ? 'Claude' : 'Codex';
     const loginStatus = info.subscription_busy ? 'Sign-in in progress'
       : info.subscription_needs_verification ? 'Account needs verification'
-      : info.subscription_fresh_only ? 'Signed in · Fresh turns only'
+      : info.subscription_fresh_only ? 'Sign in again in Squid'
       : info.codex_signed_in ? 'Signed in' : 'Signed out';
     const subscriptionLogin = info.dedicated_login
       ? `<span class="bcat-hint">Separate ${subscriptionName} login</span>
@@ -16408,7 +16514,7 @@ function _acRender(items, title = 'Suggestions', selectedIndex = 0) {
         if (routeSwitchEntry) {
           hideAutocomplete();
           applyPromptHistoryEntry(routeSwitchEntry);
-          recordHistoryRoute(currentPromptHistoryRoute());
+          recordHistoryRoute(splitPromptHistoryEntry(routeSwitchEntry).route || currentPromptHistoryRoute());
           input.focus();
         } else if (item) {
           _acSelect(idx);
@@ -16504,7 +16610,7 @@ function _acSelect(idx) {
   if (item.routeTarget) {
     const separator = editingExpandedSlug ? input.value.indexOf(' ') : -1;
     applyRouteTarget(item.routeTarget, separator >= 0 ? input.value.slice(separator + 1) : '');
-    recordHistoryRoute(currentPromptHistoryRoute());
+    recordHistoryRoute(item.routeTarget.loopRoute || currentPromptHistoryRoute());
     input.focus();
     return;
   }
@@ -16602,6 +16708,7 @@ function _acRouteLabel(topic, agent = '', backendFallback = null) {
 }
 
 function _acRouteHtml(route) {
+  if (parseLoopRoute(route)) return _coloredRouteHtml(route);
   const cm = parseRouteChain(route);
   if (cm) {
     if (cm.complex) return _coloredRouteHtml(cm.route || route);
@@ -16657,6 +16764,12 @@ async function updateAutocomplete() {
   const replacingSlug = editingExpandedSlug && promptSeparator >= 0;
   if (editingExpandedSlug && slugVal === '#' && openRouteHistoryAutocomplete(null, '')) return;
   if (editingExpandedSlug && acItems[0]?.routeHistory) hideAutocomplete();
+
+  const loop = parseLoopRoute(slugVal);
+  if (loop) {
+    _acRender([{ label: _acRouteHtml(loop.loopRoute), insert: loop.loopRoute, routeTarget: loop }], 'Routes');
+    return;
+  }
 
   // Command popup: message portion starts with /
   const { message: msgPart, agent: commandAgent } = parseInput(val);
@@ -17474,6 +17587,7 @@ function showCtxPopup(spanEl) {
   }
   if (flowRunId) {
     html += `<div class="ctx-popup-row ctx-popup-jump-row" data-jump-flow-run-id="${escapeHtml(flowRunId)}"><span class="ctx-popup-key">flow run</span><span class="ctx-popup-val ctx-popup-link" title="/jump flow:${escapeHtml(flowRunId)}">${escapeHtml(flowRunId)}</span></div>`;
+    html += '<button type="button" class="proc-stop-btn ctx-flow-stop" hidden>Stop Flow</button>';
   }
   if (shell) {
     const shellCwd = spanEl.dataset.shellCwd || '';
@@ -17532,6 +17646,30 @@ function showCtxPopup(spanEl) {
 
   popup.innerHTML = html;
   popup.classList.add('open');
+
+  const flowStop = popup.querySelector('.ctx-flow-stop');
+  if (flowStop) {
+    const flowUrl = `/chat/flow/${encodeURIComponent(flowRunId)}`;
+    fetch(`${flowUrl}/steps?after_id=${Number.MAX_SAFE_INTEGER}`)
+      .then(response => response.ok ? response.json() : null)
+      .then(data => {
+        if (data?.can_stop && flowStop.isConnected) flowStop.hidden = false;
+      })
+      .catch(() => {});
+    flowStop.addEventListener('click', async event => {
+      event.stopPropagation();
+      flowStop.disabled = true;
+      try {
+        const response = await fetch(`${flowUrl}/stop`, { method: 'POST' });
+        if (!response.ok) throw new Error('Could not stop Flow');
+        const { status } = await response.json();
+        flowStop.textContent = status === 'cancelled' ? 'Flow stopped' : 'Flow ended';
+      } catch {
+        flowStop.disabled = false;
+        flowStop.textContent = 'Retry Stop Flow';
+      }
+    });
+  }
 
   if (msgId && !shell) loadCtxSources(popup, spanEl, msgId);
 
@@ -17703,6 +17841,20 @@ async function loadCtxSources(popup, spanEl, msgId) {
     if (!response.ok) throw new Error('context lookup failed');
     const data = await response.json();
     if (popup._forSpanEl !== spanEl || !section?.isConnected) return;
+    if (data.loop) {
+      const { state, reason, limit } = data.loop;
+      let status = 'In progress';
+      if (state === 'cancelled') status = 'Stopped';
+      else if (reason === 'loop_complete') status = 'Complete';
+      else if (reason === 'loop_limit_reached') status = `Pass limit reached (${limit})`;
+      else if (reason === 'step_failed') status = 'Pass failed';
+      else if (reason === 'sync_failed') status = 'Sync failed';
+      else if (['ambiguous', 'blocked', 'failed'].includes(state)) status = 'Interrupted';
+      const row = document.createElement('div');
+      row.className = 'ctx-popup-row';
+      row.innerHTML = `<span class="ctx-popup-key">Prompt loop</span><span class="ctx-popup-val">${escapeHtml(status)}</span>`;
+      section.appendChild(row);
+    }
     const attempts = data.attempts?.length ? data.attempts : [data];
     for (const [index, attempt] of attempts.entries()) {
       if (!attempt.sources?.length && !attempt.instructions?.length && !attempt.tools) continue;
@@ -18540,16 +18692,17 @@ function setInjectedInto(map) { localStorage.setItem('injectedInto', JSON.string
 
 function _currentContextTarget() {
   const parsed = parseInput(input.value);
-  const topic = parsed.topic || stickyChip?.topic || 'default';
-  const adhoc = parsed.adhoc || (stickyChip?.adhoc ?? false);
+  const chip = parsed.loopRoute ? null : stickyChip;
+  const topic = parsed.topic || chip?.topic || 'default';
+  const adhoc = parsed.adhoc || (chip?.adhoc ?? false);
   // parsed.lookback is 0 both for "explicit !0" and "regex didn't match" (default path).
   // Use chip's lookback when the adhoc regex didn't match (parsed.adhoc is false but chip is adhoc).
-  const fromChip = !!(stickyChip && !input.value.startsWith('#'));
+  const fromChip = !!(chip && !input.value.startsWith('#'));
   const lookback = adhoc
-    ? (fromChip || !parsed.adhoc ? (stickyChip?.lookback || 0) : parsed.lookback)
+    ? (fromChip || !parsed.adhoc ? (chip?.lookback || 0) : parsed.lookback)
     : 0;
   const routeAgent = parsed.agent || null;
-  let agent = routeAgent || stickyChip?.agent || null;
+  let agent = routeAgent || chip?.agent || null;
   if (!agent && _topicsCache) {
     agent = _topicsCache.find(t => t.name === topic)?.agent || null;
   } else if (!agent) {
@@ -18560,7 +18713,7 @@ function _currentContextTarget() {
       updateInContextMarkers();
     });
   }
-  return { topic, agent, adhoc, lookback, routeAgent };
+  return { topic, agent, adhoc, lookback, routeAgent, loopRoute: parsed.loopRoute };
 }
 
 function _memoryOverrideKey(topic, agent, adhoc) {
@@ -18979,7 +19132,7 @@ function _attachedFilesState(targets, files) {
 function updatePinCount() {
   const target = _currentContextTarget();
   const { topic, adhoc, lookback, routeAgent } = target;
-  const heads = stickyChip?.broadcastAgents;
+  const heads = target.loopRoute ? null : stickyChip?.broadcastAgents;
   const targets = heads
     ? heads.map(head => ({ topic: head.topic, agent: head.agent, adhoc: !!head.fresh }))
     : [target];
@@ -19136,7 +19289,8 @@ function renderPinPanel() {
   if (clearFilesBtn) clearFilesBtn.disabled = attachedFiles.length === 0;
   if (attachedFiles.length) {
     html += `<div class="pin-section-label">Files</div>`;
-    const targets = stickyChip?.broadcastAgents?.map(head => ({
+    const heads = target.loopRoute ? null : stickyChip?.broadcastAgents;
+    const targets = heads?.map(head => ({
       topic: head.topic, agent: head.agent, adhoc: !!head.fresh,
     })) || [target];
     const sessionPaths = targets.map(destination => sessionAttachmentPaths(destination));
@@ -22328,6 +22482,7 @@ try {
   const saved = composerDraft ? composerDraft.chip : readHistoryStorage('squid_sticky_chip', null);
   if (saved?.topic) {
     setTopicChip(saved.topic, saved.agent || null, saved.adhoc || false, saved.lookback || 0, {
+      loopRoute: saved.loopRoute,
       route: saved.route,
       chainTarget: saved.chainTarget,
       chainTargetFresh: saved.chainTargetFresh,

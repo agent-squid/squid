@@ -35,6 +35,42 @@ def test_durable_flow_plan_compiles_repeats_and_roundtrip_dependencies():
     assert [step["branch_index"] for step in fanout if step["leg"] == "origin"] == [-1]
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("origin_finished", [False, True])
+async def test_stop_flow_freezes_run_and_drains_pending_turns(tmp_path, monkeypatch, origin_finished):
+    monkeypatch.setattr(stats_db, "_DB_PATH", tmp_path / "squid.db")
+    stats_db.init_db()
+    route = "#squid@codex<2:5m>@review"
+    user_id = stats_db.insert_user_message(
+        "squid", "codex", "review this", flow_run_id="stop-run", flow_route=route,
+    )
+    assistant_id = stats_db.insert_assistant_message(
+        "squid", "codex", user_id, flow_run_id="stop-run", flow_route=route,
+    )
+    assert server._persist_flow_plan("stop-run", route, {
+        "topic": "squid", "agent": "codex", "user_msg_id": user_id, "asst_msg_id": assistant_id,
+    }) is None
+    if origin_finished:
+        stats_db.update_assistant_message(assistant_id, "finished", None, "done")
+        assert stats_db.transition_flow_step("stop-run", "origin:0", "running", "done", stats_db._utc_now_iso())
+        target = next(step for step in stats_db.get_flow_steps("stop-run")
+                      if step["step_id"] == "branch:0:round:0:target:0")
+        assert target["status"] == "scheduled" and target["due_at"]
+
+    assert json.loads((await server.flow_run_steps("stop-run")).body)["can_stop"]
+    with patch.object(server.dispatcher, "drain_topic") as drain:
+        assert await server.stop_chat_flow("stop-run") == {"status": "cancelled"}
+        assert await server.stop_chat_flow("stop-run") == {"status": "cancelled"}
+    if origin_finished:
+        drain.assert_not_called()
+    else:
+        drain.assert_called_once_with("squid", msg_id=assistant_id)
+    assert stats_db.get_message(assistant_id)["status"] == ("done" if origin_finished else "cancelled")
+    assert not stats_db.get_due_flow_steps("2099-01-01T00:00:00Z", "stop-run")
+    response = json.loads((await server.flow_run_steps("stop-run")).body)
+    assert response["complete"] and not response["can_stop"]
+
+
 def test_durable_flow_cutover_links_origin_and_claims_next_step(tmp_path, monkeypatch):
     monkeypatch.setattr(stats_db, "_DB_PATH", tmp_path / "squid.db")
     stats_db.init_db()

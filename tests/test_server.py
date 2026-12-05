@@ -1929,7 +1929,7 @@ def test_provider_quota_404s_for_unknown_provider():
 
 
 def test_codex_quota_normalizes_weekly_primary_window(monkeypatch):
-    async def fake_quota_codex():
+    async def fake_quota_codex(token, account_id):
         return server.JSONResponse({
             "rate_limit": {
                 "primary_window": {
@@ -1941,7 +1941,7 @@ def test_codex_quota_normalizes_weekly_primary_window(monkeypatch):
             },
         })
 
-    monkeypatch.setattr(server, "quota_codex", fake_quota_codex)
+    monkeypatch.setattr(server, "_fetch_codex_quota", fake_quota_codex)
     provider = Provider(id="openai", label="GPT", gauge=Gauge(type="codex"))
 
     response = asyncio.run(server._quota_snapshot_for_provider(provider, "openai"))
@@ -3247,3 +3247,132 @@ def test_dedicated_claude_gauge_uses_its_own_login(tmp_path, monkeypatch, platfo
         snapshot = json.loads(response.body)
         assert snapshot["used_percent"] == 12
         assert snapshot["seven_day"]["used_percent"] == 34
+
+
+def test_quota_snapshots_are_shared_and_back_off_after_rate_limit(monkeypatch):
+    monkeypatch.setattr(server, "_quota_snapshot_cache", {})
+    monkeypatch.setattr(server, "_quota_snapshot_locks", {})
+    clock = [1000.0]
+    monkeypatch.setattr(server.time, "monotonic", lambda: clock[0])
+    replies = []
+    calls = []
+
+    def snapshot(key, fresh=False):
+        async def fetch():
+            calls.append(key)
+            return replies.pop(0)
+        return asyncio.run(server._shared_quota_snapshot(key, fetch, fresh=fresh))
+
+    ok = {"status": "ok", "raw": 12}
+    replies.append(JSONResponse(ok))
+    assert json.loads(snapshot("a").body) == ok
+    assert json.loads(snapshot("a").body) == ok
+    assert len(calls) == 1
+
+    # Turn-boundary samples bypass the TTL but still coalesce briefly.
+    assert json.loads(snapshot("a", fresh=True).body) == ok
+    assert len(calls) == 1
+    clock[0] += 6
+    replies.append(JSONResponse({"status": "ok", "raw": 13}))
+    assert json.loads(snapshot("a", fresh=True).body)["raw"] == 13
+    assert len(calls) == 2
+
+    clock[0] += 6
+    replies.append(server._rate_limited("Usage", "10"))
+    assert json.loads(snapshot("a", fresh=True).body) == {"status": "ok", "raw": 13, "stale": True}
+    assert json.loads(snapshot("a").body)["stale"] is True
+    clock[0] += 200
+    assert json.loads(snapshot("a", fresh=True).body)["stale"] is True
+    assert len(calls) == 3
+    clock[0] += 101
+    replies.append(JSONResponse(ok))
+    assert json.loads(snapshot("a").body) == ok
+    assert len(calls) == 4
+
+    replies.append(server._rate_limited("Usage", None))
+    assert snapshot("b").status_code == 502
+    assert snapshot("b").status_code == 502
+    assert len(calls) == 5
+
+    # Auth failures are not cached, so a new sign-in is picked up at once.
+    replies.append(JSONResponse({"error": "signed out"}, status_code=401))
+    assert snapshot("c").status_code == 401
+    replies.append(JSONResponse(ok))
+    assert snapshot("c").status_code == 200
+    assert len(calls) == 7
+
+
+def test_quota_snapshot_keys_follow_the_credential(monkeypatch):
+    from types import SimpleNamespace
+
+    def provider(id, gauge, dedicated=False):
+        return SimpleNamespace(id=id, gauge=Gauge(type=gauge), dedicated_login=dedicated)
+
+    key = server._quota_snapshot_key
+    assert key(provider("a", "claude"), "a", False) == key(provider("b", "claude"), "b", False)
+    assert key(provider("a", "deepseek"), "a", False) != key(provider("b", "deepseek"), "b", False)
+    dedicated = provider("pers", "claude", True)
+    before = key(dedicated, "pers", True)
+    monkeypatch.setitem(server.codex_subscription._provider_generations, "pers",
+                        server.codex_subscription.provider_generation("pers") + 1)
+    assert key(dedicated, "pers", True) != before
+
+
+@pytest.mark.asyncio
+async def test_quota_snapshot_invalidation_retires_inflight_read(monkeypatch):
+    monkeypatch.setattr(server, "_quota_snapshot_cache", {})
+    monkeypatch.setattr(server, "_quota_snapshot_locks", {})
+    started, release = asyncio.Event(), asyncio.Event()
+
+    async def old_fetch():
+        started.set()
+        await release.wait()
+        return JSONResponse({"raw": 42})
+
+    async def new_fetch():
+        return JSONResponse({"raw": 7})
+
+    old_read = asyncio.create_task(server._shared_quota_snapshot("host:claude", old_fetch))
+    await started.wait()
+    server._clear_quota_snapshots()
+    try:
+        latest = await asyncio.wait_for(
+            server._shared_quota_snapshot("host:claude", new_fetch), timeout=2,
+        )
+        assert json.loads(latest.body)["raw"] == 7
+    finally:
+        release.set()
+        obsolete = await old_read
+    assert obsolete.status_code == 503
+
+    cached = await server._shared_quota_snapshot("host:claude", old_fetch)
+    assert json.loads(cached.body)["raw"] == 7
+
+
+@pytest.mark.asyncio
+async def test_host_codex_quota_drops_snapshot_and_backoff_on_account_switch(monkeypatch):
+    credentials = {"access_token": "first-token", "account_id": "first-account"}
+    monkeypatch.setattr(creds, "get_codex_cli_auth", lambda: credentials)
+    monkeypatch.setattr(creds, "get_codex_token", lambda: None)
+    monkeypatch.setattr(creds, "get_codex_account_id", lambda: None)
+    fetch = AsyncMock(side_effect=[
+        JSONResponse({"rate_limit": {"primary_window": {"used_percent": 42}}}),
+        server._rate_limited("Codex", None),
+        JSONResponse({"rate_limit": {"primary_window": {"used_percent": 7}}}),
+    ])
+    monkeypatch.setattr(server, "_fetch_codex_quota", fetch)
+    provider = Provider(id="openai", label="GPT", gauge=Gauge(type="codex"))
+
+    first = await server._quota_snapshot_for_provider(provider, provider.id)
+    assert json.loads(first.body)["raw"] == 42
+    credentials.update(access_token="second-token", account_id="second-account")
+    limited = await server._quota_snapshot_for_provider(provider, provider.id, fresh=True)
+    assert limited.status_code == 502
+    assert "raw" not in json.loads(limited.body)
+    credentials.update(access_token="third-token", account_id="third-account")
+    third = await server._quota_snapshot_for_provider(provider, provider.id)
+    assert json.loads(third.body)["raw"] == 7
+    assert [call.args for call in fetch.await_args_list] == [
+        ("first-token", "first-account"), ("second-token", "second-account"),
+        ("third-token", "third-account"),
+    ]

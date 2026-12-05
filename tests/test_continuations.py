@@ -2073,3 +2073,175 @@ async def test_dedicated_continuation_only_reuses_context_under_its_original_acc
         assert not sent
         assert store.inspect(token)[0]["reason"] == "codex_account_changed"
         assert db.get_message(prepared["asst_msg_id"])["status"] == "cancelled"
+
+
+@pytest.mark.parametrize(('limit', 'outcomes', 'expected_state', 'expected_reason'), [
+    (1, [False], 'successful', 'loop_limit_reached'),
+    (5, [True], 'successful', 'loop_complete'),
+    (5, [False, True], 'successful', 'loop_complete'),
+    (3, [False, False, False], 'successful', 'loop_limit_reached'),
+    (31, [False] * 31, 'successful', 'loop_limit_reached'),
+    (5, [None], 'blocked', 'step_result_missing'),
+])
+def test_prompt_loop_completion_gate(setup, limit, outcomes, expected_state, expected_reason):
+    origin, token = setup
+    scope = store.capture_scope([], None)
+    store.register_loop(origin, 'Fix the bug', limit, scope, [])
+    with pytest.raises(ValueError, match='continuation_conflict'):
+        store.create(token, BODY)
+
+    current = origin
+    for index, outcome in enumerate(outcomes):
+        if outcome is not None:
+            result = {'success': True, 'complete': outcome}
+            assert store.result(token, result)['complete'] == outcome
+            assert store.claim(set()) is None
+        db.update_assistant_message(current, 'Pass output', None, 'done')
+        store.complete(current, True, 'completed_and_synced')
+        store.reconcile()
+        if index + 1 < len(outcomes):
+            row = store.claim(set())
+            user = db.insert_user_message('test', 'codex', 'Fix the bug', source='continuation')
+            current = db.insert_assistant_message('test', 'codex', user, source='continuation')
+            assert store.link(row['id'], current)
+            token = store.mint(current)
+            assert token
+
+    assert store.claim(set()) is None
+    rows = store.inspect(token)
+    final = next(row for row in rows if (row['child_id'] or row['parent_id']) == current)
+    assert (final['state'], final['reason']) == (expected_state, expected_reason)
+    expected_status = dict(state=expected_state, reason=expected_reason, limit=limit)
+    assert store.loop_status(origin) == store.loop_status(current) == expected_status
+    with db._connection() as conn:
+        assert len(rows) == max(1, len(outcomes) - 1)
+        if expected_reason in ('loop_complete', 'loop_limit_reached'):
+            assert store.sequence_outcome(conn, origin) == ('succeeded', expected_reason)
+
+
+def test_prompt_loop_sync_failure_overrides_completion(setup):
+    origin, token = setup
+    store.register_loop(origin, 'Fix the bug', 5, store.capture_scope([], None), [])
+    store.result(token, {'success': True, 'complete': True})
+    db.update_assistant_message(origin, 'Pass output', None, 'done')
+    store.complete(origin, False, 'sync_failed')
+    assert store.claim(set()) is None
+    row = store.inspect(token)[0]
+    assert (row['state'], row['reason']) == ('blocked', 'sync_failed')
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('runner_error', [None, 'Runner is unavailable'])
+async def test_adhoc_prompt_loop_replays_frozen_context_on_fallback(setup, monkeypatch, runner_error):
+    from types import SimpleNamespace
+    from agent import server
+
+    excluded, _ = setup
+    db.update_assistant_message(excluded, 'Unselected history', None, 'done')
+    user = db.insert_user_message('test', 'codex', 'Selected history')
+    selected = db.insert_assistant_message('test', 'codex', user)
+    db.update_assistant_message(selected, 'Original selection', None, 'done')
+    monkeypatch.setattr(server, 'get_agent', lambda name: {'model': 'test-model'})
+    monkeypatch.setattr(server, '_resolve_agent_runtime', lambda cfg: (
+        'codex', None, 'codex', SimpleNamespace(fingerprint='runtime', provider=SimpleNamespace(dedicated_login=False))))
+    monkeypatch.setattr(server, 'topic_memory_squid_config', lambda topic: {})
+    monkeypatch.setattr(server, 'WORKTREE_ISOLATION_ENABLED', True)
+
+    prepared = await server._prepare_chat_turn(
+        message='Fix the bug', topic='test', agent='codex', adhoc=True,
+        lookback=5, lookback_via_pins=True, pinned_ids=[selected], loop_passes=5,
+    )
+    assert prepared['context_ids'] == [selected]
+    assert store.LOOP_INSTRUCTIONS in prepared['effective_message']
+    origin = prepared['asst_msg_id']
+    token = store.mint(origin)
+    store.result(token, {'success': True, 'complete': False})
+    db.update_assistant_message(origin, 'Pass one', None, 'done')
+    store.complete(origin, True, 'completed_and_synced')
+    db.update_assistant_message(selected, 'Edited after submission', None, 'done')
+
+    class Dispatcher:
+        async def dispatch(self, **kwargs):
+            assert kwargs['resume_session_id'] is None
+            assert kwargs['adhoc'] is True
+            assert [entry['content'] for entry in kwargs['context_history']] == [
+                'Selected history', 'Original selection', 'Fix the bug', 'Pass one',
+            ]
+            assert store.LOOP_INSTRUCTIONS in kwargs['prompt']
+            child = kwargs['msg_id']
+            out = asyncio.Queue()
+            if runner_error:
+                out.put_nowait({'_error': runner_error})
+            else:
+                store.result(store.mint(child), {'success': True, 'complete': True})
+                db.update_assistant_message(child, 'Pass two', None, 'done')
+                store.complete(child, True, 'completed_and_synced')
+            out.put_nowait(None)
+            return out, None, None
+
+    await store.dispatch(store.claim(set()), Dispatcher())
+    assert store.claim(set()) is None
+    if runner_error:
+        row = store.inspect(token)[0]
+        assert (row['state'], row['reason']) == ('failed', 'turn_failed')
+        child = db.get_message(row['child_id'])
+        assert (child['status'], child['content']) == ('error', runner_error)
+
+
+def test_stop_prompt_loop_between_passes(setup):
+    origin, token = setup
+    store.register_loop(origin, 'Fix the bug', 5, store.capture_scope([], None), [])
+    store.result(token, {'success': True, 'complete': False})
+    db.update_assistant_message(origin, 'Pass output', None, 'done')
+    store.complete(origin, True, 'completed_and_synced')
+    assert store.cancel_loop_for_message(origin)[0]['state'] == 'cancelled'
+    assert store.claim(set()) is None
+
+
+def test_stopall_freezes_only_matching_prompt_loops(setup):
+    origin, token = setup
+    store.register_loop(origin, 'Fix the bug', 5, store.capture_scope([], None), [])
+    store.result(token, {'success': True, 'complete': False})
+    db.update_assistant_message(origin, 'Pass output', None, 'done')
+    store.complete(origin, True, 'completed_and_synced')
+
+    assert store.cancel_topic_loops('test', agent='other') == 0
+    assert store.cancel_topic_loops('test', adhoc=True) == 0
+    assert store.inspect(token)[0]['state'] == 'eligible'
+    assert store.cancel_topic_loops('test', agent='codex', adhoc=False) == 1
+    assert store.inspect(token)[0]['state'] == 'cancelled'
+    assert store.claim(set()) is None
+
+
+def test_recent_prompt_history_recalls_registered_loop_once(setup):
+    user = db.insert_user_message('test', 'codex', 'Loop task', lookback=5)
+    origin = db.insert_assistant_message('test', 'codex', user, adhoc=True)
+    store.register_loop(origin, 'Loop task', 5, store.capture_scope([], None), [])
+    generated = db.insert_user_message('test', 'codex', 'Pass two', source='continuation')
+    db.insert_assistant_message('test', 'codex', generated, source='continuation')
+    assert db.get_recent_prompts() == [
+        '#test@codex!5*5 Loop task',
+        '#test@codex Fix the bug and commit it',
+    ]
+
+
+def test_recent_prompt_history_preserves_implicit_agent_selector(setup):
+    user = db.insert_user_message('test', 'codex', 'Loop task', lookback=5)
+    origin = db.insert_assistant_message('test', 'codex', user, adhoc=True)
+    store.register_loop(origin, 'Loop task', 5, store.capture_scope([], None), [], route='#test!5*5')
+    assert db.get_recent_prompts()[0] == '#test!5*5 Loop task'
+
+
+def test_prompt_loop_blocks_interactive_launch_after_runtime_change(setup):
+    origin, token = setup
+    store.register_loop(origin, 'Fix the bug', 2, store.capture_scope([], None), [])
+    store.result(token, {'success': True, 'complete': False})
+    db.update_assistant_message(origin, 'Pass one', None, 'done')
+    store.complete(origin, True, 'completed_and_synced')
+
+    row = store.claim(set())
+    user = db.insert_user_message('test', 'codex', 'Fix the bug', source='continuation')
+    child = db.insert_assistant_message('test', 'codex', user, source='continuation')
+    assert store.link(row['id'], child)
+    assert not store.check_execution_scope(child, [], None, protocol='interactive-cli')
+    assert store.inspect(token)[0]['reason'] == 'loop_requires_standalone_oneshot_agent'

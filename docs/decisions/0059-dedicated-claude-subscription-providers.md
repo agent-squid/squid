@@ -57,8 +57,10 @@ digest of the private OAuth credential file's access and refresh tokens,
 after confirming native status and checking that the credential stayed
 stable during that probe. A token rotation may require a fresh session or
 watch reapproval. On macOS, native status does not establish which Keychain
-or fallback-file credential it used, so allow fresh manual turns and
-historical log viewing only. Sign-in remains available when metadata is
+or fallback-file credential it used. Block every turn from a login that
+lacks Squid's managed sign-in marker, and allow historical log viewing only,
+until the user signs in again through Squid. Earlier this allowed fresh
+manual turns, but those silently dropped session history. Sign-in remains available when metadata is
 incomplete and the provider directory is usable.
 Use the same protected config directory across
 restarts and preserve the host login throughout sign-in and renewal.

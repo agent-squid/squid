@@ -971,7 +971,8 @@ def transition_flow_step(flow_run_id: str, step_id: str, from_status: str, to_st
         conn.close()
 
 
-def cancel_flow_run(flow_run_id: str, now: str, reason: Optional[str] = None) -> bool:
+def cancel_flow_run(flow_run_id: str, now: str, reason: Optional[str] = None, *,
+                    cancel_continuations: bool = False) -> bool:
     """Atomically persist run cancellation and prevent any subsequent claim."""
     now = _flow_timestamp(now, "now")
     conn = _connect()
@@ -992,6 +993,16 @@ def cancel_flow_run(flow_run_id: str, now: str, reason: Optional[str] = None) ->
                WHERE flow_run_id=? AND status NOT IN ('done', 'error', 'cancelled')""",
             (reason, now, now, flow_run_id),
         )
+        if cancel_continuations:
+            from .continuations import cancel_sequence
+            origins = conn.execute("""
+                SELECT DISTINCT COALESCE(c.origin_parent_id,c.parent_id) AS origin
+                FROM continuations c JOIN flow_steps s
+                    ON s.assistant_msg_id=COALESCE(c.origin_parent_id,c.parent_id)
+                WHERE s.flow_run_id=? AND c.state IN ('waiting','eligible','claimed','running')
+            """, (flow_run_id,)).fetchall()
+            for row in origins:
+                cancel_sequence(conn, row['origin'], 'flow_stopped')
         conn.commit()
         return True
     except Exception:
@@ -3084,13 +3095,15 @@ def get_recent_prompt_entries(limit: int = 50) -> list[dict]:
             boundary = "AND u.id < ?" if before is not None else ""
             params = [before, batch_size] if before is not None else [batch_size]
             rows = conn.execute(
-                f"""SELECT u.id, u.created_at, u.content, u.topic, u.agent, u.flow_route,
-                           COALESCE((
-                               SELECT a.adhoc FROM chat_messages a
-                               WHERE a.reply_to = u.id AND a.role = 'assistant'
-                               ORDER BY a.id ASC LIMIT 1
-                           ), u.adhoc, 0) AS adhoc
+                f"""SELECT u.id, u.created_at, u.content, u.topic, u.agent, u.flow_route, u.lookback,
+                           c.loop_passes, c.loop_route, COALESCE(a.adhoc, u.adhoc, 0) AS adhoc
                     FROM chat_messages u
+                    LEFT JOIN chat_messages a ON a.id = (
+                        SELECT first.id FROM chat_messages first
+                        WHERE first.reply_to = u.id AND first.role = 'assistant'
+                        ORDER BY first.id LIMIT 1
+                    )
+                    LEFT JOIN continuations c ON c.parent_id = a.id AND c.origin_parent_id = a.id
                     WHERE u.role = 'user' AND COALESCE(u.source, 'human') = 'human'
                       AND u.content IS NOT NULL AND TRIM(u.content) != ''
                       {boundary}
@@ -3101,13 +3114,17 @@ def get_recent_prompt_entries(limit: int = 50) -> list[dict]:
                 content = row["content"].strip()
                 if not content:
                     continue
-                route = (row["flow_route"] or "").strip()
+                route = (row["flow_route"] or row["loop_route"] or "").strip()
                 if not route and row["topic"] and (row["topic"] != "default" or row["agent"]):
                     route = f'#{row["topic"]}'
                     if row["agent"]:
                         route += f'@{row["agent"]}'
                     if row["adhoc"]:
                         route += "!"
+                        if row["loop_passes"] and row["lookback"]:
+                            route += str(row["lookback"])
+                    if row["loop_passes"]:
+                        route += f'*{row["loop_passes"]}'
                 entry = f"{route} {content}" if route else content
                 if entry in seen:
                     continue
