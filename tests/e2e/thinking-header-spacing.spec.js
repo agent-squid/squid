@@ -344,6 +344,24 @@ test('startup logo precedes a pending prompt after reload', async ({ page }) => 
   expect(order).toEqual(['logo', 'pending']);
 });
 
+test('client reload keeps the startup logo below replies after an older pending turn', async ({ page }) => {
+  await mockBackend(page);
+  await page.route('**/history**', r => r.fulfill({ json: {
+    items: [
+      { id: 504, status: 'pending', topic: 'default', prompt: 'Newest prompt', timestamp: '2026-11-15T12:03:00Z' },
+      { id: 503, status: 'done', topic: 'default', content: 'Completed reply', completed_at: '2026-11-15T12:02:00Z' },
+      { id: 501, status: 'pending', topic: 'default', prompt: 'Older prompt', timestamp: '2026-11-15T12:00:00Z' },
+    ],
+    has_more: false,
+  } }));
+  await page.goto('/');
+  await page.reload();
+  await page.evaluate(() => Promise.all([initialHistoryReady, historyBootstrapSettled, bootBannerSettled]));
+  const order = await page.locator('#messages > .boot-banner, #messages > .msg.assistant[data-msg-id]')
+    .evaluateAll(rows => rows.map(row => row.dataset.msgId || 'logo'));
+  expect(order).toEqual(['501', '503', 'logo', '504']);
+});
+
 test('banner restoration keeps the live prompt and WIP together', async ({ page }) => {
   await mockBackend(page);
   await page.goto('/');
@@ -351,6 +369,7 @@ test('banner restoration keeps the live prompt and WIP together', async ({ page 
   const order = await page.evaluate(() => {
     const user = makeUserBubble('Live prompt', 'default', null);
     const pending = makeWipBubble({ id: 502, topic: 'default', prompt: 'Live prompt' });
+    pending.classList.remove('history-item');
     const banner = document.createElement('div');
     banner.className = 'boot-banner';
     banner._historyNeighbors = { before: [], after: ['502'] };

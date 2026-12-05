@@ -21,10 +21,12 @@ function setup(initial = {}, localStorage = makeStorage(initial)) {
       dataset: { topic, msgId: String(index + 1) }, children: [],
     })) },
     _sessionIds: {},
+    _memoryCache: {},
     pendingCartContextByRoute: new Map(),
     pendingAttachmentCounts: new Map(),
     pendingAttachmentsByRoute: new Map(),
     pinPanel: { classList: { contains: () => false } },
+    updateInContextMarkers() {},
     updatePinCount() {},
   });
   for (const [start, end] of [
@@ -32,7 +34,7 @@ function setup(initial = {}, localStorage = makeStorage(initial)) {
     ['function getPinnedItems()', 'function refreshPinnedContextUi()'],
     ['function getStagedAttachments()', 'function addAttachedFile('],
     ['function getInjectedInto()', 'function _currentContextTarget()'],
-    ['function _memoryRootTopic(', 'function _memoryCacheKeys('],
+    ['function _memoryRootTopic(', 'function _clearMemorySelectionOverridesForTree('],
     ['function _injectablePinnedIds(', 'function updatePinCount('],
     ['function _pinStatus(', 'function _memoryStatus('],
     ['function _attachedFileStatus(', 'function renderPinPanel('],
@@ -55,6 +57,15 @@ test('legacy pins remain available and checkbox changes persist per tree', () =>
   assert.equal(cart.getSelectedPins('other')[0].id, 1);
   cart.setPinnedItems([]);
   assert.equal(cart.getSelectedPins('other').length, 0);
+});
+
+test('topic memory updates are visible to previously visited subtopics', () => {
+  const cart = setup();
+  cart._cacheMemoryMeta('work.first', { squid: { code_roots_skipped: true } });
+  cart._cacheMemoryMeta('work', { squid: { code_roots: ['/repo'] } });
+
+  assert.equal(cart._knownMemoryMeta('work.first').squid.code_roots[0], '/repo');
+  assert.equal(cart._knownMemoryMeta('work.second'), cart._knownMemoryMeta('work.first'));
 });
 
 test('a pin already in the session is locked and checked even after deselection', () => {
@@ -169,21 +180,21 @@ test('attachments are used once, retryable on failure, and selectable again', ()
   const cart = setup();
   const target = { topic: 'work', agent: 'echo', adhoc: true };
   cart.setAttachedFiles([{ path: '/draft.txt' }], target.topic);
-  const [file] = cart._attachedFilesState(target).selected;
+  const [file] = cart._attachedFilesState([target], cart.getAttachedFiles(target.topic)).selected;
   const failedSend = cart.trackAttachmentSend(target, [file]);
-  assert.equal(cart._attachedFileStatus(file).text, 'Sending');
-  assert.equal(cart._attachedFilesState(target).selected.length, 0);
+  assert.equal(cart._attachedFileStatus(file, [cart.sessionAttachmentPaths(target)]).text, 'Sending');
+  assert.equal(cart._attachedFilesState([target], cart.getAttachedFiles(target.topic)).selected.length, 0);
   failedSend(false);
-  assert.equal(cart._attachedFilesState(target).selected.length, 1);
+  assert.equal(cart._attachedFilesState([target], cart.getAttachedFiles(target.topic)).selected.length, 1);
 
   const successfulSend = cart.trackAttachmentSend(target, [file]);
   successfulSend(true);
   const sibling = { ...target, topic: 'work.sibling', adhoc: false };
-  const [used] = cart._attachedFilesState(sibling).available;
-  assert.equal(cart._attachedFileStatus(used).text, 'Used');
-  assert.equal(cart._attachedFilesState(sibling).selected.length, 0);
+  const [used] = cart._attachedFilesState([sibling], cart.getAttachedFiles(sibling.topic)).available;
+  assert.equal(cart._attachedFileStatus(used, [cart.sessionAttachmentPaths(sibling)]).text, 'Used');
+  assert.equal(cart._attachedFilesState([sibling], cart.getAttachedFiles(sibling.topic)).selected.length, 0);
   cart.setAttachedFileSelected(file.path, sibling.topic, true);
-  assert.equal(cart._attachedFilesState(sibling).selected[0].path, file.path);
+  assert.equal(cart._attachedFilesState([sibling], cart.getAttachedFiles(sibling.topic)).selected[0].path, file.path);
 });
 
 test('successful sign-in retry consumes the original staged attachment', async () => {
@@ -209,10 +220,10 @@ test('successful sign-in retry consumes the original staged attachment', async (
   const end = source.indexOf('  if (!nativeShell) {', start);
   const files = await vm.runInContext('(async () => {' + source.slice(start, end) + 'return _attachedFiles; })()', cart);
   const settle = cart.trackAttachmentSend(target, files);
-  assert.equal(cart._attachedFileStatus(stagedFiles[0]).text, 'Sending');
+  assert.equal(cart._attachedFileStatus(stagedFiles[0], [cart.sessionAttachmentPaths(target)]).text, 'Sending');
   settle(true);
-  assert.equal(cart._attachedFileStatus(cart.getAttachedFiles(target.topic)[0]).text, 'Used');
-  assert.equal(cart._attachedFilesState(target).selected.length, 0);
+  assert.equal(cart._attachedFileStatus(cart.getAttachedFiles(target.topic)[0], [cart.sessionAttachmentPaths(target)]).text, 'Used');
+  assert.equal(cart._attachedFilesState([target], cart.getAttachedFiles(target.topic)).selected.length, 0);
 });
 
 test('send preparation skips pins that start sending during file validation', async () => {
@@ -243,8 +254,67 @@ test('a second send skips an attachment used while it was preparing', () => {
 
   settle(true);
   const availability = new Map([['/draft.txt', false]]);
-  assert.equal(cart.getAttachmentsForSend(target.topic, stagedFiles, availability, false).length, 0);
-  assert.equal(cart.getAttachmentsForSend(target.topic, stagedFiles, availability, true).length, 1);
+  assert.equal(cart.getAttachmentsForSend(target, stagedFiles, availability, false).length, 0);
+  assert.equal(cart.getAttachmentsForSend(target, stagedFiles, availability, true).length, 1);
+});
+
+test('a send checks session attachments even without topic memory', async () => {
+  const cart = setup();
+  const target = { topic: 'work', agent: 'echo', adhoc: false };
+  const path = '/draft.txt';
+  cart.setAttachedFiles([{ path }], target.topic);
+  cart.fetchMemoryMeta = async () => ({ exists: false });
+  cart.fetch = async () => ({
+    ok: true,
+    json: async () => ({ session_id: 'session', attached_paths: [path] }),
+  });
+  vm.runInContext(source.slice(source.indexOf('function _rememberSessionMemoryRevision('),
+    source.indexOf('function _getMemoryMeta(')), cart);
+  vm.runInContext(source.slice(source.indexOf('async function _topicMemoryStateForSend('),
+    source.indexOf('function _injectablePinnedIds(')), cart);
+
+  const { stagedFiles } = cart.contextCartSnapshot(target.topic);
+  const memory = await cart._topicMemoryStateForSend(target.topic, target.agent, target.adhoc, true);
+  assert.equal(memory.selected, false);
+  assert.equal(cart.getAttachmentsForSend(target, stagedFiles, new Map(), false).length, 0);
+  assert.equal(cart.getAttachmentsForSend({ ...target, adhoc: true }, stagedFiles, new Map(), false).length, 1);
+});
+
+test('session attachments stay available when persistent storage rejects a write', () => {
+  const cart = setup({ attachedFilesInSession: { session: ['/earlier.txt'] } });
+  const target = { topic: 'work', agent: 'echo', adhoc: false };
+  const setItem = cart.localStorage.setItem;
+  cart._sessionIds['work@echo'] = 'session';
+  cart.localStorage.setItem = () => { throw new Error('QuotaExceededError'); };
+
+  cart.rememberSessionAttachments('session', ['/recent.txt']);
+  assert.deepEqual(Array.from(cart.sessionAttachmentPaths(target)), ['/earlier.txt', '/recent.txt']);
+
+  cart.localStorage.setItem = setItem;
+  cart.rememberSessionAttachments('session', ['/next.txt']);
+  const stored = JSON.parse(cart.localStorage.getItem('attachedFilesInSession'));
+  assert.deepEqual(stored.session, ['/earlier.txt', '/recent.txt', '/next.txt']);
+});
+
+test('a delayed composer session refresh cannot replace a newly established session', async () => {
+  const cart = setup();
+  let finishResponse;
+  const responseBody = new Promise(resolve => { finishResponse = resolve; });
+  cart.fetch = async () => ({ ok: true, json: () => responseBody });
+  cart._sessionLookupCache = {};
+  cart._setKnownSessionTurnCount = () => {};
+  cart.stickyChip = null;
+  vm.runInContext(source.slice(source.indexOf('const _composerSessionRefreshSeq ='),
+    source.indexOf('async function refreshRouteTurnCounts(')), cart);
+
+  const refresh = cart.refreshComposerSessionCount('work', 'echo');
+  cart._sessionIds['work@echo'] = 'new-session';
+  cart.rememberSessionAttachments('new-session', ['/draft.txt']);
+  finishResponse({ session_id: null, session_turn_count: 0 });
+  await refresh;
+
+  assert.equal(cart._sessionIds['work@echo'], 'new-session');
+  assert.equal(cart.sessionAttachmentPaths({ topic: 'work', agent: 'echo' })[0], '/draft.txt');
 });
 
 test('missing files stay in the cart and recover their previous selection', async () => {
@@ -257,14 +327,14 @@ test('missing files stay in the cart and recover their previous selection', asyn
   });
   cart.setAttachedFiles([{ path }], target.topic);
   await cart.checkAttachedFiles(target.topic);
-  const status = cart._attachedFileStatus(cart.getAttachedFiles(target.topic)[0]);
+  const status = cart._attachedFileStatus(cart.getAttachedFiles(target.topic)[0], [cart.sessionAttachmentPaths(target)]);
   assert.equal(status.text, 'No file');
   assert.equal(status.checked, false);
   assert.equal(status.disabled, true);
-  assert.equal(cart._attachedFilesState(target).available.length, 0);
+  assert.equal(cart._attachedFilesState([target], cart.getAttachedFiles(target.topic)).available.length, 0);
   exists = true;
   await cart.checkAttachedFiles(target.topic);
-  assert.equal(cart._attachedFilesState(target).selected[0].path, path);
+  assert.equal(cart._attachedFilesState([target], cart.getAttachedFiles(target.topic)).selected[0].path, path);
 });
 
 test('an old send cannot consume a file restaged after switching trees', () => {
@@ -276,7 +346,7 @@ test('an old send cannot consume a file restaged after switching trees', () => {
   cart.clearAttachmentsForTreeSwitch('other');
   cart.setAttachedFiles([{ path }], topic);
   settle(true);
-  assert.equal(cart._attachedFilesState({ topic }).selected[0].path, path);
+  assert.equal(cart._attachedFilesState([{ topic }], cart.getAttachedFiles(topic)).selected[0].path, path);
 });
 
 test('completing one turn keeps the other turn’s pins and memory pending', () => {
@@ -351,7 +421,7 @@ test('badge prioritizes ready items and excludes locked items', () => {
     cart._currentContextTarget = () => ({ ...target, ...destination });
     cart.updatePinCount();
     assert.equal(classes.get('has-context-pending'), false);
-    assert.equal(cart._attachedFileStatus(file).text, 'Sending');
+    assert.equal(cart._attachedFileStatus(file, [cart.sessionAttachmentPaths(target)]).text, 'Sending');
   }
   cart._currentContextTarget = () => target;
   cart.updatePinCount();

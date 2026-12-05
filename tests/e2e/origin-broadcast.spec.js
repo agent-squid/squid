@@ -113,7 +113,7 @@ test('origin broadcast resolves omitted halves by rolling anchor, across topics'
 
   await page.goto('/');
   await page.fill('#input', '#t1@a1,#t2,@a2 review this');
-  await expect(page.locator('#topic-chip')).toContainText('#t1@a1,#t2@a1,#t1@a2');
+  await expect(page.locator('#topic-chip')).toHaveText('#t1@a1,#t2,#t1@a2');
   await expect(page.locator('#input')).toHaveValue('review this');
   await page.locator('#input').press('Enter');
 
@@ -186,7 +186,7 @@ test('origin broadcast route is stored/recalled in minimal (dominating-set) form
   await page.fill('#input', '');
   await page.locator('#input').press('ArrowLeft');
   await expect(page.locator('#topic-chip')).toHaveClass(/origin-broadcast/);
-  await expect(page.locator('#topic-chip')).toContainText('#t1@a2,#t4@a2,#t3@a1');
+  await expect(page.locator('#topic-chip')).toHaveText('#t1@a2,#t4,#t3@a1');
 
   // Re-sending from the recalled chip must dispatch to the same three
   // original targets, proving the recall didn't lose or corrupt a head.

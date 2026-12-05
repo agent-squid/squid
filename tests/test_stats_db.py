@@ -1506,7 +1506,7 @@ def test_recent_prompts_use_flow_route_prefix_when_present(tmp_path, monkeypatch
     assert stats_db.get_recent_prompts(limit=5) == ["#squid@codex>@review review this"]
 
 
-def test_session_injected_context_recovers_pins_and_memory_revision(tmp_path, monkeypatch):
+def test_session_injected_context_recovers_pins_files_and_memory_revision(tmp_path, monkeypatch):
     monkeypatch.setattr(stats_db, "_DB_PATH", tmp_path / "squid.db")
     stats_db.init_db()
 
@@ -1517,6 +1517,7 @@ def test_session_injected_context_recovers_pins_and_memory_revision(tmp_path, mo
         context_ids=[7, 7, 8],
         mem=True,
         mem_revision="rev-1",
+        attached_paths=["/tmp/report.txt", "/tmp/report.txt"],
     )
     assistant_id = stats_db.insert_assistant_message("squid", "codex", user_id, adhoc=False)
     stats_db.update_assistant_message(assistant_id, "done", "session-1", "done")
@@ -1524,6 +1525,7 @@ def test_session_injected_context_recovers_pins_and_memory_revision(tmp_path, mo
     for partial in ("", "partially streamed text"):
         cancelled_user_id = stats_db.insert_user_message(
             "squid", "codex", "cancelled send", context_ids=[9], mem=True, mem_revision="rev-2",
+            attached_paths=["/tmp/cancelled.txt"],
         )
         cancelled_id = stats_db.insert_assistant_message("squid", "codex", cancelled_user_id, adhoc=False)
         stats_db.update_assistant_message(cancelled_id, partial, "session-1", "cancelled")
@@ -1532,6 +1534,7 @@ def test_session_injected_context_recovers_pins_and_memory_revision(tmp_path, mo
 
     assert context == {
         "injected_ids": [7, 8],
+        "attached_paths": ["/tmp/report.txt"],
         "memory_injected": True,
         "memory_revision": "rev-1",
     }
@@ -1549,6 +1552,7 @@ def test_session_injected_context_recovers_legacy_memory_flag(tmp_path, monkeypa
 
     assert context == {
         "injected_ids": [],
+        "attached_paths": [],
         "memory_injected": True,
         "memory_revision": None,
     }

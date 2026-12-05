@@ -2284,6 +2284,7 @@ def get_session_injected_context(session_id: str) -> dict:
             (session_id,),
         ).fetchall()
     ids: list[int] = []
+    attached_paths: list[str] = []
     memory_injected = False
     memory_revision: Optional[str] = None
     for row in rows:
@@ -2293,6 +2294,7 @@ def get_session_injected_context(session_id: str) -> dict:
                 ids.extend(v)
             elif isinstance(v, dict):
                 ids.extend(v.get("pins") or [])
+                attached_paths.extend(v.get("attached_paths") or [])
                 if v.get("mem"):
                     memory_injected = True
                 if v.get("mem_revision"):
@@ -2302,6 +2304,7 @@ def get_session_injected_context(session_id: str) -> dict:
             pass
     return {
         "injected_ids": list(dict.fromkeys(ids)),  # dedupe preserving order
+        "attached_paths": list(dict.fromkeys(attached_paths)),
         "memory_injected": memory_injected,
         "memory_revision": memory_revision,
     }

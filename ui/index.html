@@ -28,7 +28,7 @@
   <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:opsz,wght,FILL,GRAD@20,100..700,0..1,0" />
   <link rel="stylesheet" href="/vendor/atom-one-dark.min.css" />
   <link rel="stylesheet" href="/vendor/xterm.css" />
-  <link rel="stylesheet" href="style.css?v=20261130-213" />
+  <link rel="stylesheet" href="style.css?v=20261205-251" />
   <script src="/vendor/highlight.min.js"></script>
   <script src="/vendor/marked.min.js"></script>
   <script src="/vendor/qrcode.min.js"></script>
@@ -660,6 +660,27 @@
       </div>
     </div>
 
+    <template id="code-roots-template">
+      <form class="agent-create-prompt code-roots-setup">
+        <div class="acp-title"></div>
+        <div class="code-roots-message"></div>
+        <p class="code-roots-description">Git repository paths let Squid track changed files and show diffs after each turn. A regular folder can still guide the agent to your files. Git diffs require a repository.</p>
+        <label>
+          Local folder paths, separated by commas
+          <span class="acp-row">
+            <input type="text" placeholder="~/Work/project" spellcheck="false" autocomplete="off" />
+          </span>
+        </label>
+        <p class="code-roots-description">To change these paths later, open Pinned context, click Topic memory, and edit <code>squid.code_roots</code>.</p>
+        <div class="code-roots-error" role="alert"></div>
+        <div class="acp-actions">
+          <button type="button" data-cancel>Cancel</button>
+          <button type="button" data-skip>Not a code project</button>
+          <button type="submit">Save and send</button>
+        </div>
+      </form>
+    </template>
+
     <!-- ── FILES VIEW ─────────────────────────────────────────────────────── -->
     <div id="view-files" class="view"></div>
 
@@ -946,7 +967,7 @@
   </div>
   <div id="app-tooltip"></div>
   <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.4/dist/chart.umd.min.js"></script>
-  <script src="flow-lang.js?v=20261130-213"></script>
-  <script src="app.js?v=20261130-213"></script>
+  <script src="flow-lang.js?v=20261205-251"></script>
+  <script src="app.js?v=20261205-251"></script>
 </body>
 </html>

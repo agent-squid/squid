@@ -1,4 +1,5 @@
 const { test, expect } = require('@playwright/test');
+const { installConnectionSocket, routeHealth } = require('./ws-health-mock');
 
 for (const view of ['topics', 'agents', 'settings', 'files', 'stats']) {
   test(`${view} uses the shared load error and retries`, async ({ page }) => {
@@ -8,13 +9,14 @@ for (const view of ['topics', 'agents', 'settings', 'files', 'stats']) {
     await page.route('**/*', route => {
       const url = new URL(route.request().url());
       if (/\.(js|css|png|jpg|woff2?)$/.test(url.pathname) || url.pathname === '/') return route.continue();
-      if (url.pathname === '/health') return route.fulfill({ json: { status: 'ok', backends: {} } });
       if (url.pathname === '/history') return route.fulfill({ json: { items: [], has_more: false } });
       if (fail) { failedRequests++; return route.abort('connectionrefused'); }
       return route.fulfill({ json: [] });
     });
+    await routeHealth(page, route => route.fulfill({ json: { status: 'ok', backends: {} } }));
+    await installConnectionSocket(page);
     await page.goto('/');
-    await expect(page.locator('#connection-status')).toContainText('Up to date');
+    await expect(page.locator('#connection-status')).toContainText('Squid reachable');
     fail = true;
     await page.evaluate(view => switchView(view), view);
     const panel = page.locator('#connection-banner');
@@ -33,7 +35,7 @@ for (const view of ['topics', 'agents', 'settings', 'files', 'stats']) {
     await expect.poll(() => failedRequests).toBeGreaterThan(before);
     await expect(panel).toBeVisible();
     // Simultaneous host and view failures still produce only one visible box.
-    await page.route('**/health', route => route.abort('connectionrefused'));
+    await routeHealth(page, route => route.abort('connectionrefused'));
     await page.evaluate(() => syncConnectionHistory());
     await expect(panel.locator('#connection-status')).toContainText('Squid unreachable');
     await expect(page.locator('#load-errors')).toBeHidden();
@@ -46,18 +48,21 @@ test('cached topics keep content alongside the global offline warning and recove
   await page.route('**/*', route => {
     const url = new URL(route.request().url());
     if (/\.(js|css|png|jpg|woff2?)$/.test(url.pathname) || url.pathname === '/') return route.continue();
-    if (url.pathname === '/health') return offline ? route.abort('connectionrefused') : route.fulfill({ json: { status: 'ok', backends: {} } });
     if (url.pathname === '/history') return route.fulfill({ json: { items: [], has_more: false } });
     return route.fulfill({ json: [] });
   });
+  await routeHealth(page, route => offline
+    ? route.abort('connectionrefused')
+    : route.fulfill({ json: { status: 'ok', backends: {} } }));
+  await installConnectionSocket(page);
   await page.goto('/');
-  await expect(page.locator('#connection-status')).toContainText('Up to date');
+  await expect(page.locator('#connection-status')).toContainText('Squid reachable');
   await page.evaluate(() => switchView('topics'));
   await expect(page.locator('#topics-list')).toHaveText('No topics found.');
   offline = true;
   await page.evaluate(() => { switchView('chat'); switchView('topics'); });
   await expect(page.locator('#connection-banner')).toBeVisible();
-  await expect(page.locator('#connection-status')).toContainText('Squid unreachable');
+  await expect(page.locator('#connection-status')).toContainText('Health check unavailable');
   await expect(page.locator('#topics-list')).toHaveText('No topics found.');
   await expect(page.locator('#load-errors')).toBeHidden();
   expect(await page.locator('#connection-banner').evaluate(el => el.parentElement.id)).toBe('app');

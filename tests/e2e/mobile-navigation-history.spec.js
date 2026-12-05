@@ -15,7 +15,7 @@ async function mockApp(page) {
 }
 
 test.describe('mobile view navigation history', () => {
-  test.use({ viewport: { width: 390, height: 844 } });
+  test.use({ viewport: { width: 390, height: 844 }, serviceWorkers: 'block' });
 
   test('tapping Chat collapses internal mobile view history', async ({ page }) => {
     await mockApp(page);

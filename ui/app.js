@@ -618,6 +618,8 @@ const VIEW_LABELS = {
   settings: 'Settings',
   flow: 'Squid Flow',
 };
+let _activeMediaViewer = null;
+let _closingMediaViewerHistory = false;
 let _mobileViewHistoryDepth = 0;
 let _mobileViewHistorySkip = 0;
 
@@ -627,6 +629,9 @@ function isMobileViewport() {
 
 function switchView(name) {
   if (!MOBILE_VIEW_ORDER.includes(name)) return;
+  if (currentView === 'files' && name !== 'files') {
+    fileViewerLoads.get(document.querySelector('#view-files > #file-modal-box'))?.abort();
+  }
   document.querySelectorAll('.view').forEach(v => v.classList.remove('active'));
   document.getElementById('view-' + name).classList.add('active');
   document.querySelectorAll('.nav-tab, .hmenu-item').forEach(btn => {
@@ -699,6 +704,15 @@ function initMobileViewNavigation() {
   if (history.replaceState) history.replaceState({ squidView: currentView }, '', location.href);
 
   window.addEventListener('popstate', e => {
+    if (_closingMediaViewerHistory) {
+      _closingMediaViewerHistory = false;
+      return;
+    }
+    if (_activeMediaViewer?.open) {
+      _activeMediaViewer.close();
+      return;
+    }
+    if (e.state?.squidMediaViewer) return;
     if (_fvHandlePopState?.(e)) return;
     const name = e.state?.squidView || 'chat';
     if (_mobileViewHistorySkip > 0) {
@@ -2434,7 +2448,7 @@ function clearFilter() {
 // the DB), but while a filter scope is active each group is shown or hidden based on whether
 // its own topic/agent/adhoc (tracked on the thinking bubble's dataset) matches the filter.
 // Elements that make up the live group headed by `thinking`, in DOM order:
-// [route-chain-marker?][user bubble][#code-roots-prompt?][msg-time][thinking].
+// [route-chain-marker?][user bubble][msg-time][thinking].
 // The backward walk stops at the first user bubble so a *previous* turn's user
 // bubble/timestamp is never swept in. A completed response can render below a
 // still-streaming group (concurrent turns append their response bubble at the
@@ -2447,7 +2461,7 @@ function liveGroupElements(thinking) {
   let el = thinking.previousElementSibling;
   let sawUser = false;
   while (el) {
-    const marker = el.classList.contains('route-chain-marker') || el.id === 'code-roots-prompt';
+    const marker = el.classList.contains('route-chain-marker');
     if (marker) {
       group.push(el);
     } else if (!sawUser && el.classList.contains('msg-time')) {
@@ -2497,6 +2511,9 @@ function anchorForLiveEdgePage(items) {
 }
 
 function setLiveGroupHidden(hidden) {
+  messages.querySelectorAll(':scope > .code-roots-setup').forEach(card => {
+    card.classList.toggle('live-hidden', !shouldShowCodeRootsSetup(card));
+  });
   document.querySelectorAll('#messages > .msg-thinking:not(.msg-thinking-done)').forEach(thinking => {
     const stayHidden = hidden && !shouldShowPendingTurn({
       topic: thinking.dataset.topic || 'default',
@@ -4616,12 +4633,14 @@ function resizeComposer() {
   if (input.value) input.style.height = `${input.scrollHeight}px`;
 }
 
+const pendingCodeRoots = new Set();
 form.addEventListener('submit', async (e) => {
   e.preventDefault();
   // Resolve command availability before parseInput/parseCommand classify /pair.
   await featureFlags;
   const text = input.value.trim();
-  const { topic, agent, adhoc, lookback, route, chainTarget, chainTargetFresh, chainOperator, chainRounds, chainTargetTopic, broadcastAgents, flowOrigins, message } = parseInput(text);
+  const parsed = parseInput(text);
+  const { topic, agent, adhoc, lookback, route, chainTarget, chainTargetFresh, chainOperator, chainRounds, chainTargetTopic, broadcastAgents, flowOrigins, message } = parsed;
   // An incomplete route falls back to plain message text in parseInput.
   if (editingExpandedSlug && text.startsWith('#') && message === text) return;
   editingExpandedSlug = false;
@@ -4653,15 +4672,18 @@ form.addEventListener('submit', async (e) => {
     }
     return;
   }
-  input.value = '';
-  resizeComposer();
-  hideAutocomplete();
+  const origins = broadcastAgents || flowOrigins;
+  const targetTopics = origins?.map(origin => origin.topic) || [topic];
+  const rootTopics = [...new Set(targetTopics.map(_memoryRootTopic))]
+    .filter(root => !hasCodeRootsDecision(_knownMemoryMeta(root)));
+  if (rootTopics.some(root => pendingCodeRoots.has(root))) return;
+  const submittedChip = stickyChip;
   const searchLookbackItems = searchActive && adhoc && lookback > 0
     ? _allLookbackItems(adhoc, lookback).map(({ id, topic, agent, content }) => ({ id, topic, agent, content }))
     : null;
-  if (searchActive) clearSearch();
-  invalidateTopicsCache();
-  invalidateTopicsManageCache();
+  const cartSnapshots = rootTopics.length
+    ? new Map(targetTopics.map(target => [target, contextCartSnapshot(target)]))
+    : null;
   // Record what was literally typed, not the canonical/reduced route —
   // canonicalization is for backend storage/dedup (flow_route) and chain
   // matching, not for what autocomplete/arrow-up recall should show back.
@@ -4669,6 +4691,24 @@ form.addEventListener('submit', async (e) => {
   // only the free-text message then), so that case still has to
   // reconstruct from the chip's own (already-canonical) route.
   const historyEntry = !stickyChip ? text : (route ? `${route} ${message}` : formatPromptHistoryEntry(topic, agent, adhoc, lookback, message));
+  if (rootTopics.length) {
+    if (searchActive) clearSearch();
+    rootTopics.forEach(root => pendingCodeRoots.add(root));
+    try {
+      if (!await prepareCodeRoots(rootTopics, parsed)) return;
+    } finally {
+      rootTopics.forEach(root => pendingCodeRoots.delete(root));
+    }
+  }
+  const sameComposer = stickyChip === submittedChip && input.value.trim() === text;
+  if (sameComposer) {
+    input.value = '';
+    resizeComposer();
+    hideAutocomplete();
+    if (searchActive) clearSearch();
+  }
+  invalidateTopicsCache();
+  invalidateTopicsManageCache();
   try {
     saveComposerDraft();
     recordPrompt(historyEntry, { submitted: true });
@@ -4676,9 +4716,12 @@ form.addEventListener('submit', async (e) => {
     if (!(error instanceof DOMException) || !['QuotaExceededError', 'SecurityError'].includes(error.name)) throw error;
   }
   if (broadcastAgents || (flowOrigins && flowOrigins.length > 1)) {
-    sendOriginBroadcast(text);
+    sendOriginBroadcast(text, { parsedInput: parsed, cartSnapshots, updateComposerRoute: sameComposer });
   } else {
-    sendMessage(text, { searchLookbackItems });
+    sendMessage(text, {
+      parsedInput: parsed, searchLookbackItems, cartSnapshot: cartSnapshots?.get(topic),
+      updateComposerRoute: sameComposer,
+    });
   }
 });
 
@@ -4813,7 +4856,14 @@ function updateInContextMarkers() {
     ? _activeLookbackItems(singleTarget.topic, singleTarget.adhoc, singleTarget.lookback, singleTarget.routeAgent, lookbackItems) : [];
   const activeIdSet = new Set(activeItems.map(i => i.id));
   const lookbackWindowIds = new Set(lookbackItems.map(i => i.id));
-  const selectedPinIds = new Set(targets.flatMap(({ topic }) => getSelectedPins(topic).map(item => Number(item.id))));
+  const selectedPinIds = new Set(targets.flatMap(({ topic, agent, adhoc }) =>
+    _injectablePinnedIds(topic, agent, adhoc).map(Number)));
+  const sendingPinIds = new Set();
+  for (const target of targets) {
+    for (const turn of pendingCartContextByRoute.get(contextCartRouteKey(target)) || []) {
+      turn.pinIds.forEach(id => sendingPinIds.add(Number(id)));
+    }
+  }
 
   document.querySelectorAll('#messages .msg.assistant:not(.msg-thinking)').forEach(el => {
     const ctxSpan = el.querySelector('.user-ctx');
@@ -4833,11 +4883,14 @@ function updateInContextMarkers() {
       ctxSpan.classList.remove('ctx-injected');
     }
 
-    // Reflect lookback selection state on the pin button
     const pinBtn = el.querySelector('.msg-pin-btn');
-    el.classList.toggle('pinned-sel', selectedPinIds.has(msgId) && !lookbackWindowIds.has(msgId));
+    const sendingPin = pinBtn?.classList.contains('pinned') && sendingPinIds.has(msgId);
+    el.classList.toggle('pinned-sel', sendingPin || (selectedPinIds.has(msgId) && !lookbackWindowIds.has(msgId)));
     el.classList.toggle('lookback-sel', selectedForLookback);
-    if (pinBtn) pinBtn.classList.toggle('lookback-sel', selectedForLookback);
+    if (pinBtn) {
+      pinBtn.classList.toggle('in-session', inCtx);
+      pinBtn.classList.toggle('lookback-sel', selectedForLookback);
+    }
   });
 
   // Clear lookback-sel on any bubbles no longer in active set (e.g. after N shrinks)
@@ -6150,8 +6203,6 @@ async function sendMessage(text, opts = {}) {
       userBubble.classList.add('live-hidden');
       userTimeEl?.classList.add('live-hidden');
     }
-    // Non-blocking nudge — fires async after the message is already in flight
-    maybeShowCodeRootsNudge(topic, userBubble);
   }
   if (chainMarker && !userBubble) messages.appendChild(chainMarker);
 
@@ -6800,6 +6851,10 @@ async function sendMessage(text, opts = {}) {
   }
 
   function markSessionContextDelivered(sessionId, storedTurn) {
+    const deliveredFiles = storedTurn?.prompt_context === undefined
+      ? _attachedFiles.map(file => file.path)
+      : historyPromptContext(storedTurn).attachedPaths;
+    rememberSessionAttachments(sessionId, deliveredFiles);
     settleAttachments?.(true);
     if (storedTurn?.prompt_context !== undefined) reportedContextIds = historyPromptContext(storedTurn).pins;
     const deliveredPins = reportedContextIds ?? _contextIds;
@@ -7034,7 +7089,9 @@ async function sendMessage(text, opts = {}) {
     } catch {}
   }
   const availability = opts.retryContext ? null : await checkAttachedFiles(topic, stagedFiles);
-  const _topicMemoryForSend = await _topicMemoryStateForSend(topic, _effectiveAgent, adhoc);
+  const _topicMemoryForSend = await _topicMemoryStateForSend(
+    topic, _effectiveAgent, adhoc, !opts.retryContext && stagedFiles.some(file => file.selected !== false),
+  );
   const _includeTopicMemory = opts.retryContext?.mem ?? (_topicMemoryForSend.selected
     && !hasPendingCartMemory({ topic, agent: _effectiveAgent, adhoc }, _topicMemoryForSend.revision));
   let _contextIds;
@@ -7050,7 +7107,7 @@ async function sendMessage(text, opts = {}) {
     const extraPinnedIds = Array.isArray(opts.extraPinnedIds) ? opts.extraPinnedIds : [];
     const excludedIds = new Set(serverLookbackExclusions ?? lookbackWindowIds);
     _contextIds = [...new Set([...lookbackIds, ...pinnedIds.filter(id => !excludedIds.has(id)), ...extraPinnedIds])];
-    _attachedFiles = getAttachmentsForSend(topic, stagedFiles, availability, opts.broadcastTarget);
+    _attachedFiles = getAttachmentsForSend({ topic, agent: _effectiveAgent, adhoc }, stagedFiles, availability, opts.broadcastTarget);
   }
   if (!nativeShell) {
     const activeSessionId = !adhoc ? (_sessionIds[`${topic}@${_effectiveAgent || '_'}`] || null) : null;
@@ -7069,8 +7126,9 @@ async function sendMessage(text, opts = {}) {
       : {}),
     ...(_includeTopicMemory ? { include_topic_memory: true } : {}),
     ...(_contextIds.length ? { pinned_ids: _contextIds } : {}),
-    ...(_attachedFiles.length ? { attached_paths: _attachedFiles.map(f => f.path) } : {}),
+    ...(_attachedFiles.length ? { attached_paths: _attachedFiles.map(file => file.path) } : {}),
   };
+  if (chatPayload.attached_paths) liveCtxSpan.dataset.attachedPaths = JSON.stringify(chatPayload.attached_paths);
 
   async function approveProvider(result) {
     if (result.error !== 'provider_approval_required' || !result.approval_token
@@ -7430,7 +7488,6 @@ async function sendMessage(text, opts = {}) {
             }
             completionRendered = true;
             turnStatus = 'done';
-            settleAttachments?.(true);
             stopStatusFallback();
             if (bookmarkOnlyHistory && msgId) {
               try {
@@ -7609,11 +7666,11 @@ async function sendMessage(text, opts = {}) {
 // see suppressUserBubble in sendMessage — since every target got the same
 // literal prompt and repeating it per agent would just be visual noise.
 async function sendOriginBroadcast(text, opts = {}) {
-  const parsed = parseInput(text);
+  const parsed = opts.parsedInput ?? parseInput(text);
   const originTargets = parsed.broadcastAgents || parsed.flowOrigins || null;
   if (!originTargets) return;
   const displayFlowRoute = parsed.route || (topicChipEl?.classList.contains('route-chain') ? topicChipEl.textContent.trim() : null);
-  if ((opts.source || 'human') === 'human') {
+  if ((opts.source || 'human') === 'human' && opts.updateComposerRoute !== false) {
     if (parsed.broadcastAgents) {
       setTopicChip(parsed.topic, null, false, 0, { route: parsed.route, broadcastAgents: parsed.broadcastAgents });
     } else {
@@ -7631,7 +7688,7 @@ async function sendOriginBroadcast(text, opts = {}) {
   let resolveSharedFlowRunId;
   const sharedFlowRunId = new Promise(resolve => { resolveSharedFlowRunId = resolve; });
   const sends = originTargets.map((target, i) => {
-    const cartSnapshot = contextCartSnapshot(target.topic);
+    const cartSnapshot = opts.cartSnapshots?.get(target.topic) || contextCartSnapshot(target.topic);
     if (i === 0) {
       return sendMessage(text, {
         ...opts,
@@ -9152,6 +9209,7 @@ function makeHistoryContextControl(item, nativeShell) {
   ctxSpan.dataset.topic = item.topic || '';
   ctxSpan.dataset.sessionTurnCount = String(sessionTurnCount);
   ctxSpan.dataset.pinnedIds = JSON.stringify(_pc.pins);
+  ctxSpan.dataset.attachedPaths = JSON.stringify(_pc.attachedPaths);
   ctxSpan.dataset.mem = _pc.mem ? 'true' : 'false';
   ctxSpan.dataset.hasTrace = nativeShell ? 'false' : (_hasTraceContent(item.status_raw, item.context, item.content || '') ? 'true' : 'false');
   if (nativeShell) setShellResultMetadata(ctxSpan, item.content || '');
@@ -15672,7 +15730,7 @@ function clearLoadError(resource) {
   updateLoadErrorVisibility();
 }
 // Keep save/validation errors separate, and modal errors within their dialog.
-function showLoadError(container, resource, retry, detail = 'Check your connection and try again.') {
+function showLoadError(container, resource, retry, detail = 'Check your connection and try again.', { local = false } = {}) {
   const panel = document.createElement('div');
   panel.className = 'load-error';
   panel.setAttribute('role', 'status');
@@ -15690,7 +15748,7 @@ function showLoadError(container, resource, retry, detail = 'Check your connecti
   button.textContent = 'Retry';
   button.onclick = () => { clearLoadError(resource); retry(); };
   panel.append(copy, button);
-  if (container.closest('.view')) {
+  if (!local && container.closest('.view')) {
     container.replaceChildren();
     clearLoadError(resource);
     panel.dataset.view = resource;
@@ -16073,74 +16131,86 @@ function initAliases() {
   });
 }
 
-// ── inline agent creation prompt ─────────────────────────────────────────────
+// ── initial code roots setup ────────────────────────────────────────────────
 
-async function maybeShowCodeRootsNudge(topic, anchor) {
-  let meta;
-  try { meta = await fetchMemoryMeta(topic); } catch { return; }
-  if (hasCodeRootsDecision(meta)) return;
-  if (document.getElementById('code-roots-prompt')) return;
-  if (!meta.exists) seedTopicMemoryPlaceholder(topic);
-  showCodeRootsNudge(topic, anchor);
+function shouldShowCodeRootsSetup(card) {
+  return !searchActive && (card.submissionScope === activeHistoryFilterScope() ||
+    shouldShowPendingTurn(card.pendingTurn));
 }
 
-// Seeds memory.md with a commented squid-config example on first contact with a
-// topic that has no memory file yet, so dismissing/skipping the nudge still
-// leaves users a file that shows what's available to configure later.
-function seedTopicMemoryPlaceholder(topic) {
-  fetch(`/topics/${encodeURIComponent(topic)}/memory/squid/seed`, { method: 'POST' }).catch(() => {});
-}
-
-function showCodeRootsNudge(topic, anchor) {
-  const existing = document.getElementById('code-roots-prompt');
-  if (existing) existing.remove();
-
-  const panel = document.createElement('div');
-  panel.id = 'code-roots-prompt';
-  panel.className = 'agent-create-prompt';
-  panel.innerHTML = `
-    <div class="acp-title">Set up diff tracking for <strong>#${topic}</strong>? Squid shows changed files after each agent run. <span style="color:#666">(optional — dismiss to skip)</span></div>
-    <div class="acp-row">
-      <input id="crp-paths" placeholder="/path/to/repo  (comma-separate for multiple)" />
-    </div>
-    <div class="acp-actions">
-      <button id="crp-skip">Not a code project</button>
-      <button id="crp-cancel">Dismiss</button>
-      <button id="crp-save">Save</button>
-    </div>`;
-
-  if (anchor.nextSibling) {
-    messages.insertBefore(panel, anchor.nextSibling);
-  } else {
-    messages.appendChild(panel);
+async function prepareCodeRoots(topics, parsed) {
+  const submissionScope = activeHistoryFilterScope();
+  const lookups = topics.map(topic => hasCodeRootsDecision(_knownMemoryMeta(topic))
+    ? null : fetchMemoryMeta(topic).catch(() => null));
+  for (const [index, topic] of topics.entries()) {
+    const meta = await lookups[index];
+    if (hasCodeRootsDecision(_knownMemoryMeta(topic))) continue;
+    if (meta?.squid?.code_roots_missing && !await showCodeRootsSetup(topic, parsed, submissionScope)) return false;
   }
-  messages.scrollTop = messages.scrollHeight;
+  return true;
+}
 
-  panel.querySelector('#crp-cancel').addEventListener('click', () => panel.remove());
+function showCodeRootsSetup(topic, parsed, submissionScope) {
+  const setupForm = document.getElementById('code-roots-template').content.firstElementChild.cloneNode(true);
+  const paths = setupForm.querySelector('input');
+  const error = setupForm.querySelector('[role="alert"]');
+  const cancel = setupForm.querySelector('[data-cancel]');
+  const skip = setupForm.querySelector('[data-skip]');
+  const save = setupForm.querySelector('[type="submit"]');
+  const title = `Code roots for #${topic}`;
+  setupForm.setAttribute('aria-label', title);
+  setupForm.querySelector('.acp-title').textContent = title;
+  setupForm.querySelector('.code-roots-message').textContent = parsed.message;
+  setupForm.pendingTurn = { ...parsed, flow_route: canonicalFlowRoute(parsed.route) };
+  setupForm.submissionScope = submissionScope;
+  const visible = shouldShowCodeRootsSetup(setupForm);
+  setupForm.classList.toggle('live-hidden', !visible);
+  messages.appendChild(setupForm);
+  if (visible) scrollToBottom(true);
 
-  panel.querySelector('#crp-skip').addEventListener('click', async () => {
-    try {
-      await saveCodeRootsDecision(topic, { code_roots_skipped: true });
-      panel.remove();
-    } catch (err) {
-      panel.querySelector('.acp-title').textContent = err?.message || 'Failed to save.';
+  return new Promise(resolve => {
+    function close(ready) {
+      const restoreFocus = setupForm.contains(document.activeElement);
+      setupForm.remove();
+      if (restoreFocus) input.focus();
+      resolve(ready);
     }
-  });
 
-  panel.querySelector('#crp-save').addEventListener('click', async () => {
-    const roots = parseCodeRootsInput(panel.querySelector('#crp-paths').value);
-    if (!roots.length) {
-      panel.querySelector('.acp-title').textContent = 'Enter at least one path, or click "Not a code project".';
-      return;
+    async function persist(payload) {
+      error.textContent = '';
+      for (const control of setupForm.elements) control.disabled = true;
+      try {
+        await saveCodeRootsDecision(topic, payload);
+        close(true);
+      } catch (err) {
+        error.textContent = err?.message || 'Failed to save code roots.';
+      } finally {
+        for (const control of setupForm.elements) control.disabled = false;
+      }
     }
-    try {
-      await saveCodeRootsDecision(topic, { code_roots: roots });
-      panel.remove();
-    } catch (err) {
-      panel.querySelector('.acp-title').textContent = err?.message || 'Failed to save.';
-    }
+
+    setupForm.addEventListener('keydown', event => {
+      if (event.key !== 'Escape') return;
+      event.preventDefault();
+      cancel.click();
+    });
+    cancel.onclick = () => close(false);
+    skip.onclick = () => persist({ code_roots_skipped: true });
+    setupForm.onsubmit = event => {
+      event.preventDefault();
+      if (save.disabled) return;
+      const roots = parseCodeRootsInput(paths.value);
+      if (roots.length) {
+        void persist({ code_roots: roots });
+      } else {
+        error.textContent = 'Enter at least one path or choose Not a code project.';
+        paths.focus();
+      }
+    };
   });
 }
+
+// ── inline agent creation prompt ─────────────────────────────────────────────
 
 function showAgentCreatePrompt(agentName, onSaved) {
   const existing = document.getElementById('agent-create-prompt');
@@ -17259,8 +17329,15 @@ function restoreBootBannerPositions() {
 async function appendBootBannerAtBottom(el, { followBottom = false, beforePending = false } = {}) {
   await initialHistoryReady;
   const shouldFollow = followBottom || isAtBottom();
-  const live = beforePending
-    ? messages.querySelector(':scope > .msg.user:not(.history-item), :scope > .msg-thinking:not(.msg-thinking-done)') : null;
+  // Recovered pending turns can appear between completed replies. Only a
+  // pending turn after the last completed reply can anchor the startup banner.
+  let live = beforePending ? messages.querySelector(':scope > .msg.user:not(.history-item)') : null;
+  if (beforePending && !live) {
+    for (let row = messages.lastElementChild; row; row = row.previousElementSibling) {
+      if (row.matches('.msg.assistant:not(.msg-thinking), .msg-thinking-done, .prompt-only-history-item')) break;
+      if (row.matches('.msg-thinking')) live = row;
+    }
+  }
   const anchor = live?.classList.contains('msg-thinking') ? liveGroupElements(live)[0] : live;
   messages.insertBefore(el, anchor);
   rememberBootBannerPositions();
@@ -17387,6 +17464,7 @@ function showCtxPopup(spanEl) {
   const topic  = spanEl.dataset.topic || '';
   const sessionTurnCount = parseInt(spanEl.dataset.sessionTurnCount || '0', 10) || 0;
   const pinIds = JSON.parse(spanEl.dataset.pinnedIds || '[]');
+  const attachedPaths = JSON.parse(spanEl.dataset.attachedPaths || '[]');
   const hasTrace = spanEl.dataset.hasTrace === 'true';
   const shell = spanEl.dataset.shell === 'true';
 
@@ -17432,6 +17510,14 @@ function showCtxPopup(spanEl) {
         <span class="ctx-popup-preview" id="ctx-pin-preview-${id}">loading…</span>
       </div>`;
     });
+  }
+  if (attachedPaths.length) {
+    if (html) html += '<div class="ctx-popup-divider"></div>';
+    html += '<div class="ctx-popup-row"><span class="ctx-popup-key">files</span></div>';
+    for (const path of attachedPaths) {
+      const url = '/localfile?' + new URLSearchParams({ path });
+      html += `<div class="ctx-popup-row"><a class="ctx-popup-val ctx-popup-link" data-attached-path="${escapeHtml(path)}" href="${escapeHtml(url)}" title="${escapeHtml(path)}">${escapeHtml(path.split('/').pop())}</a></div>`;
+    }
   }
   if (!shell && msgId && hasTrace) {
     if (html) html += `<div class="ctx-popup-divider"></div>`;
@@ -17493,6 +17579,14 @@ function showCtxPopup(spanEl) {
       openMemoryEditor(memRow.dataset.topic);
     });
   }
+
+  popup.querySelectorAll('a[data-attached-path]').forEach(link => {
+    link.addEventListener('click', e => {
+      e.preventDefault();
+      _closeCtxPopup(popup);
+      openFileViewer(link.dataset.attachedPath);
+    });
+  });
 
   const cwdRow = popup.querySelector('.ctx-popup-cwd-row');
   if (cwdRow) {
@@ -18281,6 +18375,7 @@ function setPinnedItems(items) {
 // badge/bubble selections convergent across desktop/mobile or duplicate tabs.
 window.addEventListener('storage', event => {
   if (event.key === 'pinnedItems') refreshPinnedContextUi();
+  if (event.key === 'attachedFilesInSession') refreshContextCartUi();
   if (event.key === COMPOSER_HISTORY_SNAPSHOT_KEY) restoreComposerHistorySnapshot();
   if ([STASHED_PROMPTS_KEY, STASHED_PROMPT_TIMES_KEY, COMPOSER_HISTORY_OUTBOX_KEY,
     HIDDEN_ROUTES_KEY, HIDDEN_PROMPTS_KEY].includes(event.key)) applyComposerHistory();
@@ -18314,12 +18409,40 @@ function newAttachmentId() {
 
 function setAttachedFileSelected(path, topic, selected) {
   setAttachedFiles(getAttachedFiles(topic).map(file =>
-    file.path === path ? { ...file, selected, used: false } : file), topic);
+    file.path === path ? { ...file, selected } : file), topic);
 }
 
+const unpersistedSessionAttachments = new Map();
+
 function getAttachedFilesInSession() {
-  try { return JSON.parse(localStorage.getItem('attachedFilesInSession') || '{}'); } catch { return {}; }
+  let sessions = {};
+  try { sessions = JSON.parse(localStorage.getItem('attachedFilesInSession') || '{}') || {}; } catch {}
+  for (const [sessionId, paths] of unpersistedSessionAttachments) {
+    sessions[sessionId] = [...new Set([...(sessions[sessionId] || []), ...paths])];
+  }
+  return sessions;
 }
+function rememberSessionAttachments(sessionId, paths) {
+  if (!sessionId || !paths?.length) return;
+  const sessions = getAttachedFilesInSession();
+  const previous = sessions[sessionId] || [];
+  const merged = [...new Set([...previous, ...paths])];
+  if (merged.length !== previous.length) {
+    sessions[sessionId] = merged;
+    try {
+      localStorage.setItem('attachedFilesInSession', JSON.stringify(sessions));
+      unpersistedSessionAttachments.clear();
+    } catch {
+      unpersistedSessionAttachments.set(sessionId, merged);
+    }
+  }
+}
+
+function sessionAttachmentPaths({ topic, agent, adhoc }, sessions = getAttachedFilesInSession()) {
+  const sessionId = !adhoc && _sessionIds[`${topic}@${agent || '_'}`];
+  return sessionId ? sessions[sessionId] || [] : [];
+}
+
 function _removeAttachedFilePath(path, topic = _currentContextTarget().topic) {
   const items = getAttachedFiles(topic);
   const next = items.filter(file => file.path !== path);
@@ -18364,10 +18487,13 @@ async function checkAttachedFiles(topic = _currentContextTarget().topic, files =
     return new Map();
   }
 }
-function getAttachmentsForSend(topic, files, availability, broadcastTarget) {
+function getAttachmentsForSend(target, files, availability, broadcastTarget) {
   // Broadcast heads share the attachment selection captured for this input.
-  const usedIds = new Set(broadcastTarget ? [] : getAttachedFiles(topic).filter(file => file.used).map(file => file.id));
+  const usedIds = new Set(broadcastTarget ? [] : getAttachedFiles(target.topic)
+    .filter(file => file.used && file.selected === false).map(file => file.id));
+  const inSession = new Set(sessionAttachmentPaths(target));
   return files.filter(file => file.selected !== false
+    && !inSession.has(file.path)
     && !(availability.get(file.path) ?? file.unavailable)
     && (broadcastTarget || (!pendingAttachmentCounts.has(file.id) && !usedIds.has(file.id))));
 }
@@ -18375,7 +18501,9 @@ function getAttachmentsForSend(topic, files, availability, broadcastTarget) {
 function addAttachedFile(path) {
   const items = getAttachedFiles();
   if (items.some(f => f.path === path)) return;
-  setAttachedFiles([...items, { id: newAttachmentId(), path, name: path.split('/').filter(Boolean).pop() || path }]);
+  const used = Object.values(getAttachedFilesInSession()).some(paths => paths.includes(path));
+  setAttachedFiles([...items, { id: newAttachmentId(), path, name: path.split('/').filter(Boolean).pop() || path,
+    selected: !used, used }]);
   updatePinCount();
   if (pinPanel.classList.contains('open')) renderPinPanel();
 }
@@ -18451,45 +18579,21 @@ function _memoryRootTopic(topic) {
   return String(topic || 'default').toLowerCase().split('.', 1)[0] || 'default';
 }
 
-function _memoryCacheKeys(topic, data = null) {
-  const keys = [];
-  const add = value => {
-    const key = String(value || '').toLowerCase();
-    if (key && !keys.includes(key)) keys.push(key);
-  };
-  add(topic);
-  add(data?.topic);
-  add(_memoryRootTopic(topic));
-  return keys;
-}
-
 function _knownMemoryMeta(topic) {
-  return _memoryCacheKeys(topic).map(key => _memoryCache[key]).find(Boolean) || null;
+  return _memoryCache[_memoryRootTopic(topic)] || null;
 }
 
 function _cacheMemoryMeta(topic, data) {
   if (!data || typeof data !== 'object' || Array.isArray(data)) return data;
   const meta = { ...data, loading: false };
-  _memoryCacheKeys(topic, data).forEach(key => { _memoryCache[key] = meta; });
+  _memoryCache[_memoryRootTopic(topic)] = meta;
   return meta;
 }
 
-function _clearMemoryRouteState(topic, data = null) {
-  _memoryCacheKeys(topic, data).forEach(key => {
-    _clearMemorySelectionOverridesForTopic(key);
-    _clearSessionLookupCacheForTopic(key);
-  });
-}
-
-function _clearMemorySelectionOverridesForTopic(topic) {
+function _clearMemorySelectionOverridesForTree(topic) {
+  const root = _memoryRootTopic(topic);
   for (const key of Object.keys(_memorySelectionOverrides)) {
-    if (key.startsWith(`${topic}@`)) delete _memorySelectionOverrides[key];
-  }
-}
-
-function _clearSessionLookupCacheForTopic(topic) {
-  for (const key of Object.keys(_sessionLookupCache)) {
-    if (key === `${topic}@_` || key.startsWith(`${topic}@`)) delete _sessionLookupCache[key];
+    if (key.startsWith(`${root}@`) || key.startsWith(`${root}.`)) delete _memorySelectionOverrides[key];
   }
 }
 
@@ -18499,33 +18603,38 @@ function _rememberSessionMemoryRevision(topic, agent, session) {
 }
 
 function _getMemoryMeta(topic) {
+  const root = _memoryRootTopic(topic);
   const cached = _knownMemoryMeta(topic);
   if (cached) return cached;
-  const placeholder = { topic, exists: false, content: '', path: `~/.squid/context/topics/${topic}/memory.md`, loading: true };
-  _memoryCache[topic] = placeholder;
+  const placeholder = { topic: root, exists: false, content: '', path: `~/.squid/context/topics/${root}/memory.md`, loading: true };
+  _memoryCache[root] = placeholder;
   fetch(`/topics/${encodeURIComponent(topic)}/memory`)
     .then(r => r.ok ? r.json() : null)
     .then(data => {
       // A newer write (save, code-roots decision, or a send's own fresh fetch) may have
       // already replaced the cache entry while this request was in flight — don't clobber it.
-      if (data && _memoryCache[topic] === placeholder) _cacheMemoryMeta(topic, data);
+      if (data && _memoryCache[root] === placeholder) _cacheMemoryMeta(topic, data);
       updatePinCount();
       if (pinPanel.classList.contains('open')) renderPinPanel();
     })
-    .catch(() => { if (_memoryCache[topic] === placeholder) placeholder.loading = false; });
-  return _memoryCache[topic];
+    .catch(() => { if (_memoryCache[root] === placeholder) placeholder.loading = false; });
+  return _memoryCache[root];
 }
 
 async function fetchMemoryMeta(topic) {
-  const data = await fetch(`/topics/${encodeURIComponent(topic)}/memory`).then(r => r.json());
+  const previous = _knownMemoryMeta(topic);
+  const data = await fetch(`/topics/${encodeURIComponent(topic)}/memory`, {
+    signal: AbortSignal.timeout(8000),
+  }).then(r => r.ok ? r.json() : null);
+  const current = _knownMemoryMeta(topic);
+  // A save can finish while a first-prompt or context lookup is in flight.
+  if (current && current !== previous && !current.loading) return current;
   if (!data || typeof data !== 'object' || Array.isArray(data)) return data;
   return _cacheMemoryMeta(topic, data);
 }
 
 function hasCodeRootsDecision(meta) {
-  if (!meta || typeof meta !== 'object' || Array.isArray(meta)) return true;
-  const squid = meta?.squid || {};
-  return !!(squid.code_roots && squid.code_roots.length) || !!squid.code_roots_skipped;
+  return !!(meta?.squid?.code_roots?.length || meta?.squid?.code_roots_skipped);
 }
 
 function parseCodeRootsInput(value) {
@@ -18545,7 +18654,7 @@ async function saveCodeRootsDecision(topic, payload) {
   const data = await res.json().catch(() => ({}));
   if (!res.ok) throw new Error(data.error || `Save failed (${res.status})`);
   if (_memoryRevision(data) !== oldRevision) {
-    _clearMemoryRouteState(topic, data);
+    _clearMemorySelectionOverridesForTree(topic);
   }
   const meta = _cacheMemoryMeta(topic, data);
   updatePinCount();
@@ -18576,6 +18685,7 @@ function _getSessionMeta(topic, agent) {
         _setKnownSessionTurnCount(topic, agent, data.session_turn_count, data.session_id || null);
       }
       if (data?.session_id) {
+        rememberSessionAttachments(data.session_id, data.attached_paths);
         _rememberSessionMemoryRevision(topic, agent, data);
         if (data.injected_ids?.length) {
           const inj = getInjectedInto();
@@ -18602,17 +18712,22 @@ const _composerSessionRefreshSeq = {};
 async function refreshComposerSessionCount(topic, agent) {
   if (!agent) return;
   const key = `${topic}@${agent}`;
+  const sessionIdAtRequest = _sessionIds[key];
   const seq = (_composerSessionRefreshSeq[key] || 0) + 1;
   _composerSessionRefreshSeq[key] = seq;
   try {
     const res = await fetch(`/topics/${encodeURIComponent(topic)}/session?agent=${encodeURIComponent(agent)}`);
-    if (!res.ok || _composerSessionRefreshSeq[key] !== seq) return;
+    if (!res.ok) return;
     const data = await res.json();
-    if (!data || typeof data !== 'object' || Array.isArray(data)) return;
+    if (_composerSessionRefreshSeq[key] !== seq || !data || typeof data !== 'object' || Array.isArray(data)) return;
+    const currentSessionId = _sessionIds[key];
+    if (currentSessionId !== sessionIdAtRequest && data.session_id !== currentSessionId) return;
     _sessionLookupCache[key] = { ...data, loading: false };
     if (data.session_id) _sessionIds[key] = data.session_id;
     else delete _sessionIds[key];
     _setKnownSessionTurnCount(topic, agent, data.session_turn_count ?? 0, data.session_id || null);
+    rememberSessionAttachments(data.session_id, data.attached_paths);
+    refreshContextCartUi();
     if (stickyChip && !stickyChip.adhoc && !stickyChip.route
         && stickyChip.topic === topic && stickyChip.agent === agent) {
       _renderChipTurnCount(data.session_turn_count ?? 0, { allowZero: true });
@@ -18644,6 +18759,7 @@ async function refreshRouteTurnCounts(route, opts = {}) {
         _sessionIds[key] = data.session_id;
         if (data.session_turn_count != null
             && !_setKnownSessionTurnCount(target.topic, target.agent, data.session_turn_count, data.session_id)) return;
+        rememberSessionAttachments(data.session_id, data.attached_paths);
         _rememberSessionMemoryRevision(target.topic, target.agent, data);
       } else {
         delete _sessionIds[key];
@@ -18653,6 +18769,7 @@ async function refreshRouteTurnCounts(route, opts = {}) {
       }
     } catch {}
   }));
+  refreshContextCartUi();
 }
 
 function _topicMemoryState(target = null) {
@@ -18672,28 +18789,32 @@ function _topicMemoryState(target = null) {
   return { topic, agent, adhoc, meta, session, exists, selected, key, injected, stale, pending, revision };
 }
 
-async function _topicMemoryStateForSend(topic, agent, adhoc) {
-  const meta = await fetch(`/topics/${encodeURIComponent(topic)}/memory`)
-    .then(r => r.ok ? r.json() : null)
-    .catch(() => null);
-  if (meta) _cacheMemoryMeta(topic, meta);
+async function _topicMemoryStateForSend(topic, agent, adhoc, checkAttachments) {
+  const meta = await fetchMemoryMeta(topic).catch(() => null);
   const exists = !!(meta?.exists && (meta.content || '').trim());
-  if (!exists) return { selected: false };
-  const revision = _memoryRevision(meta);
+  if (!exists && !checkAttachments) return { selected: false };
 
   let session = { session_id: null };
   if (agent && !adhoc) {
+    const key = `${topic}@${agent}`;
+    const sessionIdAtRequest = _sessionIds[key];
     session = await fetch(`/topics/${encodeURIComponent(topic)}/session?agent=${encodeURIComponent(agent)}`)
-      .then(r => r.ok ? r.json() : { session_id: null })
-      .catch(() => ({ session_id: null }));
-    if (session.session_id) _sessionIds[`${topic}@${agent}`] = session.session_id;
+      .then(r => r.ok ? r.json() : null)
+      .catch(() => null);
+    if (_sessionIds[key] === sessionIdAtRequest) {
+      if (session?.session_id) _sessionIds[key] = session.session_id;
+      else if (session?.session_id === null) delete _sessionIds[key];
+    }
+    rememberSessionAttachments(session?.session_id, session?.attached_paths);
     _rememberSessionMemoryRevision(topic, agent, session);
   }
+  if (!exists) return { selected: false };
+  const revision = _memoryRevision(meta);
   const key = _memoryOverrideKey(topic, agent, adhoc);
   const injectedKey = _memoryInjectedKey(topic, agent);
   const injectedRevision = _memoryInjectedInto[injectedKey];
   const stale = !adhoc && !!injectedRevision && injectedRevision !== revision;
-  const defaultSelected = adhoc || stale || (!injectedRevision && !session.session_id);
+  const defaultSelected = adhoc || stale || (!injectedRevision && !session?.session_id);
   const pending = !!revision && hasPendingCartMemory({ topic, agent, adhoc }, revision);
   return { selected: !pending && (_memorySelectionOverrides[key] ?? defaultSelected), revision };
 }
@@ -18715,6 +18836,7 @@ function _injectablePinnedIds(topic, agent, adhoc, items = getSelectedPins(topic
 }
 
 function refreshContextCartUi() {
+  updateInContextMarkers();
   updatePinCount();
   if (pinPanel.classList.contains('open')) renderPinPanel();
 }
@@ -18788,6 +18910,12 @@ function restorePendingCartTurns() {
             if (done && !adhoc && revision) {
               _memoryInjectedInto[_memoryInjectedKey(topic, agent)] = revision;
             }
+            if (done) {
+              const paths = data.prompt_context === undefined
+                ? getAttachedFiles(topic).filter(file => fileIds.includes(file.id)).map(file => file.path)
+                : historyPromptContext(data).attachedPaths;
+              rememberSessionAttachments(sessionId, paths);
+            }
             settleFiles(done);
             clearContext();
             savePendingCartTurn(id, null);
@@ -18837,11 +18965,12 @@ function trackAttachmentSend(target, files) {
   };
 }
 
-function _attachedFilesState(target = _currentContextTarget(), files = getAttachedFiles(target.topic)) {
+function _attachedFilesState(targets, files) {
+  const sessionPaths = targets.map(target => sessionAttachmentPaths(target));
   const selected = [];
   const available = [];
   for (const file of files) {
-    const state = _attachedFileStatus(file);
+    const state = _attachedFileStatus(file, sessionPaths);
     if (!state.disabled) (state.checked ? selected : available).push(file);
   }
   return { selected, available };
@@ -18880,7 +19009,7 @@ function updatePinCount() {
   else if (memories.some(state => state.pending)) sending++;
   else if (memories.some(state => state.exists && !state.pending && !state.injected && !state.meta.loading && !state.session.loading)) available++;
   const files = getAttachedFiles(target.topic);
-  const attached = _attachedFilesState(target, files);
+  const attached = _attachedFilesState(targets, files);
   const sendingRoutes = targets.map(destination => pendingAttachmentsByRoute.get(contextCartRouteKey(destination)));
   sending += files.filter(file => sendingRoutes.some(counts => counts?.has(file.id))).length;
   ready += attached.selected.length;
@@ -18927,7 +19056,10 @@ function _memoryStatus(state) {
   return { text: '', cls: '' };
 }
 
-function _attachedFileStatus(file) {
+function _attachedFileStatus(file, sessionPaths) {
+  if (sessionPaths.every(paths => paths.includes(file.path))) {
+    return { text: 'In session', checked: true, disabled: true };
+  }
   if (file.unavailable) return { text: 'No file', checked: false, disabled: true };
   if (pendingAttachmentCounts.has(file.id)) return { text: 'Sending', checked: true, disabled: true };
   return { text: file.used ? 'Used' : '', checked: file.selected !== false, disabled: false };
@@ -19004,8 +19136,12 @@ function renderPinPanel() {
   if (clearFilesBtn) clearFilesBtn.disabled = attachedFiles.length === 0;
   if (attachedFiles.length) {
     html += `<div class="pin-section-label">Files</div>`;
+    const targets = stickyChip?.broadcastAgents?.map(head => ({
+      topic: head.topic, agent: head.agent, adhoc: !!head.fresh,
+    })) || [target];
+    const sessionPaths = targets.map(destination => sessionAttachmentPaths(destination));
     attachedFiles.forEach(file => {
-      const st = _attachedFileStatus(file);
+      const st = _attachedFileStatus(file, sessionPaths);
       const lastSlash = file.path.lastIndexOf('/');
       const dirPart = lastSlash >= 0 ? file.path.slice(0, lastSlash + 1) : '';
       const namePart = lastSlash >= 0 ? file.path.slice(lastSlash + 1) : file.path;
@@ -19120,7 +19256,7 @@ async function saveMemoryEditor() {
     const data = await res.json().catch(() => ({}));
     if (!res.ok) throw new Error(data.error || `Save failed (${res.status})`);
     if (_memoryRevision(data) !== oldRevision) {
-      _clearMemoryRouteState(topic, data);
+      _clearMemorySelectionOverridesForTree(topic);
     }
     _cacheMemoryMeta(topic, data);
     memoryPath.textContent = `${data.path || `~/.squid/context/topics/${topic}/memory.md`} · saved`;
@@ -19377,7 +19513,6 @@ function addPinButton(bubbleEl, msgId, topic, agent, sessionId = null) {
   if (sessionId) bubbleEl.dataset.sessionId = sessionId;
   if (getPinnedItems().find(i => i.id === msgId)) {
     btn.classList.add('pinned');
-    bubbleEl.classList.toggle('pinned-sel', getSelectedPins(_currentContextTarget().topic).some(item => item.id === msgId));
   }
   btn.addEventListener('click', e => {
     e.stopPropagation();
@@ -20141,9 +20276,14 @@ function openFilesTabView() {
 }
 
 const FV_MAX_PREVIEW_BYTES = 2 * 1024 * 1024;
+const FV_MAX_DOCX_PREVIEW_BYTES = 16 * 1024 * 1024;
+const fileViewerLoads = new WeakMap();
 
 function openFileViewer(initialPath, initialLine, initialEndLine, inlineContainer = null, initialChangedLines = null, pickOpts = null, viewerOpts = null) {
-  document.getElementById('file-modal')?.remove();
+  const previousModal = document.getElementById('file-modal');
+  fileViewerLoads.get(previousModal?.querySelector('#file-modal-box'))?.abort();
+  previousModal?.remove();
+  fileViewerLoads.get(inlineContainer?.querySelector('#file-modal-box'))?.abort();
   _fvNavigate = null;
   _fvHandlePopState = null;
 
@@ -20770,6 +20910,7 @@ function openFileViewer(initialPath, initialLine, initialEndLine, inlineContaine
       history.back();
       return;
     }
+    fileViewerLoads.get(box)?.abort();
     if (!isInline) modal.remove();
     _fvNavigate = null;
     _fvHandlePopState = null;
@@ -21086,11 +21227,23 @@ function openFileViewer(initialPath, initialLine, initialEndLine, inlineContaine
   }
 
   async function openHistoryPanel() {
+    fileViewerLoads.get(box)?.abort();
+    const controller = new AbortController();
+    fileViewerLoads.set(box, controller);
+    const { signal } = controller;
     _historyOpen = true;
     historyBtn.style.opacity = '1';
-    body.innerHTML = 'Loading…';
-    const res = await fetch('/localfile/history?' + new URLSearchParams({ path }));
-    const data = await res.json();
+    body.textContent = 'Loading…';
+    let data;
+    try {
+      const res = await fetch('/localfile/history?' + new URLSearchParams({ path }), { signal });
+      if (!res.ok) throw new Error('Could not load edit history.');
+      data = await res.json();
+    } catch (err) {
+      if (!signal.aborted) showLoadError(body, 'edit history', openHistoryPanel, err.message, { local: true });
+      return;
+    }
+    if (signal.aborted) return;
     body.innerHTML = '';
     const panel = document.createElement('div');
     panel.className = 'fv-history-panel';
@@ -21140,7 +21293,7 @@ function openFileViewer(initialPath, initialLine, initialEndLine, inlineContaine
             });
             const d = await r.json();
             if (!r.ok) throw new Error(d.error || 'Revert failed');
-            closeHistoryPanel();
+            if (!signal.aborted) closeHistoryPanel();
           } catch (err) {
             btn.textContent = err.message || 'Failed';
           }
@@ -21228,20 +21381,26 @@ function openFileViewer(initialPath, initialLine, initialEndLine, inlineContaine
     body.appendChild(list);
   }
 
-  async function loadFileRoots() {
-    const rootsRes = await fetch('/config/localfile-roots');
+  async function loadFileRoots(signal) {
+    const rootsRes = await fetch('/config/localfile-roots', { signal });
     if (rootsRes.ok) return rootsRes.json();
     if (rootsRes.status !== 404) throw new Error('roots');
-    const healthRes = await fetch('/health').catch(() => null);
+    const healthRes = await fetch('/health', { signal }).catch(() => null);
     if (healthRes?.ok) {
       const health = await healthRes.json();
       if (health.squid_home) _squidHome = health.squid_home;
       return { roots: _squidHome ? [_squidHome] : [] };
     }
-    throw new Error('Squid server API not available. Open the Squid server URL, not the static UI preview.');
+    const error = new Error('Squid server API not available. Open the Squid server URL, not the static UI preview.');
+    error.name = 'SquidApiUnavailable';
+    throw error;
   }
 
   async function loadFile() {
+    fileViewerLoads.get(box)?.abort();
+    const controller = new AbortController();
+    fileViewerLoads.set(box, controller);
+    const { signal } = controller;
     if (isInline) clearLoadError('files');
     body.textContent = 'Loading…';
     try {
@@ -21250,44 +21409,50 @@ function openFileViewer(initialPath, initialLine, initialEndLine, inlineContaine
         pathIsText = false;
         webPreview = false;
         updateNav();
-        renderFileRoots(await loadFileRoots());
+        const roots = await loadFileRoots(signal);
+        if (!signal.aborted) renderFileRoots(roots);
         return;
       }
-      const res = await fetch('/localfile?' + new URLSearchParams({ path, _t: Date.now() }));
+      const res = await fetch('/localfile?' + new URLSearchParams({ path, _t: Date.now() }), { signal });
+      if (signal.aborted) return;
       if (!res.ok) {
         const errData = await res.json().catch(() => ({}));
+        if (signal.aborted) return;
         showLoadError(body, 'files', () => loadFile(), errData.error || `Server returned ${res.status}. Try again.`);
         return;
       }
       const ct = res.headers.get('content-type') || '';
-      if (ct.startsWith('image/')) {
+      const isImage = ct.startsWith('image/');
+      const isVideo = ct.startsWith('video/');
+      const isDocx = /\.docx$/i.test(path) && !ct.includes('application/json');
+      if (isImage || isVideo || isDocx || (!ct.includes('text/') && !ct.includes('application/json') && !_isTextPath(path))) {
+        if (!isDocx || isImage || isVideo) void res.body?.cancel().catch(() => {});
         pathKind = 'file';
         pathIsText = false;
         fileText = '';
         markdownPreview = false;
         updateNav();
         editToolbar.hidden = true;
-        _renderImageFilePreview(body, path);
-        return;
-      }
-      if (!ct.includes('text/') && !ct.includes('application/json') && !_isTextPath(path)) {
-        if (!isInline) { modal.remove(); _fvNavigate = null; _fvHandlePopState = null; }
-        window.open('/localfile?' + new URLSearchParams({ path, _t: Date.now() }), '_blank');
-        if (isInline) { body.textContent = 'Opened in new tab'; }
+        if (isImage) _renderImageFilePreview(body, path);
+        else if (isVideo) _renderVideoFilePreview(body, path);
+        else if (isDocx) void _renderDocxFilePreview(body, path, res, signal);
+        else _renderFilePreviewFallback(body, path);
         return;
       }
       const contentLength = Number(res.headers.get('content-length'));
       if (contentLength && contentLength > FV_MAX_PREVIEW_BYTES) {
+        void res.body?.cancel().catch(() => {});
         pathKind = 'file';
         pathIsText = ct.includes('text/') || ct.includes('application/json');
         fileText = '';
         markdownPreview = false;
         updateNav();
         editToolbar.hidden = true;
-        _renderTooLargeFilePreview(body, path, contentLength);
+        _renderFilePreviewFallback(body, path, contentLength);
         return;
       }
       const text = await res.text();
+      if (signal.aborted) return;
       if (ct.includes('application/json')) {
         try {
           const data = JSON.parse(text);
@@ -21303,6 +21468,7 @@ function openFileViewer(initialPath, initialLine, initialEndLine, inlineContaine
               onRename: entry => renameLocalPath(entry.path, entry.name, () => loadFile()),
               onDelete: entry => deleteLocalFile(entry.path, entry.name, () => loadFile()),
               onUploadFiles: (files, setStatus) => uploadAndMaybePick(data.path, files, setStatus),
+              onAddToContext: pickOpts ? undefined : addAttachedFile,
               onPick: pickOpts ? entry => { pickOpts.onPick(entry.path); closeModal(); } : undefined,
             });
             return;
@@ -21322,7 +21488,10 @@ function openFileViewer(initialPath, initialLine, initialEndLine, inlineContaine
         showFileViewToolbar();
       }
     } catch (err) {
-      showLoadError(body, 'files', () => loadFile(), err instanceof TypeError ? undefined : err.message);
+      if (signal.aborted) return;
+      showLoadError(body, 'files', () => loadFile(), err instanceof TypeError ? undefined : err.message, {
+        local: err.name === 'SquidApiUnavailable',
+      });
     }
   }
 
@@ -21454,17 +21623,18 @@ function _renderDirListing(container, data, opts = {}) {
       const nameSpan = document.createElement('span');
       nameSpan.className = 'fv-dir-name';
       nameSpan.textContent = entry.is_dir ? entry.name + '/' : entry.name;
+      a.title = nameSpan.textContent;
       a.appendChild(nameSpan);
       row.appendChild(a);
 
       if (hasMeta) {
         const sizeSpan = document.createElement('span');
-        sizeSpan.className = 'fv-dir-meta';
+        sizeSpan.className = 'fv-dir-meta fv-dir-size';
         sizeSpan.textContent = entry.is_dir ? '' : _fmtSize(entry.size);
         row.appendChild(sizeSpan);
 
         const mtimeSpan = document.createElement('span');
-        mtimeSpan.className = 'fv-dir-meta';
+        mtimeSpan.className = 'fv-dir-meta fv-dir-mtime';
         mtimeSpan.textContent = _fmtMtime(entry.mtime);
         row.appendChild(mtimeSpan);
       }
@@ -21497,6 +21667,67 @@ function _renderDirListing(container, data, opts = {}) {
           opts.onDelete(entry);
         });
         row.appendChild(deleteBtn);
+      }
+
+      const actions = row.querySelectorAll('.fv-dir-action');
+      if (actions.length) {
+        const more = document.createElement('button');
+        more.type = 'button';
+        more.className = 'fv-dir-action fv-dir-more';
+        more.setAttribute('aria-label', `Actions for ${entry.name}`);
+        more.textContent = '⋯';
+        const menu = document.createElement('div');
+        menu.className = 'fv-dir-action-menu';
+        menu.popover = 'auto';
+        more.popoverTargetElement = menu;
+        const fullName = document.createElement('div');
+        fullName.className = 'fv-dir-action-name';
+        fullName.textContent = nameSpan.textContent;
+        menu.appendChild(fullName);
+        const copyPath = document.createElement('button');
+        copyPath.type = 'button';
+        copyPath.textContent = 'Copy path';
+        copyPath.addEventListener('click', async () => {
+          try {
+            await navigator.clipboard.writeText(entry.path);
+            copyPath.textContent = 'Path copied';
+          } catch {
+            copyPath.textContent = 'Copy failed. Retry';
+          }
+        });
+        menu.appendChild(copyPath);
+        if (!entry.is_dir && opts.onAddToContext) {
+          const addToContext = document.createElement('button');
+          addToContext.type = 'button';
+          addToContext.textContent = 'Add to context';
+          addToContext.addEventListener('click', () => {
+            opts.onAddToContext(entry.path);
+            addToContext.textContent = 'Added to context';
+          });
+          menu.appendChild(addToContext);
+        }
+        for (const action of actions) {
+          const item = document.createElement('button');
+          item.type = 'button';
+          item.textContent = action.title;
+          item.addEventListener('click', () => {
+            menu.hidePopover();
+            action.click();
+          });
+          menu.appendChild(item);
+        }
+        menu.addEventListener('beforetoggle', event => {
+          if (event.newState !== 'open') return;
+          copyPath.textContent = 'Copy path';
+          const anchor = more.getBoundingClientRect();
+          menu.style.right = `${window.innerWidth - anchor.right}px`;
+          const spaceBelow = window.innerHeight - anchor.bottom;
+          const openAbove = spaceBelow < 240 && anchor.top > spaceBelow;
+          menu.style.maxHeight = `${Math.max(0, (openAbove ? anchor.top : spaceBelow) - 8)}px`;
+          menu.style.top = openAbove ? 'auto' : `${anchor.bottom}px`;
+          menu.style.bottom = openAbove ? `${window.innerHeight - anchor.top}px` : 'auto';
+        });
+        row.append(more, menu);
       }
 
       list.appendChild(row);
@@ -21657,7 +21888,41 @@ function _openMediaViewer(media, label, subject, restoreMedia) {
   dialog.className = 'media-viewer';
   dialog.setAttribute('aria-label', `${label} viewer`);
   dialog.append(media);
-  _addZoomControls(dialog, label, subject);
+  const setZoom = _addZoomControls(dialog, label, subject);
+  let pinch = null;
+  function pinchDistance(touches) {
+    return Math.hypot(touches[0].clientX - touches[1].clientX, touches[0].clientY - touches[1].clientY);
+  }
+  dialog.addEventListener('touchstart', event => {
+    if (event.touches.length === 2) {
+      pinch = { distance: pinchDistance(event.touches), zoom: setZoom() };
+    }
+  }, { passive: true });
+  dialog.addEventListener('touchmove', event => {
+    if (event.touches.length < 2) return;
+    event.preventDefault();
+    if (event.touches.length === 2 && pinch?.distance) {
+      setZoom(pinch.zoom * pinchDistance(event.touches) / pinch.distance);
+    }
+  }, { passive: false });
+  for (const type of ['touchend', 'touchcancel']) {
+    dialog.addEventListener(type, () => { pinch = null; }, { passive: true });
+  }
+  // Safari also exposes its native pinch as a gesture event.
+  let gestureZoom = 100;
+  dialog.addEventListener('gesturestart', event => {
+    event.preventDefault();
+    gestureZoom = setZoom();
+  });
+  dialog.addEventListener('gesturechange', event => {
+    event.preventDefault();
+    if (!pinch && Number.isFinite(event.scale)) setZoom(gestureZoom * event.scale);
+  });
+  dialog.addEventListener('wheel', event => {
+    if (!event.ctrlKey) return;
+    event.preventDefault();
+    setZoom(setZoom() * Math.exp(-event.deltaY / 150));
+  }, { passive: false });
 
   const close = document.createElement('button');
   close.type = 'button';
@@ -21672,11 +21937,20 @@ function _openMediaViewer(media, label, subject, restoreMedia) {
     if (event.target === dialog) dialog.close();
   });
   dialog.addEventListener('close', () => {
+    _activeMediaViewer = null;
+    if (history.state?.squidMediaViewer) {
+      _closingMediaViewerHistory = true;
+      history.back();
+    }
     restoreMedia?.();
     dialog.remove();
   }, { once: true });
   document.body.append(dialog);
   dialog.showModal();
+  _activeMediaViewer = dialog;
+  if (!history.state?.squidMediaViewer) {
+    history.pushState({ ...history.state, squidMediaViewer: true }, '', location.href);
+  }
 }
 
 function _addZoomControls(container, label, subject, expand) {
@@ -21719,16 +21993,18 @@ function _addZoomControls(container, label, subject, expand) {
     if (expand) container.classList.toggle('has-adjusted-view', zoom !== 100 || x !== 0 || y !== 0);
   }
 
-  function changeZoom(step) {
-    const next = Math.min(400, Math.max(50, zoom + step));
+  function setZoom(value = zoom) {
+    const next = Math.min(400, Math.max(50, value));
+    if (zoom === next) return zoom;
     x *= next / zoom;
     y *= next / zoom;
     zoom = next;
     updateView();
+    return zoom;
   }
 
-  const zoomOut = addButton('M5 12h14', 'Zoom out', () => changeZoom(-25));
-  const zoomIn = addButton('M5 12h14m-7-7v14', 'Zoom in', () => changeZoom(25));
+  const zoomOut = addButton('M5 12h14', 'Zoom out', () => setZoom(zoom - 25));
+  const zoomIn = addButton('M5 12h14m-7-7v14', 'Zoom in', () => setZoom(zoom + 25));
   const panButton = addButton(
     'M12 3v18M3 12h18M9 6l3-3 3 3m-6 12 3 3 3-3M6 9l-3 3 3 3m12-6 3 3-3 3',
     `Pan ${subject}`,
@@ -21780,6 +22056,7 @@ function _addZoomControls(container, label, subject, expand) {
     y += offset[1];
     updateView();
   });
+  return setZoom;
 }
 
 async function _renderMarkdownDiagrams(preview) {
@@ -21821,20 +22098,120 @@ function _renderMarkdownFilePreview(container, text) {
   void _renderMarkdownDiagrams(preview);
 }
 
-function _renderTooLargeFilePreview(container, path, size) {
+function _renderFilePreviewFallback(container, path, size, message) {
   container.classList.remove('fv-web-preview-body');
   container.innerHTML = '';
   const wrap = document.createElement('div');
   wrap.className = 'fv-too-large';
   const msg = document.createElement('div');
-  msg.textContent = `File is ${_fmtSize(size)} — too large to preview inline (limit ${_fmtSize(FV_MAX_PREVIEW_BYTES)}).`;
-  const link = document.createElement('a');
-  link.href = '/localfile?' + new URLSearchParams({ path, _t: Date.now() });
-  link.target = '_blank';
-  link.rel = 'noopener';
-  link.textContent = 'Open in new tab';
+  msg.textContent = size
+    ? `File is ${_fmtSize(size)} — too large to preview inline (limit ${_fmtSize(FV_MAX_PREVIEW_BYTES)}).`
+    : message || 'Preview unavailable for this file type.';
+  const link = _filePreviewDownloadLink(path);
+  if (size) {
+    link.removeAttribute('download');
+    link.target = '_blank';
+    link.rel = 'noopener';
+    link.textContent = 'Open in new tab';
+  }
   wrap.append(msg, link);
   container.appendChild(wrap);
+}
+
+function _filePreviewDownloadLink(path) {
+  const link = document.createElement('a');
+  link.href = '/localfile?' + new URLSearchParams({ path, _t: Date.now() });
+  link.download = path.split('/').pop();
+  link.textContent = 'Download';
+  return link;
+}
+
+async function _extractDocxText(arrayBuffer, signal) {
+  signal.throwIfAborted();
+  const worker = new Worker('/docx-text-worker.js?v=2');
+  let timeout;
+  let abort;
+  try {
+    return await new Promise((resolve, reject) => {
+      abort = () => reject(signal.reason);
+      signal.addEventListener('abort', abort, { once: true });
+      worker.onmessage = event => resolve(event.data);
+      worker.onerror = reject;
+      worker.onmessageerror = reject;
+      timeout = setTimeout(() => reject(new Error('DOCX preview timed out')), 10000);
+      worker.postMessage(arrayBuffer, [arrayBuffer]);
+    });
+  } finally {
+    clearTimeout(timeout);
+    signal.removeEventListener('abort', abort);
+    worker.terminate();
+  }
+}
+
+async function _readDocxPreviewBytes(response) {
+  if (!response.body) return new ArrayBuffer(0);
+  const reader = response.body.getReader();
+  const chunks = [];
+  let size = 0;
+  try {
+    for (let chunk = await reader.read(); !chunk.done; chunk = await reader.read()) {
+      size += chunk.value.byteLength;
+      if (size > FV_MAX_DOCX_PREVIEW_BYTES) {
+        void reader.cancel().catch(() => {});
+        return null;
+      }
+      chunks.push(chunk.value);
+    }
+  } finally {
+    reader.releaseLock();
+  }
+  return new Blob(chunks).arrayBuffer();
+}
+
+async function _renderDocxFilePreview(container, path, response, signal) {
+  const tooLarge = 'This document is too large to preview.';
+  if (Number(response.headers.get('content-length')) > FV_MAX_DOCX_PREVIEW_BYTES) {
+    void response.body?.cancel().catch(() => {});
+    _renderFilePreviewFallback(container, path, null, tooLarge);
+    return;
+  }
+
+  const preview = document.createElement('div');
+  const toolbar = document.createElement('div');
+  toolbar.className = 'fv-docx-toolbar';
+  toolbar.appendChild(_filePreviewDownloadLink(path));
+  const status = document.createElement('span');
+  status.setAttribute('role', 'status');
+  status.textContent = 'Loading DOCX preview…';
+  toolbar.appendChild(status);
+  preview.appendChild(toolbar);
+  container.classList.remove('fv-web-preview-body');
+  container.replaceChildren(preview);
+
+  try {
+    const arrayBuffer = await _readDocxPreviewBytes(response);
+    if (signal.aborted || !preview.isConnected) return;
+    if (!arrayBuffer) {
+      _renderFilePreviewFallback(container, path, null, tooLarge);
+      return;
+    }
+    const { value, tooLarge: expandedTooLarge } = await _extractDocxText(arrayBuffer, signal);
+    if (signal.aborted || !preview.isConnected) return;
+    if (expandedTooLarge) {
+      _renderFilePreviewFallback(container, path, null, tooLarge);
+      return;
+    }
+    if (typeof value !== 'string') throw new Error('DOCX extraction failed');
+    const content = document.createElement('div');
+    content.className = 'fv-docx-text';
+    content.textContent = value.trim() || 'No text found in this document.';
+    preview.appendChild(content);
+    status.remove();
+  } catch {
+    if (!signal.aborted && preview.isConnected) {
+      _renderFilePreviewFallback(container, path, null, 'This DOCX document could not be previewed.');
+    }
+  }
 }
 
 function _renderImageFilePreview(container, path) {
@@ -21847,6 +22224,26 @@ function _renderImageFilePreview(container, path) {
   img.src = '/localfile?' + new URLSearchParams({ path, _t: Date.now() });
   wrap.appendChild(img);
   container.appendChild(wrap);
+}
+
+function _renderVideoFilePreview(container, path) {
+  container.classList.remove('fv-web-preview-body');
+  container.innerHTML = '';
+  const wrap = document.createElement('div');
+  wrap.className = 'fv-video-preview';
+  const video = document.createElement('video');
+  video.controls = true;
+  video.playsInline = true;
+  video.preload = 'metadata';
+  video.setAttribute('aria-label', path.split('/').pop() || path);
+  video.addEventListener('error', () => {
+    if (container.contains(video)) {
+      _renderFilePreviewFallback(container, path, null, 'This video can’t be played in your browser.');
+    }
+  }, { once: true });
+  wrap.appendChild(video);
+  container.appendChild(wrap);
+  video.src = '/localfile?' + new URLSearchParams({ path, _t: Date.now() });
 }
 
 function _renderWebFilePreview(container, path) {
@@ -21862,7 +22259,7 @@ function _renderWebFilePreview(container, path) {
 
 document.addEventListener('click', e => {
   const a = e.target.closest('a');
-  if (!a) return;
+  if (!a || a.hasAttribute('download') || a.target === '_blank') return;
   const href = a.getAttribute('href') || '';
   if (!href.startsWith('/localfile')) return;
   const url = new URL(a.href);

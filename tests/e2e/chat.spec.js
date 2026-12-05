@@ -113,6 +113,10 @@ test('response images open a zoomable viewer and return focus on close', async (
   const viewport = viewer.locator('.media-zoom-viewport');
   const canvas = viewport.locator(':scope > div');
   await expect(viewer.getByRole('img', { name: 'Example image' })).toBeVisible();
+  const desktopBounds = await viewer.boundingBox();
+  const desktop = page.viewportSize();
+  expect(desktopBounds.x * 2 + desktopBounds.width).toBeCloseTo(desktop.width);
+  expect(desktopBounds.y * 2 + desktopBounds.height).toBeCloseTo(desktop.height);
   await viewer.getByRole('button', { name: 'Zoom in' }).click();
   await expect(canvas).toHaveCSS('transform', 'matrix(1.25, 0, 0, 1.25, 0, 0)');
   await viewport.press('ArrowRight');
@@ -128,8 +132,34 @@ test('response images open a zoomable viewer and return focus on close', async (
   await inlineControls.getByRole('button', { name: 'Reset image view' }).click();
   await trigger.press('Enter');
   await expect(viewer).toBeVisible();
-  await page.keyboard.press('Escape');
+  const pageScale = await page.evaluate(() => visualViewport.scale);
+  const pinchCaptured = await viewport.evaluate(el => {
+    const touches = distance => [{ clientX: 0, clientY: 0 }, { clientX: distance, clientY: 0 }];
+    el.dispatchEvent(new TouchEvent('touchstart', {
+      bubbles: true, touches: touches(40).map((point, identifier) => new Touch({ target: el, identifier, ...point })),
+    }));
+    const move = new TouchEvent('touchmove', {
+      bubbles: true, cancelable: true,
+      touches: touches(80).map((point, identifier) => new Touch({ target: el, identifier, ...point })),
+    });
+    return !el.dispatchEvent(move);
+  });
+  expect(pinchCaptured).toBe(true);
+  await expect(canvas).toHaveCSS('transform', 'matrix(2, 0, 0, 2, 0, 0)');
+  expect(await page.evaluate(() => visualViewport.scale)).toBe(pageScale);
+  await page.goBack();
+  await expect(viewer).toHaveCount(0);
   await expect(trigger).toBeFocused();
+  expect(await page.evaluate(() => visualViewport.scale)).toBe(pageScale);
+  await trigger.press('Enter');
+  await expect(canvas).toHaveCSS('transform', 'none');
+  await page.setViewportSize({ width: 390, height: 844 });
+  await expect.poll(() => viewer.boundingBox()).toEqual({ x: 0, y: 0, width: 390, height: 844 });
+  const imageBounds = await viewer.getByRole('img', { name: 'Example image' }).boundingBox();
+  expect(imageBounds.x * 2 + imageBounds.width).toBeCloseTo(390);
+  expect(imageBounds.y * 2 + imageBounds.height).toBeCloseTo(844);
+  await viewer.getByRole('button', { name: 'Close image viewer' }).click();
+  await expect(viewer).toHaveCount(0);
 });
 
 test('completed Mermaid chat diagrams can be zoomed, panned, and reset', async ({ page }) => {
@@ -359,7 +389,7 @@ test('websocket auto-resolve and worktree events converge the rendered diff', as
     const messageSiblings = [...el.parentElement.children].filter(child => child.classList.contains('msg'));
     return messageSiblings[messageSiblings.indexOf(el) + 1]?.dataset.msgId;
   })).toBe('91');
-  await expect(page.locator(`[data-msg-id="91"]`)).toHaveCount(1);
+  await expect(page.locator('.msg[data-msg-id="91"]')).toHaveCount(1);
   resolveStatus = 'done';
   await page.evaluate(() => window.__activeRealtimeSocket.completeAutoResolve());
   await expect(page.locator(RESPONSE).filter({ hasText: 'Resolved over WebSocket' })).toBeVisible();
@@ -1439,8 +1469,8 @@ test.describe('response bubble', () => {
     await page.route('**/topics/squid/session?agent=claude', r => r.fulfill({ json: { session_id: null, cwd: null } }));
     await page.evaluate(() => {
       localStorage.setItem('pinnedItems', JSON.stringify([
-        { id: 7, topic: 'squid', agent: 'claude', session_id: 'other', content: 'Pinned one' },
-        { id: 8, topic: 'squid', agent: 'claude', session_id: 'other', content: 'Pinned two' },
+        { id: 7, topic: 'squid', agent: 'claude', session_id: 'other', content: 'Pinned one', selectedTrees: ['squid'] },
+        { id: 8, topic: 'squid', agent: 'claude', session_id: 'other', content: 'Pinned two', selectedTrees: ['squid'] },
       ]));
     });
     await page.route('**/chat', r => r.fulfill({
@@ -1706,7 +1736,6 @@ test.describe('response bubble', () => {
   });
 
   test('local file links with line suffix route through /localfile', async ({ page }) => {
-    await page.addInitScript(() => localStorage.setItem('squid_token', 'test-token'));
     await page.goto('/');
     await page.route('**/chat', r => r.fulfill({
       status: 200, headers: SSE_HEADERS,
@@ -1718,7 +1747,7 @@ test.describe('response bubble', () => {
     expect(href).toContain('/localfile?path=');
     expect(decodeURIComponent(href)).toContain('/Users/haebin/Work/squid/ui/app.js');
     expect(decodeURIComponent(href)).not.toContain('app.js:470');
-    expect(href).toContain('token=test-token');
+    expect(new URL(href, page.url()).hash).toBe('#L470');
   });
 
   test('Squid worktree links are not rewritten to local file links', async ({ page }) => {
@@ -2762,7 +2791,7 @@ test.describe('response bubble', () => {
     await expect(page.locator('.msg-time')).toHaveCount(2);
   });
 
-  test('live recovery ignores empty interrupted error until final completion', async ({ page }) => {
+  test('live recovery retries a failed status request until final completion', async ({ page }) => {
     await page.route('**/chat', r => r.fulfill({
       status: 200,
       headers: { ...SSE_HEADERS, 'X-Squid-Msg-Id': '90' },
@@ -2776,7 +2805,7 @@ test.describe('response bubble', () => {
         return r.fulfill({ json: { id: 90, status: 'pending', content: 'Partial response' } });
       }
       if (statusCalls === 2) {
-        return r.fulfill({ json: { id: 90, status: 'error', content: '' } });
+        return r.fulfill({ status: 503 });
       }
       return r.fulfill({ json: {
         id: 90,
@@ -2831,7 +2860,7 @@ test.describe('response bubble', () => {
         return r.fulfill({ json: { id: 92, status: 'pending', content: '' } });
       }
       if (statusCalls === 2) {
-        return r.fulfill({ json: { id: 92, status: 'error', content: '' } });
+        return r.fulfill({ status: 503 });
       }
       return r.fulfill({ json: {
         id: 92,
@@ -3138,8 +3167,12 @@ test.describe('response bubble', () => {
       status: 200, headers: SSE_HEADERS, body: sse({ event: 'exit', data: loginResult }),
     }));
 
-    await page.route('**/localfile/**', route => route.fulfill({ status: 200, body: '' }));
-    await page.evaluate(() => setAttachedFiles([{ path: '/original.txt' }]));
+    await page.route('**/localfile/check-paths', route => route.fulfill({ json: {
+      paths: route.request().postDataJSON().paths.map(path => ({
+        path, resolved_path: path, exists: true, is_file: true,
+      })),
+    }}));
+    await page.evaluate(() => setAttachedFiles([{ path: '/original.txt' }], 'original'));
     await sendMsg(page, '#original@clape Run this prompt');
     const login = page.locator(RESPONSE).locator('.auth-login-btn');
     await expect(login).toBeVisible();
@@ -3522,8 +3555,9 @@ test.describe('recovered pending responses', () => {
     }}));
 
     await page.goto('/');
-    await page.waitForFunction(() => window.__webSockets[0]?.subscribe);
-    await page.evaluate(() => window.__webSockets[0].receive({
+    await page.evaluate(() => initialHistoryReady);
+    await page.waitForFunction(() => window.__webSockets.at(-1)?.subscribe);
+    await page.evaluate(() => window.__webSockets.at(-1).receive({
       v: 1, type: 'flow.step.created', event_id: 30, msg_id: 601,
       scope: { topic: 'squid', agent: 'claude' },
       payload: { flow_run_id: 'run-601', step_id: 'step-601', assistant_msg_id: 601 },
@@ -3534,8 +3568,11 @@ test.describe('recovered pending responses', () => {
     // The connection drops and a fresh socket reconnects. The server replays
     // from the last acknowledged cursor, which includes the event already
     // applied plus the next one — the applied cursor must suppress the replay.
-    await page.evaluate(() => window.__webSockets[0].close());
-    await page.waitForFunction(() => window.__webSockets.length >= 2 && window.__webSockets.at(-1)?.subscribe);
+    const disconnected = await page.evaluate(() => {
+      window.__webSockets.at(-1).close();
+      return window.__webSockets.length;
+    });
+    await page.waitForFunction(count => window.__webSockets.length > count && window.__webSockets.at(-1)?.subscribe, disconnected);
     await page.evaluate(() => {
       const resumed = window.__webSockets.at(-1);
       resumed.receive({
@@ -3762,8 +3799,9 @@ test.describe('recovered pending responses', () => {
 
     await page.goto('/');
     await historyRequested;
-    expect(await page.evaluate(() => window.__webSocket)).toBeNull();
-    releaseHistory();
+    expect(await page.evaluate(() => !!resolveInitialHistoryReady)).toBe(true);
+    await releaseHistory();
+    await page.evaluate(() => initialHistoryReady);
     await page.waitForFunction(() => window.__webSocket?.subscribe);
     await page.locator('#messages').evaluate(el => { el.scrollTop = el.scrollHeight; });
     await page.evaluate(() => window.__webSocket.receive({
@@ -3902,12 +3940,13 @@ test.describe('recovered pending responses', () => {
     }
 
     await page.goto('/');
-    await page.waitForFunction(() => window.__webSockets[0]?.subscribe);
+    await page.evaluate(() => initialHistoryReady);
+    await page.waitForFunction(() => window.__webSockets.at(-1)?.subscribe);
     await page.evaluate(() => setTopicChip('desktop', 'codex', false));
     await expect(page.locator('#topic-chip .chip-turn-count')).toHaveText('·0t');
-    expect(await page.evaluate(() => window.__webSockets[0].subscribe.payload.scopes))
+    expect(await page.evaluate(() => window.__webSockets.at(-1).subscribe.payload.scopes))
       .toContainEqual({ lifecycle: 'global' });
-    await page.evaluate(() => window.__webSockets[0].receive({
+    await page.evaluate(() => window.__webSockets.at(-1).receive({
       v: 1, type: 'chat.tool', event_id: 1, msg_id: 91, run_seq: 0,
       scope: { topic: 'desktop', agent: 'codex' },
       payload: { name: 'Bash', command: 'echo discovered without message.changed' },
@@ -4227,18 +4266,17 @@ test.describe('recovered pending responses', () => {
 
     await page.goto('/');
     await expect(page.locator(`${THINKING}[data-msg-id="80"]`)).toBeVisible();
-    await page.waitForFunction(() => window.__eventSources.length === 1);
+    await page.waitForFunction(() => window.__eventSources.at(-1)?.closed === false);
 
-    await page.evaluate(() => window.dispatchEvent(new Event('pageshow')));
-
-    await page.waitForFunction(() => window.__eventSources.length === 2);
-    expect(await page.evaluate(() => ({
-      firstClosed: window.__eventSources[0].closed,
-      secondUrl: window.__eventSources[1].url,
-    }))).toEqual({
-      firstClosed: true,
-      secondUrl: '/chat/80/events',
+    await page.evaluate(() => {
+      window.__previousEventSource = window.__eventSources.at(-1);
+      window.dispatchEvent(new Event('pageshow'));
     });
+
+    await expect.poll(() => page.evaluate(() => {
+      const current = window.__eventSources.at(-1);
+      return window.__previousEventSource.closed && current !== window.__previousEventSource && current.url;
+    })).toBe('/chat/80/events');
   });
 
   test('refresh recovery streams pending status from event replay', async ({ page }) => {
@@ -4976,4 +5014,211 @@ test('cancelling during the auth.start round-trip cancels the spawned session, n
   // (no resurrection onto the disposed terminal).
   expect((await cancellation).method()).toBe('POST');
   await expect(page.locator('#auth-panel')).not.toHaveClass(/open/);
+});
+
+test('first prompt waits for code roots to be saved, then later prompts send directly', async ({ page }) => {
+  await mockBackend(page);
+  let roots = [];
+  await page.route('**/topics/project/memory', route => route.fulfill({ json: {
+    topic: 'project',
+    exists: roots.length > 0,
+    squid: { code_roots: roots, code_roots_missing: roots.length === 0 },
+  } }));
+  let finishSave;
+  let saveReceived;
+  const saving = new Promise(resolve => { saveReceived = resolve; });
+  await page.route('**/topics/project/memory/squid/code-roots', route => {
+    roots = route.request().postDataJSON().code_roots;
+    return new Promise(resolve => {
+      finishSave = () => resolve(route.fulfill({ json: {
+        topic: 'project', exists: true, squid: { code_roots: roots, code_roots_missing: false },
+      } }));
+      saveReceived();
+    });
+  });
+  await page.route('**/topics/other/memory', route => route.fulfill({ json: {
+    topic: 'other', exists: true, squid: { code_roots_skipped: true },
+  } }));
+  const submitted = [];
+  await page.route('**/chat', route => {
+    const { topic, message } = route.request().postDataJSON();
+    submitted.push([topic, message]);
+    return route.fulfill({ headers: SSE_HEADERS, body: sse(META, DONE) });
+  });
+  await page.goto('/');
+  await page.evaluate(() => reloadHistory({ topic: 'unrelated' }));
+  await sendMsg(page, '#project Edit the README');
+  const setup = page.getByRole('form', { name: 'Code roots for #project' });
+  await expect(page.locator('#messages').getByRole('form', { name: 'Code roots for #project' })).toBeVisible();
+  await expect(setup).toContainText('Edit the README');
+  await expect(page.locator('#input')).toHaveValue('Edit the README');
+  expect(submitted).toEqual([]);
+
+  await page.evaluate(() => reloadHistory({ topic: 'elsewhere' }));
+  await expect(setup).toBeHidden();
+  await page.evaluate(() => reloadHistory({ topic: 'unrelated' }));
+  await expect(setup).toBeVisible();
+
+  await setup.getByRole('button', { name: 'Cancel' }).click();
+  await expect(setup).toBeHidden();
+  await expect(page.locator('#topic-chip')).toContainText('#project');
+  await expect(page.locator('#input')).toHaveValue('Edit the README');
+  expect(submitted).toEqual([]);
+
+  await page.locator('#input').press('Enter');
+  await setup.getByLabel('Local folder paths, separated by commas').fill('~/Work/project');
+  await setup.getByRole('button', { name: 'Save and send' }).click();
+  await saving;
+  await page.locator('#topic-chip').click();
+  await sendMsg(page, '#other Reply meanwhile');
+  await expect.poll(() => submitted).toEqual([['other', 'Reply meanwhile']]);
+  await expect(setup).toBeVisible();
+  await page.fill('#input', 'Other draft');
+  expect(roots).toEqual(['~/Work/project']);
+  finishSave();
+
+  await expect.poll(() => submitted).toEqual([['other', 'Reply meanwhile'], ['project', 'Edit the README']]);
+  await expect(page.locator('#topic-chip')).toContainText('#other');
+  await expect(page.locator('#input')).toHaveValue('Other draft');
+  await page.locator('#topic-chip').click();
+  await sendMsg(page, '#project Update the docs');
+  await expect.poll(() => submitted.at(-1)).toEqual(['project', 'Update the docs']);
+  await expect(setup).toBeHidden();
+});
+
+test('skipping code roots saves the decision before submitting the first prompt', async ({ page }) => {
+  await mockBackend(page);
+  const requests = [];
+  await page.route('**/topics/notes/memory', route => route.fulfill({ json: {
+    topic: 'notes', exists: false, squid: { code_roots_missing: true },
+  } }));
+  await page.route('**/topics/notes/memory/squid/code-roots', route => {
+    requests.push(route.request().postDataJSON());
+    return route.fulfill({ json: { topic: 'notes', exists: true, squid: { code_roots_skipped: true } } });
+  });
+  await page.route('**/chat', route => {
+    requests.push(route.request().postDataJSON().message);
+    return route.fulfill({ headers: SSE_HEADERS, body: sse(META, DONE) });
+  });
+  await page.goto('/');
+  await sendMsg(page, '#notes Draft a note');
+  const setup = page.getByRole('form', { name: 'Code roots for #notes' });
+  await setup.getByRole('button', { name: 'Not a code project' }).click();
+  await expect.poll(() => requests).toEqual([{ code_roots_skipped: true }, 'Draft a note']);
+  await expect(setup).toBeHidden();
+});
+
+test('a stale first-prompt memory lookup honors code roots saved while it was pending', async ({ page }) => {
+  await mockBackend(page);
+  const missing = { topic: 'project', exists: false, squid: { code_roots_missing: true } };
+  const saved = {
+    topic: 'project', exists: true, content: 'squid:\n  code_roots: [~/Work/project]',
+    squid: { code_roots: ['~/Work/project'], code_roots_missing: false },
+  };
+  let releaseLookup;
+  const lookupGate = new Promise(resolve => { releaseLookup = resolve; });
+  let lookupStarted;
+  const lookupPending = new Promise(resolve => { lookupStarted = resolve; });
+  let holdLookup = false;
+  let memory = missing;
+  await page.route('**/topics/project/memory', async route => {
+    if (route.request().method() === 'PUT') {
+      memory = saved;
+      await route.fulfill({ json: saved });
+      return;
+    }
+    const snapshot = memory;
+    if (holdLookup) {
+      holdLookup = false;
+      lookupStarted();
+      await lookupGate;
+    }
+    await route.fulfill({ json: snapshot });
+  });
+  await page.route('**/topics/project/memory/squid/seed', route => route.fulfill({ json: memory }));
+  const chat = holdChat(page);
+
+  await page.goto('/');
+  await page.fill('#input', '#project ');
+  await expect.poll(() => page.evaluate(() => _knownMemoryMeta('project')?.squid?.code_roots_missing)).toBe(true);
+  holdLookup = true;
+  await sendMsg(page, 'Edit the README');
+  await lookupPending;
+
+  await page.click('#pin-btn');
+  await page.locator('[data-memory-add]').click();
+  await page.fill('#memory-editor', saved.content);
+  await page.click('#memory-save');
+  await expect(page.locator('#memory-save')).toHaveText('Saved');
+  await page.click('#memory-modal-close');
+  releaseLookup();
+
+  await chat.intercepted;
+  await chat.fulfill(sse(META, DONE));
+  await expect(page.locator(RESPONSE)).toBeVisible();
+  await expect(page.getByRole('form', { name: 'Code roots for #project' })).toHaveCount(0);
+});
+
+test('a stalled code-root lookup does not hold the first prompt indefinitely', async ({ page }) => {
+  await mockBackend(page);
+  let stallLookup = false;
+  let didStall = false;
+  await page.route('**/topics/project/memory', route => {
+    if (stallLookup && !didStall) {
+      didStall = true;
+      // Leave this request pending until the browser aborts it.
+      return;
+    }
+    return route.fulfill({ json: { topic: 'project', exists: false, squid: { code_roots_missing: true } } });
+  });
+  await page.route('**/chat', route => route.fulfill({
+    headers: SSE_HEADERS,
+    body: sse(META, { data: 'Prompt received' }, DONE),
+  }));
+
+  await page.goto('/');
+  await page.fill('#input', '#project ');
+  await expect.poll(() => page.evaluate(() => _knownMemoryMeta('project')?.squid?.code_roots_missing)).toBe(true);
+  stallLookup = true;
+  await sendMsg(page, 'Check the README');
+  await expect(page.locator(RESPONSE)).toContainText('Prompt received', { timeout: 15_000 });
+  expect(didStall).toBe(true);
+  await expect(page.getByRole('form', { name: 'Code roots for #project' })).toHaveCount(0);
+});
+
+test('broadcast code-root lookups overlap while setup forms stay in route order', async ({ page }) => {
+  await mockBackend(page);
+  let releaseFirst;
+  const firstGate = new Promise(resolve => { releaseFirst = resolve; });
+  const requests = [];
+  let submitting = false;
+  await page.route(/\/topics\/(first|second)\/memory$/, async route => {
+    const topic = new URL(route.request().url()).pathname.split('/')[2];
+    if (submitting) {
+      requests.push(topic);
+      if (topic === 'first') await firstGate;
+    }
+    await route.fulfill({ json: { topic, squid: { code_roots_missing: true } } });
+  });
+  await page.route('**/topics/*/memory/squid/code-roots', route => {
+    const topic = new URL(route.request().url()).pathname.split('/')[2];
+    return route.fulfill({ json: { topic, squid: { code_roots_skipped: true } } });
+  });
+
+  await page.goto('/');
+  await page.fill('#input', '#first@claude,#second@codex Review these');
+  await expect.poll(() => page.evaluate(() => ['first', 'second'].every(
+    topic => _knownMemoryMeta(topic)?.squid?.code_roots_missing,
+  ))).toBe(true);
+  submitting = true;
+  await page.locator('#input').press('Enter');
+  await expect.poll(() => [...new Set(requests)].sort()).toEqual(['first', 'second']);
+  const second = page.getByRole('form', { name: 'Code roots for #second' });
+  await expect(second).toHaveCount(0);
+  releaseFirst();
+  const first = page.getByRole('form', { name: 'Code roots for #first' });
+  await first.getByRole('button', { name: 'Not a code project' }).click();
+  await expect(second).toBeVisible();
+  await second.getByRole('button', { name: 'Cancel' }).click();
+  await expect(page.locator('#input')).toHaveValue('Review these');
 });

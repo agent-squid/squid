@@ -1,5 +1,7 @@
 const { test, expect } = require('@playwright/test');
 
+test.use({ serviceWorkers: 'block' });
+
 async function mockApp(page) {
   await page.route('**/health', r => r.fulfill({ json: { status: 'ok', backends: {} } }));
   await page.route('**/config/agents', r => r.fulfill({ json: [] }));
@@ -355,7 +357,9 @@ test('Files menu reports when opened against static UI without Squid API', async
   await page.getByRole('button', { name: 'Files' }).click();
 
   await expect(page.locator('#file-modal-box')).toBeVisible();
-  await expect(page.locator('#file-modal-body')).toContainText('Squid server API not available');
+  const error = page.locator('#file-modal-body .load-error');
+  await expect(error).toBeVisible();
+  await expect(error).toContainText('Squid server API not available');
   await expect(page.locator('#file-modal-body')).not.toContainText('/tmp/squid');
 });
 
@@ -421,6 +425,276 @@ test('yaml example files open inline from the browser instead of downloading', a
   await expect(page.locator('#file-modal-breadcrumb')).toContainText('squid.yaml.example');
   await expect(page.locator('#file-modal-body')).toContainText('server:');
   expect(await downloadPromise).toBe(false);
+});
+
+test('invalid DOCX files show an explicit download in the file view', async ({ page }) => {
+  await mockApp(page);
+  await page.route('**/config/localfile-roots**', r => r.fulfill({
+    json: { roots: ['/tmp/work'] },
+  }));
+  await page.route(url => url.pathname === '/localfile', route => {
+    const path = new URL(route.request().url()).searchParams.get('path');
+    if (path === '/tmp/work') {
+      return route.fulfill({
+        json: {
+          type: 'directory',
+          path,
+          entries: [{ name: 'report.docx', path: '/tmp/work/report.docx', is_dir: false }],
+        },
+      });
+    }
+    return route.fulfill({
+      contentType: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+      body: 'docx fixture',
+    });
+  });
+
+  await page.goto('/');
+  await page.getByRole('button', { name: 'Files' }).click();
+  await page.getByRole('link', { name: '/tmp/work' }).click();
+  const downloads = [];
+  const popups = [];
+  page.on('download', download => downloads.push(download));
+  page.on('popup', popup => popups.push(popup));
+  await page.getByRole('link', { name: 'report.docx' }).click();
+
+  await expect(page.locator('#file-modal-breadcrumb')).toContainText('report.docx');
+  await expect(page.locator('#file-modal-body')).toContainText('This DOCX document could not be previewed.');
+  expect(downloads).toHaveLength(0);
+  expect(popups).toHaveLength(0);
+  const download = page.getByRole('link', { name: 'Download', exact: true });
+  await expect(download).toHaveAttribute('download', 'report.docx');
+  await expect(download).toHaveAttribute('href', /^\/localfile\?path=%2Ftmp%2Fwork%2Freport\.docx&/);
+});
+
+test('DOCX files show a text preview and download the original on request', async ({ page }) => {
+  await mockApp(page);
+  const document = require('node:fs').readFileSync(require.resolve('../fixtures/preview.docx'));
+  await page.route('**/config/localfile-roots**', r => r.fulfill({
+    json: { roots: ['/tmp/work'] },
+  }));
+  await page.route(url => url.pathname === '/localfile', route => {
+    const path = new URL(route.request().url()).searchParams.get('path');
+    if (path === '/tmp/work') {
+      return route.fulfill({
+        json: {
+          type: 'directory',
+          path,
+          entries: [{ name: 'report.docx', path: '/tmp/work/report.docx', is_dir: false }],
+        },
+      });
+    }
+    return route.fulfill({
+      contentType: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+      body: document,
+    });
+  });
+
+  await page.goto('/');
+  await page.getByRole('button', { name: 'Files' }).click();
+  await page.getByRole('link', { name: '/tmp/work' }).click();
+  await page.getByRole('link', { name: 'report.docx' }).click();
+
+  const preview = page.locator('#file-modal-body .fv-docx-text');
+  await expect(preview).toHaveText('Quarterly report <b>draft</b>');
+  await expect(preview.locator('b')).toHaveCount(0);
+  await expect(page.locator('#file-modal-breadcrumb')).toContainText('report.docx');
+  const downloadEvent = page.waitForEvent('download');
+  await page.getByRole('link', { name: 'Download', exact: true }).click();
+  expect((await downloadEvent).suggestedFilename()).toBe('report.docx');
+});
+
+test('navigating to a DOCX cancels the previous file’s pending edit history', async ({ page }) => {
+  await mockApp(page);
+  const document = require('node:fs').readFileSync(require.resolve('../fixtures/preview.docx'));
+  await page.route('**/config/localfile-roots**', route => route.fulfill({ json: { roots: ['/tmp/work'] } }));
+  let releaseHistory;
+  const historyResponse = new Promise(resolve => { releaseHistory = resolve; });
+  await page.route(url => url.pathname === '/localfile/history', async route => {
+    await historyResponse;
+    await route.fulfill({ json: { history: [] } }).catch(() => {});
+  });
+  await page.route(url => url.pathname === '/localfile', route => {
+    const path = new URL(route.request().url()).searchParams.get('path');
+    if (path === '/tmp/work') {
+      return route.fulfill({ json: {
+        type: 'directory', path,
+        entries: ['notes.txt', 'report.docx'].map(name => ({ name, path: `/tmp/work/${name}`, is_dir: false })),
+      } });
+    }
+    if (path.endsWith('.txt')) return route.fulfill({ contentType: 'text/plain', body: 'Notes' });
+    return route.fulfill({
+      contentType: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+      body: document,
+    });
+  });
+
+  await page.goto('/');
+  await page.getByRole('button', { name: 'Files' }).click();
+  await page.getByRole('link', { name: '/tmp/work' }).click();
+  await page.getByRole('link', { name: 'notes.txt' }).click();
+  const historyStarted = page.waitForRequest(url => url.url().includes('/localfile/history?'));
+  await page.getByRole('button', { name: 'Edit history' }).click();
+  const historyRequest = await historyStarted;
+  const historyCancelled = page.waitForEvent('requestfailed', request => request === historyRequest);
+  try {
+    await page.locator('#file-modal-breadcrumb').getByRole('link', { name: 'work' }).click();
+    await page.getByRole('link', { name: 'report.docx' }).click();
+    await historyCancelled;
+    await expect(page.locator('.fv-docx-text')).toHaveText('Quarterly report <b>draft</b>');
+  } finally {
+    releaseHistory();
+  }
+});
+
+test('DOCX archives over the expanded preview limit offer a download', async ({ page }) => {
+  await mockApp(page);
+  const document = require('node:fs').readFileSync(require.resolve('../fixtures/preview.docx'));
+  const centralEntry = document.indexOf(Buffer.from([0x50, 0x4b, 0x01, 0x02]));
+  document.writeUInt32LE(33 * 1024 * 1024, centralEntry + 24);
+  await page.route(url => url.pathname === '/localfile', route => route.fulfill({
+    contentType: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+    body: document,
+  }));
+  await page.goto('/');
+  await page.evaluate(() => window.openFileViewer('/tmp/report.docx'));
+  await expect(page.locator('#file-modal-body')).toContainText('This document is too large to preview.');
+  await expect(page.getByRole('link', { name: 'Download', exact: true })).toHaveAttribute('download', 'report.docx');
+});
+
+test('DOCX extraction rejects an entry with an incorrect expanded size', async ({ page }) => {
+  await mockApp(page);
+  const document = require('node:fs').readFileSync(require.resolve('../fixtures/preview.docx'));
+  const centralEntry = document.indexOf(Buffer.from([0x50, 0x4b, 0x01, 0x02]));
+  document.writeUInt32LE(1, centralEntry + 24);
+  await page.route(url => url.pathname === '/localfile', route => route.fulfill({
+    contentType: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+    body: document,
+  }));
+  await page.goto('/');
+  await page.evaluate(() => window.openFileViewer('/tmp/report.docx'));
+  await expect(page.locator('#file-modal-body')).toContainText('This DOCX document could not be previewed.');
+  await expect(page.getByRole('link', { name: 'Download', exact: true })).toHaveAttribute('download', 'report.docx');
+});
+
+for (const exit of ['modal close', 'view change']) {
+  test(`leaving a DOCX preview via ${exit} stops the worker`, async ({ page }) => {
+    await mockApp(page);
+    await page.route(url => url.pathname === '/localfile', route => route.fulfill({
+      contentType: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+      body: 'worker fixture',
+    }));
+    await page.goto('/');
+    await page.evaluate(exit => {
+      window.Worker = class extends Worker {
+        postMessage() { window.docxWorkerStarted = true; }
+        terminate() {
+          window.docxWorkerStopped = true;
+          super.terminate();
+        }
+      };
+      if (exit === 'modal close') {
+        window.openFileViewer('/tmp/report.docx');
+      } else {
+        localStorage.setItem('squid_fv_last_path_browser', '/tmp/report.docx');
+        switchView('files');
+      }
+    }, exit);
+    await page.waitForFunction(() => window.docxWorkerStarted);
+    if (exit === 'modal close') {
+      await page.locator('#file-modal-close').click();
+      await expect(page.locator('#file-modal')).toHaveCount(0);
+    } else {
+      await page.evaluate(() => switchView('chat'));
+      await expect(page.locator('#view-chat')).toHaveClass(/active/);
+    }
+    await page.waitForFunction(() => window.docxWorkerStopped);
+  });
+}
+
+test('oversized DOCX streams are cancelled without a content length', async ({ page }) => {
+  await mockApp(page);
+  await page.goto('/');
+  await page.evaluate(() => {
+    const originalFetch = window.fetch;
+    window.fetch = (url, options) => {
+      if (!String(url).startsWith('/localfile?')) return originalFetch(url, options);
+      const chunk = new Uint8Array(1024 * 1024);
+      const stream = new ReadableStream({
+        pull(controller) { controller.enqueue(chunk); },
+        cancel() { window.docxStreamCancelled = true; },
+      });
+      return Promise.resolve(new Response(stream, {
+        headers: { 'content-type': 'application/vnd.openxmlformats-officedocument.wordprocessingml.document' },
+      }));
+    };
+    window.openFileViewer('/tmp/report.docx');
+  });
+  await expect(page.locator('#file-modal-body')).toContainText('This document is too large to preview.');
+  await expect(page.getByRole('link', { name: 'Download', exact: true })).toBeVisible();
+  await page.waitForFunction(() => window.docxStreamCancelled);
+});
+
+test('oversized text opens in a new tab when requested', async ({ page }) => {
+  await mockApp(page);
+  await page.context().route(url => url.pathname === '/localfile', route => route.fulfill({
+    contentType: 'text/plain',
+    body: 'x'.repeat(2 * 1024 * 1024 + 1),
+  }));
+  await page.goto('/');
+  await page.evaluate(() => window.openFileViewer('/tmp/large.txt'));
+  const popupEvent = page.waitForEvent('popup');
+  await page.getByRole('link', { name: 'Open in new tab' }).click();
+  const popup = await popupEvent;
+  await expect(popup).toHaveURL(/\/localfile\?path=%2Ftmp%2Flarge\.txt&/);
+  expect(await popup.locator('body').evaluate(body => body.textContent.length)).toBe(2 * 1024 * 1024 + 1);
+  await expect(page.locator('#file-modal-body')).toContainText('too large to preview inline');
+});
+
+test('video files show inline controls and allow download after playback fails', async ({ page }) => {
+  await mockApp(page);
+  await page.route('**/config/localfile-roots**', r => r.fulfill({
+    json: { roots: ['/tmp/work'] },
+  }));
+  let finishVideoRequest;
+  const videoResponse = new Promise(resolve => { finishVideoRequest = resolve; });
+  await page.route(url => url.pathname === '/localfile', async route => {
+    const request = route.request();
+    const path = new URL(request.url()).searchParams.get('path');
+    if (path === '/tmp/work') {
+      return route.fulfill({
+        json: {
+          type: 'directory',
+          path,
+          entries: [{ name: 'clip.mp4', path: '/tmp/work/clip.mp4', is_dir: false }],
+        },
+      });
+    }
+    if (request.resourceType() === 'media') await videoResponse;
+    return route.fulfill({ contentType: 'video/mp4', body: 'invalid video fixture' });
+  });
+
+  await page.goto('/');
+  await page.getByRole('button', { name: 'Files' }).click();
+  await page.getByRole('link', { name: '/tmp/work' }).click();
+  const downloads = [];
+  page.on('download', download => downloads.push(download));
+  await page.getByRole('link', { name: 'clip.mp4' }).click();
+
+  const video = page.locator('#file-modal-body video');
+  try {
+    await expect(video).toBeVisible();
+    await expect(video).toHaveJSProperty('controls', true);
+    await expect(video).toHaveJSProperty('autoplay', false);
+  } finally {
+    finishVideoRequest();
+  }
+  await expect(page.locator('#file-modal-body')).toContainText('This video can’t be played in your browser.');
+  await expect(page.locator('#file-modal-breadcrumb')).toContainText('clip.mp4');
+  expect(downloads).toHaveLength(0);
+  const downloadEvent = page.waitForEvent('download');
+  await page.getByRole('link', { name: 'Download', exact: true }).click();
+  expect((await downloadEvent).suggestedFilename()).toBe('clip.mp4');
 });
 
 test('md file shows preview button and renders preview inline', async ({ page }) => {
@@ -734,7 +1008,9 @@ test('file editor keeps controls at top, highlights generic suffix files, discar
   await expect(page.locator('.fv-edit-toolbar')).toBeVisible();
   expect(await page.evaluate(() => {
     const box = document.querySelector('#file-modal-box');
-    return Array.from(box.children).map(el => el.id || el.className).slice(0, 3);
+    return Array.from(box.children)
+      .filter(el => getComputedStyle(el).display !== 'none')
+      .map(el => el.id || el.className).slice(0, 3);
   })).toEqual(['file-modal-header', 'fv-edit-toolbar', 'file-modal-body']);
   expect(await page.evaluate(() => {
     const actions = document.querySelector('.fv-header-actions');
@@ -747,7 +1023,7 @@ test('file editor keeps controls at top, highlights generic suffix files, discar
       .map(el => el.getAttribute('aria-label') || el.title || el.id)
       .slice(-4)
   )).toEqual(['Discard changes', 'Save', 'Copy path', 'Close']);
-  await expect(page.getByLabel('Find in editor')).toBeVisible();
+  await expect(page.getByLabel('Find in file')).toBeVisible();
   await expect(page.getByLabel('Line number')).toBeVisible();
   await page.setViewportSize({ width: 390, height: 720 });
   expect(await page.evaluate(() => {
@@ -763,7 +1039,7 @@ test('file editor keeps controls at top, highlights generic suffix files, discar
   await expect(page.getByRole('button', { name: 'Save' })).toBeDisabled();
   await page.locator('.cm-editor textarea').fill('server:\n  port: 9000\n');
   await expect(page.getByRole('button', { name: 'Save' })).toBeEnabled();
-  await page.getByLabel('Find in editor').fill('port');
+  await page.getByLabel('Find in file').fill('port');
   await page.getByRole('button', { name: 'Next match' }).click();
   await expect(page.locator('.fv-edit-toolbar > .fv-edit-tools')).toBeVisible();
   await expect(page.locator('.fv-edit-find-popover')).toBeHidden();

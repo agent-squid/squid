@@ -80,8 +80,11 @@ context.
   snapshots and post-run diff generation.
 - If `squid.code_roots_skipped: true` is present without valid roots, Squid
   disables topic-level code diff tracking for that turn.
-- If neither value is present, Squid asks the user once for paths or an explicit
-  skip decision, then writes only the necessary frontmatter.
+- If neither value is present, Squid holds the first prompt in an inline setup
+  card while the chat and other topics stay usable. Saving paths or explicitly
+  skipping setup sends the held prompt to its original topic. Cancel leaves
+  any current composer draft intact. Later prompts submit without waiting for
+  setup. Dotted subtopics share this decision with their parent topic.
 
 Git-generated diffs are authoritative when they exist. If Squid does not have a
 `GitDiff` for a turn because code roots were skipped, missing, invalid, or Git

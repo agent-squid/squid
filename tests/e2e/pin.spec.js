@@ -91,6 +91,14 @@ test('pin button on bubble adds item to pin panel', async ({ page }) => {
   await expect(page.locator('.pin-item')).toHaveCount(1);
   await expect(page.locator('.pin-item-preview')).toContainText('Hello from agent');
 
+  const checkbox = page.locator('[data-pin-select]');
+  await checkbox.uncheck();
+  await expect(bubble).not.toHaveClass(/pinned-sel/);
+  await expect(bubble.locator('.msg-pin-btn')).toHaveClass(/pinned/);
+  await expect(bubble.locator('.msg-pin-btn')).toHaveCSS('color', 'rgb(85, 85, 85)');
+  await checkbox.check();
+  await expect(bubble).toHaveClass(/pinned-sel/);
+
   await page.locator('.pin-item-remove').click();
   await expect(page.locator('.pin-item')).toHaveCount(0);
   await expect(bubble).not.toHaveClass(/pinned-sel/);
@@ -165,6 +173,11 @@ test('pinned item from current session shows in-session skip', async ({ page }) 
   await expect(page.locator('#pin-panel.open')).toBeVisible();
   await expect(page.locator('.pin-item-status')).toHaveText('In session');
   await expect(page.locator('.pin-item-status')).not.toContainText('claude');
+  await expect(bubble).not.toHaveClass(/pinned-sel/);
+  const pin = bubble.locator('.msg-pin-btn');
+  await expect(pin).toHaveClass(/pinned/);
+  await expect(pin).toHaveClass(/in-session/);
+  await expect(pin).not.toHaveCSS('color', 'rgb(85, 85, 85)');
   await expect(page.locator('#pin-count')).toHaveText('');
 });
 
@@ -258,7 +271,7 @@ test('session send clears the will-inject pin badge once context is delivered', 
   await expect(page.locator('.pin-item-status')).toHaveText('In session');
 });
 
-test('session send turns attached file badge gray once delivered', async ({ page }) => {
+test('attached files lock in the receiving session and stay selectable elsewhere', async ({ page }) => {
   await mockBackend(page, { topic: 'squid', agent: 'claude' });
   await page.route('**/topics/squid/memory', r => r.fulfill({
     json: {
@@ -266,8 +279,10 @@ test('session send turns attached file badge gray once delivered', async ({ page
       squid: { code_roots: [], code_roots_skipped: true, code_roots_missing: false },
     },
   }));
+  const path = '/Users/haebin/Work/squid/pyproject.toml';
+  let persistedPaths = [];
   await page.route('**/topics/squid/session?agent=claude', r => r.fulfill({
-    json: { session_id: 'test-sess-abc', cwd: null },
+    json: { session_id: 'test-sess-abc', cwd: null, attached_paths: persistedPaths },
   }));
 
   const sentBodies = [];
@@ -280,7 +295,7 @@ test('session send turns attached file badge gray once delivered', async ({ page
   });
 
   await page.goto('/');
-  await seedAttachedFile(page, '/Users/haebin/Work/squid/pyproject.toml');
+  await seedAttachedFile(page, path);
 
   await page.fill('#input', '#squid@claude hello');
   await page.click('#pin-btn');
@@ -293,18 +308,41 @@ test('session send turns attached file badge gray once delivered', async ({ page
   await page.keyboard.press('Enter');
   await expect(page.locator('.msg.assistant:not(.msg-thinking)')).toBeVisible();
   expect(sentBodies[0].message).toBe('hello');
-  expect(sentBodies[0].attached_paths).toEqual(['/Users/haebin/Work/squid/pyproject.toml']);
+  expect(sentBodies[0].attached_paths).toEqual([path]);
 
-  await expect(page.locator('#pin-count')).toHaveText('1');
-  await expect(page.locator('#pin-btn')).not.toHaveClass(/(^|\s)has-context(\s|$)/);
+  await expect(page.locator('#pin-count')).toHaveText('');
   await page.click('#pin-btn');
-  await expect(page.locator('.pin-item-status')).toHaveText('Used');
+  const status = page.locator('.pin-item-status');
+  const checkbox = page.locator('[data-file-select]');
+  await expect(status).toHaveText('In session');
+  await expect(checkbox).toBeChecked();
+  await expect(checkbox).toBeDisabled();
   await page.click('#pin-btn');
 
+  await page.evaluate(() => setTopicChip('squid', 'codex'));
+  await page.click('#pin-btn');
+  await expect(status).toHaveText('Used');
+  await expect(checkbox).toBeEnabled();
+  await expect(checkbox).not.toBeChecked();
+  await checkbox.check();
+  await checkbox.uncheck();
+  await expect(status).toHaveText('Used');
+  await checkbox.check();
+  await page.click('#pin-btn');
+
+  await page.evaluate(() => setTopicChip('squid', 'claude'));
   await page.fill('#input', '#squid@claude again');
   await page.keyboard.press('Enter');
   await expect.poll(() => sentBodies[1]?.message).toBe('#squid@claude again');
   expect(sentBodies[1].attached_paths).toBeUndefined();
+
+  persistedPaths = [path];
+  await page.evaluate(() => localStorage.removeItem('attachedFilesInSession'));
+  await page.reload();
+  await page.fill('#input', '#squid@claude after reload');
+  await page.click('#pin-btn');
+  await expect(status).toHaveText('In session');
+  await expect(checkbox).toBeDisabled();
 });
 
 test('native shell sends literal command with selected context paths', async ({ page }) => {
@@ -542,10 +580,15 @@ test('session send marks memory and pinned context as sending while request is p
     body: sse(META, STATS),
   }));
 
+  await page.route('**/history**', r => r.fulfill({ json: {
+    items: [{ id: 77, topic: 'other', agent: 'codex', status: 'done', content: 'cross-topic context' }],
+    has_more: false,
+  } }));
   await page.goto('/');
-  await seedPin(page, { id: 77, topic: 'other', agent: 'codex', content: 'cross-topic context' });
-
+  const pinnedReply = page.locator('.msg.assistant[data-msg-id="77"]');
+  await expect(pinnedReply).toBeVisible();
   await page.fill('#input', '#squid@claude hello');
+  await pinnedReply.locator('.msg-pin-btn').click();
   await page.click('#pin-btn');
   await expect(page.locator('#pin-count')).toHaveText('2');
   await expect(page.locator('#pin-btn')).toHaveClass(/(^|\s)has-context(\s|$)/);
@@ -560,6 +603,7 @@ test('session send marks memory and pinned context as sending while request is p
   await page.click('#pin-btn');
   await expect(page.locator('.memory-item-status')).toHaveText('Sending');
   await expect(page.locator('.pin-item-status')).toHaveText('Sending');
+  await expect(pinnedReply).toHaveClass(/pinned-sel/);
 });
 
 test('status polling completion clears sending context badge', async ({ page }) => {
@@ -1201,7 +1245,7 @@ test('topic memory editor saves and refreshes preview', async ({ page }) => {
   await expect(page.locator('.memory-item-preview')).toContainText('Prefer transparent context.');
 });
 
-test('dotted subtopic memory save refreshes root memory cache state', async ({ page }) => {
+test('dotted subtopic memory save refreshes memory state across its topic tree', async ({ page }) => {
   await mockBackend(page, { topic: 'squid.experiment', agent: 'claude' });
   await page.route('**/topics/squid.experiment/memory', async route => {
     if (route.request().method() === 'PUT') {
@@ -1236,8 +1280,10 @@ test('dotted subtopic memory save refreshes root memory cache state', async ({ p
       revision: 'rev-old',
       loading: false,
     };
-    _memorySelectionOverrides['squid@claude:session'] = false;
-    _sessionLookupCache['squid@claude'] = { session_id: 'sid-old', memory_revision: 'rev-old', loading: false };
+    for (const topic of ['squid', 'squid.sibling', 'squid_other']) {
+      _memorySelectionOverrides[`${topic}@claude:session`] = false;
+      _sessionLookupCache[`${topic}@claude`] = { session_id: 'sid-old', memory_revision: 'rev-old', loading: false };
+    }
     _editingMemoryTopic = 'squid.experiment';
     document.getElementById('memory-editor').value = 'Updated from sub-topic.';
 
@@ -1245,17 +1291,17 @@ test('dotted subtopic memory save refreshes root memory cache state', async ({ p
 
     return {
       rootContent: _memoryCache.squid?.content,
-      subtopicContent: _memoryCache['squid.experiment']?.content,
-      rootOverrideExists: Object.prototype.hasOwnProperty.call(_memorySelectionOverrides, 'squid@claude:session'),
-      rootSessionCacheExists: Object.prototype.hasOwnProperty.call(_sessionLookupCache, 'squid@claude'),
+      subtopicContent: _knownMemoryMeta('squid.experiment')?.content,
+      remainingOverrides: Object.keys(_memorySelectionOverrides),
+      remainingSessionLookups: Object.keys(_sessionLookupCache),
     };
   });
 
   expect(state).toEqual({
     rootContent: 'Updated from sub-topic.',
     subtopicContent: 'Updated from sub-topic.',
-    rootOverrideExists: false,
-    rootSessionCacheExists: false,
+    remainingOverrides: ['squid_other@claude:session'],
+    remainingSessionLookups: ['squid@claude', 'squid.sibling@claude', 'squid_other@claude'],
   });
 });
 
