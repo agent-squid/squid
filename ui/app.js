@@ -2075,9 +2075,7 @@ chipStashBtn.addEventListener('click', async e => {
   const parsed = parseInput(text);
   const message = parsed.message.trim();
   if (!message) {
-    _acRender(promptHistoryAutocompleteItems(matchingPromptHistory('', Infinity)), 'Recent Prompts');
-    acSel = -1;
-    _acHighlight();
+    renderPromptStash();
     input.focus();
     return;
   }
@@ -2087,9 +2085,7 @@ chipStashBtn.addEventListener('click', async e => {
   input.value = '';
   saveComposerDraft();
   resizeComposer();
-  _acRender(promptHistoryAutocompleteItems(matchingPromptHistory('', Infinity)), 'Recent Prompts');
-  acSel = -1;
-  _acHighlight();
+  renderPromptStash();
   input.focus();
 });
 
@@ -3798,7 +3794,34 @@ function matchingPromptHistory(value, limit = 8) {
     .map(item => item.entry);
 }
 
+const FAVORITE_PROMPTS_KEY = 'squid_favorite_prompts';
+
+function getFavoritePrompts() {
+  const favorites = readHistoryStorage(FAVORITE_PROMPTS_KEY, []);
+  return Array.isArray(favorites) ? favorites.filter(entry => typeof entry === 'string' && entry.trim()) : [];
+}
+
+function renderPromptStash(tab = null, { query = null, scrollTop } = {}) {
+  const favorites = getFavoritePrompts();
+  const prefix = query?.trimStart().toLowerCase() || '';
+  const matchingFavorites = favorites.filter(entry =>
+    !prefix || (splitPromptHistoryEntry(entry).prompt || entry).toLowerCase().startsWith(prefix));
+  const recentEntries = matchingPromptHistory(query || '', query === null ? Infinity : 8);
+  if (prefix && !recentEntries.length && !matchingFavorites.length) {
+    hideAutocomplete();
+    return;
+  }
+  tab ??= prefix && !recentEntries.length ? 'favorites' : 'recent';
+  const entries = tab === 'favorites' ? matchingFavorites : recentEntries;
+  const items = promptHistoryAutocompleteItems(entries);
+  const selection = items.length && query !== null ? 0 : -1;
+  _acRender(items, 'Prompt Stash', selection, tab, query);
+  const list = acEl.querySelector('.ac-list');
+  list.scrollTop = scrollTop ?? list.scrollHeight;
+}
+
 function promptHistoryAutocompleteItems(entries) {
+  const favoriteKeys = new Set(getFavoritePrompts().map(promptHistoryDedupKey));
   return entries.map(ph => {
     const { route, prompt } = splitPromptHistoryEntry(ph);
     const promptText = prompt || ph;
@@ -3812,6 +3835,7 @@ function promptHistoryAutocompleteItems(entries) {
       insert: parseLoopRoute(route) ? ph : promptText,
       trail: false,
       deletePromptEntry: ph,
+      favorite: favoriteKeys.has(promptHistoryDedupKey(ph)),
       ...(routeHtml ? {
         routeHtml,
         routeSwitchLabel: `Use prompt and switch to ${displayRouteKey}`,
@@ -5335,7 +5359,12 @@ function closeEscSurfaces() {
   // Floating popup
   if (procStatusPopup?.classList.contains('open')) { procStatusPopup.classList.remove('open'); return true; }
   // Search overlay
-  if (acOpen) { hideAutocomplete(); return true; }
+  if (acOpen) {
+    const restoreComposerFocus = acEl.contains(document.activeElement);
+    hideAutocomplete();
+    if (restoreComposerFocus) input.focus();
+    return true;
+  }
   if (searchPanelOpen) { closeHistoryPanel(); input.focus(); return true; }
   // Inline panels (below search, above composer)
   if (pinPanel.classList.contains('open')) { closePinPanel({ restoreFocus: true }); return true; }
@@ -5369,6 +5398,7 @@ input.addEventListener('keydown', (e) => {
       _acPreview();
       return;
     }
+    if (!acItems.length && (e.key === 'ArrowDown' || e.key === 'ArrowUp')) return;
     if (e.key === 'ArrowDown') {
       e.preventDefault();
       if (acSel <= 0) {
@@ -5387,7 +5417,12 @@ input.addEventListener('keydown', (e) => {
       _acPreview();
       return;
     }
-    if (e.key === 'Tab') { e.preventDefault(); _acSelect(acSel >= 0 ? acSel : 0); return; }
+    if (e.key === 'Tab') {
+      if (acEl.querySelector('[data-stash-tab]') && (e.shiftKey || !acItems.length)) return;
+      e.preventDefault();
+      _acSelect(acSel >= 0 ? acSel : 0);
+      return;
+    }
     if (e.key === 'Escape') {
       e.preventDefault();
       hideAutocomplete();
@@ -5407,9 +5442,7 @@ input.addEventListener('keydown', (e) => {
       if (input.selectionStart !== _posBefore) return;
       const items = matchingPromptHistory('');
       if (!items.length) return;
-      _acRender(promptHistoryAutocompleteItems(items), 'Recent prompts');
-      acSel = 0;
-      _acHighlight();
+      renderPromptStash('recent', { query: '' });
       _acPreview();
     });
     return;
@@ -16478,8 +16511,8 @@ function _acHighlight() {
   if (acSel >= 0) acEl.querySelector(`.ac-item[data-i="${acSel}"]`)?.scrollIntoView({ block: 'nearest' });
 }
 
-function _acRender(items, title = 'Suggestions', selectedIndex = 0) {
-  if (!items.length) { hideAutocomplete(); return; }
+function _acRender(items, title = 'Suggestions', selectedIndex = 0, stashTab = null, stashQuery = null) {
+  if (!items.length && !stashTab) { hideAutocomplete(); return; }
   acItems = items; acSel = selectedIndex;
   const rows = items.map((item, i) => {
     const routeSwitchLabel = item.routeSwitchLabel ? escapeHtml(item.routeSwitchLabel) : '';
@@ -16487,44 +16520,81 @@ function _acRender(items, title = 'Suggestions', selectedIndex = 0) {
     const label = `<span class="ac-label${title === 'Routes' && !item.routeHtml ? ' ac-route-label' : ''}${item.labelClass ? ` ${item.labelClass}` : ''}">${item.label}</span>`;
     return `<div class="ac-item" data-i="${i}"${item.execute != null ? ' data-cmd' : ''}>` +
       `<div class="ac-row${item.rowClass ? ` ${item.rowClass}` : ''}">` +
+      (item.favorite != null ? `<button class="ac-favorite-btn" type="button" data-i="${i}" aria-label="Favorite prompt" aria-pressed="${item.favorite}" title="${item.favorite ? 'Remove favorite' : 'Add favorite'}">${item.favorite ? '★' : '☆'}</button>` : '') +
       (item.routeSwitchEntry ? `${label} ${routeButton}` : `${routeButton}${routeButton ? ' ' : ''}${label}`) +
       (item.sub ? `<span class="ac-sub">${item.sub}</span>` : '') +
       (item.meta ? `<span class="ac-meta">${item.meta}</span>` : '') +
       (item.deleteTopic ? `<button class="ac-del-btn" data-topic="${item.deleteTopic}" type="button" title="Delete #${item.deleteTopic} sessions">✕</button>` : '') +
-      ((item.deletePromptEntry != null || item.deleteRouteKey) ? `<button class="ac-del-btn ac-del-prompt-btn" data-i="${i}" type="button" title="Remove from history" aria-label="Remove from history">✕</button>` : '') +
+      (((item.deletePromptEntry != null && stashTab !== 'favorites') || item.deleteRouteKey) ? `<button class="ac-del-btn ac-del-prompt-btn" data-i="${i}" type="button" title="Remove from history" aria-label="Remove from history">✕</button>` : '') +
       `</div></div>`;
   }).reverse().join('');
   acEl.innerHTML =
-    `<div class="ac-list">${rows}</div>` +
+    `<div class="ac-list">${rows || '<div class="ac-stash-empty">' + (stashQuery?.trim() ? (stashTab === 'favorites' ? 'No matching favorites' : 'No matching recent prompts') : (stashTab === 'favorites' ? 'No favorite prompts yet' : 'No recent prompts')) + '</div>'}</div>` +
     `<div class="ac-header">` +
-    `<div class="ac-title">${escapeHtml(title)}</div>` +
+    (stashTab ? `<div class="ac-stash-tabs" role="group" aria-label="Prompt Stash">
+      <button type="button" data-stash-tab="recent" aria-pressed="${stashTab === 'recent'}">Recent</button>
+      <button type="button" data-stash-tab="favorites" aria-pressed="${stashTab === 'favorites'}">Favorites</button>
+    </div>` : `<div class="ac-title">${escapeHtml(title)}</div>`) +
     `<button class="ac-close" type="button" aria-label="Close suggestions">` +
     `<span class="ac-close-desktop">Esc</span><span class="ac-close-mobile">×</span>` +
     `</button>` +
     `</div>`;
+  acEl.querySelectorAll('[data-stash-tab], .ac-favorite-btn').forEach(btn => {
+    btn.addEventListener('mousedown', e => e.preventDefault());
+    btn.addEventListener('click', e => {
+      e.stopPropagation();
+      if (btn.dataset.stashTab) {
+        renderPromptStash(btn.dataset.stashTab, { query: stashQuery });
+      } else {
+        const item = acItems[Number(btn.dataset.i)];
+        const key = promptHistoryDedupKey(item.deletePromptEntry);
+        const saved = getFavoritePrompts();
+        const favorites = saved.filter(entry => promptHistoryDedupKey(entry) !== key);
+        const favorite = favorites.length === saved.length;
+        if (favorite) favorites.unshift(item.deletePromptEntry);
+        localStorage.setItem(FAVORITE_PROMPTS_KEY, JSON.stringify(favorites));
+        if (stashTab === 'favorites') {
+          renderPromptStash(stashQuery?.trim() && acItems.length === 1 ? null : stashTab, {
+            query: stashQuery, scrollTop: acEl.querySelector('.ac-list').scrollTop,
+          });
+        } else {
+          item.favorite = favorite;
+          btn.setAttribute('aria-pressed', String(item.favorite));
+          btn.title = item.favorite ? 'Remove favorite' : 'Add favorite';
+          btn.textContent = item.favorite ? '★' : '☆';
+          return;
+        }
+      }
+      if (e.detail === 0) {
+        const activeTab = acOpen ? acEl.querySelector('[data-stash-tab][aria-pressed="true"]') : null;
+        (activeTab || input).focus();
+      }
+    });
+  });
   acEl.querySelectorAll('.ac-item').forEach(el =>
     el.addEventListener('mousedown', e => {
-      if (e.target.closest('.ac-del-btn')) return;
-      const routeBtn = e.target.closest('.ac-route-btn');
-      if (routeBtn) {
-        e.preventDefault();
-        const idx = Number(routeBtn.dataset.i);
-        const item = idx >= 0 && idx < acItems.length ? acItems[idx] : null;
-        const routeSwitchEntry = item?.routeSwitchEntry || null;
-        if (routeSwitchEntry) {
-          hideAutocomplete();
-          applyPromptHistoryEntry(routeSwitchEntry);
-          recordHistoryRoute(splitPromptHistoryEntry(routeSwitchEntry).route || currentPromptHistoryRoute());
-          input.focus();
-        } else if (item) {
-          _acSelect(idx);
-        }
-        return;
-      }
+      if (e.target.closest('.ac-del-btn, .ac-favorite-btn, .ac-route-btn')) return;
       e.preventDefault();
       _acSelect(Number(el.dataset.i));
     })
   );
+  acEl.querySelectorAll('.ac-route-btn').forEach(btn => {
+    btn.addEventListener('mousedown', e => e.preventDefault());
+    btn.addEventListener('click', e => {
+      e.stopPropagation();
+      const idx = Number(btn.dataset.i);
+      const item = acItems[idx];
+      if (!item) return;
+      if (item.routeSwitchEntry) {
+        hideAutocomplete();
+        applyPromptHistoryEntry(item.routeSwitchEntry);
+        recordHistoryRoute(splitPromptHistoryEntry(item.routeSwitchEntry).route || currentPromptHistoryRoute());
+        input.focus();
+      } else {
+        _acSelect(idx);
+      }
+    });
+  });
   acEl.querySelectorAll('.ac-del-btn:not(.ac-del-prompt-btn)').forEach(btn =>
     btn.addEventListener('mousedown', async e => {
       e.preventDefault(); e.stopPropagation();
@@ -16541,8 +16611,8 @@ function _acRender(items, title = 'Suggestions', selectedIndex = 0) {
     })
   );
   acEl.querySelectorAll('.ac-del-prompt-btn').forEach(btn => {
-    btn.addEventListener('mousedown', e => {
-      e.preventDefault();
+    btn.addEventListener('mousedown', e => e.preventDefault());
+    btn.addEventListener('click', e => {
       e.stopPropagation();
       const idx = Number(btn.dataset.i);
       if (idx < 0 || idx >= acItems.length) return;
@@ -16556,27 +16626,39 @@ function _acRender(items, title = 'Suggestions', selectedIndex = 0) {
       const acSelBeforeRemoval = acSel;
       const selected = acItems[acSel];
       const nextSelection = items.indexOf(selected);
+      if (stashTab) {
+        renderPromptStash(stashQuery?.trim() && !items.length ? null : stashTab, {
+          query: stashQuery, scrollTop: acEl.querySelector('.ac-list').scrollTop,
+        });
+        if (e.detail === 0) input.focus();
+        return;
+      }
       _acRender(items, title);
+      if (e.detail === 0) input.focus();
       if (items.length) {
         acSel = nextSelection >= 0 ? nextSelection : Math.min(acSelBeforeRemoval, items.length - 1);
         _acHighlight();
       }
     });
   });
-  acEl.querySelector('.ac-close').addEventListener('mousedown', e => {
-    e.preventDefault();
+  const closeButton = acEl.querySelector('.ac-close');
+  closeButton.addEventListener('mousedown', e => e.preventDefault());
+  closeButton.addEventListener('click', e => {
     e.stopPropagation();
     hideAutocomplete();
-    messages.focus();
+    if (stashTab) input.focus();
+    else messages.focus();
   });
   acEl.classList.add('open');
   if (!acOpen) updateSearchButton();
   acOpen = true;
   _acHighlight();
-  requestAnimationFrame(() => {
+  if (!stashTab) {
     const list = acEl.querySelector('.ac-list');
-    if (list && acSel === 0) list.scrollTop = list.scrollHeight;
-  });
+    requestAnimationFrame(() => {
+      if (list.isConnected && acSel === 0) list.scrollTop = list.scrollHeight;
+    });
+  }
 }
 
 function _acSelect(idx) {
@@ -17092,8 +17174,8 @@ async function updateAutocomplete() {
     _acRender(items.slice(0, 10), 'Routes');
   } else if (editingExpandedSlug) {
     hideAutocomplete();
-  } else if (promptHistory.length) {
-    _acRender(promptHistoryAutocompleteItems(matchingPromptHistory(val)), 'Recent Prompts');
+  } else if (promptHistory.length || getFavoritePrompts().length || (acOpen && acEl.querySelector('[data-stash-tab]'))) {
+    renderPromptStash(null, { query: val });
   } else {
     hideAutocomplete();
   }

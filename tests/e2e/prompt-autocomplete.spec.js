@@ -25,7 +25,8 @@ test('typed prompt prefixes show unique routed history with the current route fi
 
   const items = page.locator('#autocomplete .ac-item');
   await expect(items).toHaveCount(3);
-  await expect(page.locator('#autocomplete .ac-title')).toHaveText('Recent Prompts');
+  const tabs = page.getByRole('group', { name: 'Prompt Stash' });
+  await expect(tabs.getByRole('button', { name: 'Recent', pressed: true })).toBeVisible();
   const currentRouteItem = page.locator('#autocomplete .ac-item', { hasText: 'push the changes #squid@codex' });
   const olderRouteItem = page.locator('#autocomplete .ac-item', { hasText: 'push the changes #squid@haiku!' });
   await expect(currentRouteItem).toBeVisible();
@@ -44,15 +45,45 @@ test('typed prompt prefixes show unique routed history with the current route fi
   await expect(page.locator('#autocomplete .ac-item.selected .ac-route-btn')).toContainText('#squid@codex');
   await expect(page.getByRole('button', { name: 'Close suggestions' })).toBeVisible();
   await expect.poll(async () => {
-    const titleBox = await page.locator('#autocomplete .ac-title').boundingBox();
+    const tabsBox = await tabs.boundingBox();
     const closeBox = await page.getByRole('button', { name: 'Close suggestions' }).boundingBox();
-    return titleBox && closeBox ? closeBox.x > titleBox.x : false;
+    return tabsBox && closeBox ? closeBox.x >= tabsBox.x + tabsBox.width : false;
   }).toBe(true);
 
   await olderRouteItem.locator('.ac-route-btn').click();
   await expect(page.locator('#input')).toHaveValue('push the changes');
   await expect(page.locator('#topic-chip')).toHaveClass(/visible/);
   await expect(page.locator('#topic-chip')).toContainText('#squid@haiku!');
+});
+
+test('typing in a manually opened stash selects the matching tab and hides when empty', async ({ page }) => {
+  await mockBackend(page);
+  await page.addInitScript(() => localStorage.setItem('squid_favorite_prompts', JSON.stringify([
+    '#other@codex push the changes',
+    '#other@codex draft a response',
+  ])));
+  await page.goto('/');
+  await expect.poll(() => page.evaluate(() => promptHistoryLoaded)).toBe(true);
+
+  const composer = page.locator('#input');
+  const popup = page.locator('#autocomplete');
+  const tabs = popup.getByRole('group', { name: 'Prompt Stash' });
+  await page.locator('#chip-stash-btn').click();
+  await expect(tabs.getByRole('button', { name: 'Recent', pressed: true })).toBeVisible();
+
+  for (const [prefix, tab] of [['draft', 'Favorites'], ['inspect', 'Recent'], ['push', 'Recent']]) {
+    await composer.fill(prefix);
+    await expect(tabs.getByRole('button', { name: tab, pressed: true })).toBeVisible();
+  }
+  await composer.fill('missing');
+  await expect(popup).toBeHidden();
+
+  await composer.fill('draft');
+  const favorite = popup.getByRole('button', { name: 'Favorite prompt', pressed: true });
+  await favorite.focus();
+  await favorite.press('Enter');
+  await expect(popup).toBeHidden();
+  await expect(composer).toBeFocused();
 });
 
 test('every routed item shows its route chip, including the current route', async ({ page }) => {
@@ -184,7 +215,7 @@ test('route and prompt history use the same typography and row height', async ({
           labelSize: getComputedStyle(row.querySelector('.ac-label')).fontSize,
           chipSize: getComputedStyle(row.querySelector('.ac-route-btn')).fontSize,
         })),
-        firstElements: rows.map(row => row.firstElementChild.tagName),
+        firstElements: rows.map(row => row.querySelector(':scope > :not(.ac-favorite-btn)').tagName),
       };
     });
     expect(firstElements).toEqual(['SPAN', 'BUTTON', 'BUTTON']);
@@ -900,7 +931,7 @@ for (const [layout, width] of [['mobile', 390], ['desktop', 1280]]) {
     await expect(filter).toBeVisible();
     await expect(searchButton).toHaveAttribute('aria-expanded', 'true');
     await expect(page.locator('#search-bar-scope')).toHaveValue('#squid@codex');
-    await expect(page.locator('#messages')).toBeFocused();
+    await expect(composer).toBeFocused();
     await expect(composer).toHaveValue('push');
 
     await keywords.fill('unfinished');

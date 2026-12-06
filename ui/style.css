@@ -5793,7 +5793,50 @@ button {
   letter-spacing: 0.04em;
   text-transform: uppercase;
 }
+.ac-stash-tabs {
+  display: flex;
+  flex: 1;
+  gap: 0.25rem;
+}
+.ac-stash-tabs button,
+.ac-favorite-btn {
+  border: 0;
+  border-radius: 0.3rem;
+  background: transparent;
+  color: var(--text-dim);
+  font: inherit;
+  cursor: pointer;
+}
+.ac-stash-tabs button {
+  padding: 0 0.3rem;
+  font-size: var(--text-xs);
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+}
+.ac-stash-tabs button:hover,
+.ac-stash-tabs button[aria-pressed="true"],
+.ac-favorite-btn:hover {
+  background: var(--surface-2);
+  color: var(--text);
+}
+.ac-favorite-btn {
+  inset-inline-start: 0;
+  width: 1rem;
+  padding: 0;
+  text-align: start;
+  font-size: var(--text-body);
+  line-height: 1;
+}
+.ac-favorite-btn[aria-pressed="true"] { color: var(--accent); }
+.ac-prompt-row:has(.ac-favorite-btn) { padding-inline-start: 1rem; }
+.ac-stash-empty {
+  padding: 0.5rem 0.75rem;
+  color: var(--text-dim);
+  font-size: var(--text-xs);
+}
 .ac-item { padding: 0.35rem 0.75rem; cursor: pointer; font-size: var(--text-md); }
+.ac-item:has(.ac-favorite-btn) { padding-inline-start: 0.4rem; }
 .ac-item:hover, .ac-item.selected { background: var(--surface-2); }
 .ac-row { display: flex; align-items: center; gap: 0; overflow: hidden; }
 .ac-label { font-family: ui-monospace, monospace; font-weight: 600; flex-shrink: 0; }
@@ -5866,8 +5909,10 @@ button {
 .ac-label + .ac-del-prompt-btn { margin-left: auto; }
 .ac-prompt-row .ac-del-prompt-btn {
   margin-left: 0;
-  position: absolute;
   right: 0;
+}
+.ac-prompt-row :is(.ac-del-prompt-btn, .ac-favorite-btn) {
+  position: absolute;
   top: 50%;
   transform: translateY(-50%);
 }
