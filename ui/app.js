@@ -19831,6 +19831,10 @@ function addBadResponseButton(bubbleEl, msgId, topic, agent, marked = false) {
   return btn;
 }
 
+const CONTEXT_PIN_ICON = `<svg width="14" height="15" viewBox="0 0 32 32" fill="currentColor" aria-hidden="true">
+    <path d="M25 21v1H8v-1l2-2L11 4L9 2V1h15v1l-2 2l1 15l2 2zM16 31h1l1-8h-3l1 8z"/>
+  </svg>`;
+
 function addPinButton(bubbleEl, msgId, topic, agent, sessionId = null) {
   const existing = bubbleEl.querySelector(`.msg-pin-btn[data-msg-id="${msgId}"]`);
   if (existing) {
@@ -19842,9 +19846,7 @@ function addPinButton(bubbleEl, msgId, topic, agent, sessionId = null) {
   btn.className = 'msg-pin-btn';
   btn.dataset.msgId = String(msgId);
   btn.title = 'Pin as context';
-  btn.innerHTML = `<svg width="14" height="15" viewBox="0 0 32 32" fill="currentColor" aria-hidden="true">
-    <path d="M25 21v1H8v-1l2-2L11 4L9 2V1h15v1l-2 2l1 15l2 2zM16 31h1l1-8h-3l1 8z"/>
-  </svg>`;
+  btn.innerHTML = CONTEXT_PIN_ICON;
   if (sessionId) bubbleEl.dataset.sessionId = sessionId;
   if (getPinnedItems().find(i => i.id === msgId)) {
     btn.classList.add('pinned');
@@ -21813,7 +21815,7 @@ function openFileViewer(initialPath, initialLine, initialEndLine, inlineContaine
               onRename: entry => renameLocalPath(entry.path, entry.name, () => loadFile()),
               onDelete: entry => deleteLocalFile(entry.path, entry.name, () => loadFile()),
               onUploadFiles: (files, setStatus) => uploadAndMaybePick(data.path, files, setStatus),
-              onAddToContext: pickOpts ? undefined : addAttachedFile,
+              showContextAction: !pickOpts,
               onPick: pickOpts ? entry => { pickOpts.onPick(entry.path); closeModal(); } : undefined,
             });
             return;
@@ -22029,6 +22031,28 @@ function _renderDirListing(container, data, opts = {}) {
         fullName.className = 'fv-dir-action-name';
         fullName.textContent = nameSpan.textContent;
         menu.appendChild(fullName);
+        if (!entry.is_dir && opts.showContextAction) {
+          const contextButton = document.createElement('button');
+          contextButton.type = 'button';
+          contextButton.className = 'fv-dir-context-action';
+          contextButton.innerHTML = CONTEXT_PIN_ICON + '<span></span>';
+          const label = contextButton.querySelector('span');
+          const isAttached = () => getAttachedFiles().some(file => file.path === entry.path);
+          const updateContextButton = () => {
+            const attached = isAttached();
+            contextButton.classList.toggle('fv-dir-context-attached', attached);
+            label.textContent = attached ? 'Remove from context' : 'Add to context';
+          };
+          contextButton.addEventListener('click', () => {
+            if (isAttached()) removeAttachedFilePath(entry.path);
+            else addAttachedFile(entry.path);
+            updateContextButton();
+          });
+          menu.addEventListener('beforetoggle', event => {
+            if (event.newState === 'open') updateContextButton();
+          });
+          menu.appendChild(contextButton);
+        }
         const copyPath = document.createElement('button');
         copyPath.type = 'button';
         copyPath.textContent = 'Copy path';
@@ -22041,16 +22065,6 @@ function _renderDirListing(container, data, opts = {}) {
           }
         });
         menu.appendChild(copyPath);
-        if (!entry.is_dir && opts.onAddToContext) {
-          const addToContext = document.createElement('button');
-          addToContext.type = 'button';
-          addToContext.textContent = 'Add to context';
-          addToContext.addEventListener('click', () => {
-            opts.onAddToContext(entry.path);
-            addToContext.textContent = 'Added to context';
-          });
-          menu.appendChild(addToContext);
-        }
         for (const action of actions) {
           const item = document.createElement('button');
           item.type = 'button';
@@ -22085,7 +22099,7 @@ function _renderDirListing(container, data, opts = {}) {
   });
 
   renderEntries(data.entries);
-  requestAnimationFrame(() => filterInput.focus());
+  if (!isMobileViewport()) requestAnimationFrame(() => filterInput.focus());
   return setUploadStatus;
 }
 

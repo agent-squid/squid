@@ -1,10 +1,10 @@
-const CACHE_NAME = 'squid-pwa-v20261206-292';
+const CACHE_NAME = 'squid-pwa-v20261206-297';
 const APP_SHELL = [
   '/',
   '/index.html',
-  '/style.css?v=20261206-292',
-  '/app.js?v=20261206-292',
-  '/flow-lang.js?v=20261206-292',
+  '/style.css?v=20261206-297',
+  '/app.js?v=20261206-297',
+  '/flow-lang.js?v=20261206-297',
   '/vendor/highlight.min.js',
   '/vendor/atom-one-dark.min.css',
   '/vendor/marked.min.js',

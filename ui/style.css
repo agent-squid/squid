@@ -3000,6 +3000,10 @@ body {
 .fv-root-row button { white-space: nowrap; }
 .fv-root-status { min-height: 1.4em; color: var(--text-mid); }
 .fv-filter-wrap {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  background: var(--bg);
   padding: 0.4rem 1.4rem 0.25rem;
   font-family: system-ui, sans-serif;
 }
@@ -3147,6 +3151,13 @@ body {
   text-align: left;
 }
 .fv-dir-action-menu button:is(:hover, :focus-visible) { background: rgba(255,255,255,0.07); }
+.fv-dir-action-menu .fv-dir-context-action {
+  display: flex;
+  align-items: center;
+  gap: 0.5em;
+}
+.fv-dir-context-action svg { flex-shrink: 0; }
+.fv-dir-action-menu .fv-dir-context-attached svg { color: var(--accent); }
 @media (max-width: 768px), (hover: none) {
   .fv-dir-listing:not(.fv-root-listing) { grid-template-columns: minmax(0, 1fr) repeat(3, max-content); }
   .fv-dir-entry > .fv-dir-action:not(.fv-dir-more) { display: none; }
