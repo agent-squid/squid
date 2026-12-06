@@ -260,8 +260,7 @@ def sequence_outcome(conn, parent_id):
         final = by_parent[cursor]
         cursor = final['child_id']
     if final and len(visited) == len(rows) and final['state'] == 'successful' and final['reason'] in ('loop_complete', 'loop_limit_reached'):
-        # Every pass succeeded. Reaching the pass limit is still a success;
-        # the reason tells a finished task apart from one that used all passes.
+        # Keep recognizing terminal gates recorded by older loop versions.
         return 'succeeded', final['reason']
     if (len(visited) != len(rows) or cursor in visited or final is None
             or final['child_id'] is None or final['state'] != 'successful'
@@ -513,10 +512,10 @@ def create(token, body):
 
 LOOP_INSTRUCTIONS = (
     'This prompt loop already occupies the turn’s durable sequence. '
-    'Before responding, run `agentsquid continue result --input -` with '
-    '{"success":true,"complete":true} if the task is finished, '
-    '{"success":true,"complete":false} if this pass succeeded and work remains, '
-    'or {"success":false,"complete":false} if this pass failed.'
+    'The host runs the requested number of passes after successful execution and sync. '
+    'If this pass encounters an error that should stop the loop, report it with '
+    '`agentsquid continue result --input -` using {"success":false}. '
+    'A successful pass needs no result report, whether or not the task is finished.'
 )
 
 
@@ -557,13 +556,12 @@ def result(token, body):
         message = conn.execute('SELECT status FROM chat_messages WHERE id=?', (child_id,)).fetchone()
         if not row or not message or message['status'] != 'pending':
             raise ValueError('step_not_running')
-        if bool(row['loop_passes']) != ('complete' in body):
+        if 'complete' in body and not row['loop_passes']:
             raise ValueError('invalid_continuation_request')
-        success, finished = int(body['success']), int(body.get('complete', False))
-        if row['result_success'] is not None and (row['result_success'], row['loop_complete']) != (success, finished):
+        success = int(body['success'])
+        if row['result_success'] is not None and row['result_success'] != success:
             raise ValueError('continuation_conflict')
-        conn.execute('UPDATE continuations SET result_success=?,loop_complete=? WHERE id=?',
-                     (success, finished, row['id']))
+        conn.execute('UPDATE continuations SET result_success=? WHERE id=?', (success, row['id']))
         return {'id': row['id'], **body}
 
 
@@ -634,7 +632,7 @@ def inspect_result(conn, parent_id):
 
 def _advance(conn, row):
     """Persist the next step in the same transaction as its completion evidence."""
-    if row['mode'] == 'task_publication' or row['cancel_requested'] or row['loop_complete']:
+    if row['mode'] == 'task_publication' or row['cancel_requested']:
         return
     remaining = json.loads(row['remaining_json'])
     if not remaining:
@@ -664,15 +662,17 @@ def complete(parent_id, success, reason):
         root_loop = conn.execute("SELECT * FROM continuations WHERE parent_id=? AND loop_passes>0 AND state='waiting'",
                                  (parent_id,)).fetchone()
         result_step = root_loop or step
+        if step and step['loop_passes'] and step['cancel_requested']:
+            success, reason = False, 'loop_cancelled'
         if success and result_step and result_step['requires_result']:
             result = result_step['result_success']
-            if result != 1:
-                success, reason = False, 'step_failed' if result == 0 else 'step_result_missing'
+            if result == 0:
+                success, reason = False, 'step_failed'
             elif result_step['loop_passes']:
-                if result_step['loop_complete']:
-                    reason = 'loop_complete'
-                elif (root_loop and root_loop['loop_passes'] == 1) or (not root_loop and not json.loads(step['remaining_json'])):
+                if (root_loop and root_loop['loop_passes'] == 1) or (not root_loop and not json.loads(step['remaining_json'])):
                     reason = 'loop_limit_reached'
+            elif result != 1:
+                success, reason = False, 'step_result_missing'
         if success and step and step['mode'] == 'task_review':
             from .task_publication import finish_review
             if not finish_review(conn, step):
@@ -695,9 +695,7 @@ def complete(parent_id, success, reason):
         if row:
             conn.execute("UPDATE continuations SET state=?,reason=? WHERE id=?",
                          ('successful' if success else 'failed', reason, row['id']))
-            if success:
-                if reason == 'loop_complete':
-                    conn.execute("UPDATE continuations SET remaining_json='[]' WHERE id=?", (row['id'],))
+            if success and reason != 'loop_complete':
                 _advance(conn, row)
 
 
@@ -716,7 +714,7 @@ def _reconcile_gates(conn):
         conn.execute('''UPDATE continuations SET state=?,reason=?,
             result_success=CASE WHEN loop_passes>0 AND ? THEN NULL ELSE result_success END
             WHERE id=?''', (state, row['gate_reason'], state == 'eligible', row['id']))
-        if state == 'successful':
+        if state == 'successful' and row['gate_reason'] != 'loop_complete':
             _advance(conn, row)
     return len(rows)
 

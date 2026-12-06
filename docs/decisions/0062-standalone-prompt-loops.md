@@ -9,8 +9,7 @@ date: 2026-12-05
 A single prompt can describe work that benefits from several passes, such as
 editing, checking the result, and addressing remaining issues. Today a user
 can send another prompt or an agent can register explicit follow-on steps.
-A loop lets the user set the pass limit at submission and lets the agent
-signal when the work is complete.
+A loop lets the user set the number of passes at submission.
 
 ## Decision
 
@@ -54,20 +53,11 @@ The host registers the loop before dispatching its first pass and retains
 the original prompt as the task for every pass. Each pass can use the
 progress from previous passes to decide what remains.
 
-A pass records a structured outcome with three possible meanings. **Continue**
-means the pass succeeded and work remains. **Complete** means the pass
-succeeded and the task is finished. **Failed** means execution cannot
-advance. The host accepts an outcome only from the running pass. An absent
-outcome leaves the loop stopped and visible as interrupted. The agent reports the outcome with `agentsquid continue result --input -`.
-Loop results include both `success` and `complete` booleans.
-
-Advance only after the predecessor has finished successfully and its sync
-has succeeded where sync applies. An explicit completion signal uses the
-same gate before marking the loop complete. A successful final pass that
-still reports work remaining ends with a distinct limit-reached state.
-Because every pass succeeded, the sequence outcome is still a success;
-only the reason distinguishes a completed task from a reached limit.
-A failed pass, failed sync, or cancellation prevents later passes.
+Advance after each successful pass and sync, up to the requested pass count.
+An agent can report a pass failure with `agentsquid continue result --input -`
+and `{"success":false}`. Successful passes need no explicit result. A failed
+pass, failed sync, or cancellation prevents later passes. Reaching the pass
+limit records a successful sequence with the reason `loop_limit_reached`.
 Use the durable continuation completion gate and persist each transition
 so a restart cannot dispatch a pass twice.
 
@@ -90,5 +80,5 @@ is TBD.
   filters. Confirm the loop uses the original selection.
 - Verify ad hoc session continuity across passes and isolation from the
   route's regular session.
-- Verify early completion, the total pass limit, failure, cancellation,
+- Verify the total pass limit, failure, cancellation,
   and restart between passes.

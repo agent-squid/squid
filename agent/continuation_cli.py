@@ -18,7 +18,7 @@ def main(argv):
         'Create input: {"request_key":"commit","mode":"backing_git","prompt":"Commit the requested changes"}. '
         'For multiple steps: {"request_key":"task","steps":[{"mode":"backing_git","prompt":"Commit"},{"mode":"isolated","prompt":"Next edit"}]}. '
         'Sequence steps must record their outcome with result --input using {"success":true} or {"success":false}. '
-        'Standalone loop passes also send a complete boolean, true only when the task is finished. '
+        'Standalone loop passes only need to report failures. '
         'Keep each prompt to the next action and necessary scope; do not repeat conversation history or standard execution rules. '
         'Modes: isolated (local edits/checks), backing_git (inspect/commit and explicitly user-requested push of the current branch; no file edits, tags, releases or PRs). '
         'dependency_sync is host-executed after successful completion and sync; prompt must be JSON, e.g. {\"repository\":\"/canonical/backing/repo\",\"operation\":\"uv_sync\"}. '

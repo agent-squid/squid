@@ -2077,11 +2077,10 @@ async def test_dedicated_continuation_only_reuses_context_under_its_original_acc
 
 @pytest.mark.parametrize(('limit', 'outcomes', 'expected_state', 'expected_reason'), [
     (1, [False], 'successful', 'loop_limit_reached'),
-    (5, [True], 'successful', 'loop_complete'),
-    (5, [False, True], 'successful', 'loop_complete'),
+    (2, [True, None], 'successful', 'loop_limit_reached'),
+    (2, [None, True], 'successful', 'loop_limit_reached'),
     (3, [False, False, False], 'successful', 'loop_limit_reached'),
     (31, [False] * 31, 'successful', 'loop_limit_reached'),
-    (5, [None], 'blocked', 'step_result_missing'),
 ])
 def test_prompt_loop_completion_gate(setup, limit, outcomes, expected_state, expected_reason):
     origin, token = setup
@@ -2095,6 +2094,7 @@ def test_prompt_loop_completion_gate(setup, limit, outcomes, expected_state, exp
         if outcome is not None:
             result = {'success': True, 'complete': outcome}
             assert store.result(token, result)['complete'] == outcome
+            assert store.result(token, {'success': True})['success'] is True
             assert store.claim(set()) is None
         db.update_assistant_message(current, 'Pass output', None, 'done')
         store.complete(current, True, 'completed_and_synced')
@@ -2117,6 +2117,44 @@ def test_prompt_loop_completion_gate(setup, limit, outcomes, expected_state, exp
         assert len(rows) == max(1, len(outcomes) - 1)
         if expected_reason in ('loop_complete', 'loop_limit_reached'):
             assert store.sequence_outcome(conn, origin) == ('succeeded', expected_reason)
+
+
+@pytest.mark.parametrize('reason', ['completed_and_synced', 'loop_complete'])
+def test_prompt_loop_recovers_from_saved_pass_gate(setup, reason):
+    origin, _ = setup
+    store.register_loop(origin, 'Fix the bug', 3, store.capture_scope([], None), [])
+    db.update_assistant_message(origin, 'Pass one', None, 'done')
+    store.complete(origin, True, 'completed_and_synced')
+    row = store.claim(set())
+    user = db.insert_user_message('test', 'codex', 'Fix the bug', source='continuation')
+    child = db.insert_assistant_message('test', 'codex', user, source='continuation')
+    assert store.link(row['id'], child)
+    db.update_assistant_message(child, 'Pass two', None, 'done')
+    with db._connection() as conn:
+        conn.execute('UPDATE continuations SET loop_complete=1 WHERE id=?', (row['id'],))
+        conn.execute('INSERT INTO turn_completion_gates VALUES(?,1,?)', (child, reason))
+
+    store.recover()
+    store.recover()
+    with db._connection() as conn:
+        rows = store.inspect_result(conn, child)
+        if reason == 'loop_complete':
+            assert not rows
+            assert store.sequence_outcome(conn, origin) == ('succeeded', 'loop_complete')
+        else:
+            assert len(rows) == 1
+            assert rows[0]['state'] == 'eligible'
+
+
+def test_prompt_loop_stops_on_reported_failure(setup):
+    origin, token = setup
+    store.register_loop(origin, 'Fix the bug', 2, store.capture_scope([], None), [])
+    store.result(token, {'success': False})
+    db.update_assistant_message(origin, 'Pass failed', None, 'done')
+    store.complete(origin, True, 'completed_and_synced')
+    store.reconcile()
+    assert store.claim(set()) is None
+    assert store.loop_status(origin) == dict(state='blocked', reason='step_failed', limit=2)
 
 
 def test_prompt_loop_sync_failure_overrides_completion(setup):
@@ -2149,13 +2187,12 @@ async def test_adhoc_prompt_loop_replays_frozen_context_on_fallback(setup, monke
 
     prepared = await server._prepare_chat_turn(
         message='Fix the bug', topic='test', agent='codex', adhoc=True,
-        lookback=5, lookback_via_pins=True, pinned_ids=[selected], loop_passes=5,
+        lookback=5, lookback_via_pins=True, pinned_ids=[selected], loop_passes=2,
     )
     assert prepared['context_ids'] == [selected]
     assert store.LOOP_INSTRUCTIONS in prepared['effective_message']
     origin = prepared['asst_msg_id']
     token = store.mint(origin)
-    store.result(token, {'success': True, 'complete': False})
     db.update_assistant_message(origin, 'Pass one', None, 'done')
     store.complete(origin, True, 'completed_and_synced')
     db.update_assistant_message(selected, 'Edited after submission', None, 'done')
@@ -2173,7 +2210,6 @@ async def test_adhoc_prompt_loop_replays_frozen_context_on_fallback(setup, monke
             if runner_error:
                 out.put_nowait({'_error': runner_error})
             else:
-                store.result(store.mint(child), {'success': True, 'complete': True})
                 db.update_assistant_message(child, 'Pass two', None, 'done')
                 store.complete(child, True, 'completed_and_synced')
             out.put_nowait(None)
@@ -2196,6 +2232,27 @@ def test_stop_prompt_loop_between_passes(setup):
     store.complete(origin, True, 'completed_and_synced')
     assert store.cancel_loop_for_message(origin)[0]['state'] == 'cancelled'
     assert store.claim(set()) is None
+
+
+def test_cancel_running_prompt_loop_before_successful_sync(setup):
+    origin, _ = setup
+    store.register_loop(origin, 'Fix the bug', 3, store.capture_scope([], None), [])
+    db.update_assistant_message(origin, 'Pass one', None, 'done')
+    store.complete(origin, True, 'completed_and_synced')
+    row = store.claim(set())
+    user = db.insert_user_message('test', 'codex', 'Fix the bug', source='continuation')
+    child = db.insert_assistant_message('test', 'codex', user, source='continuation')
+    assert store.link(row['id'], child)
+
+    assert store.cancel_loop_for_message(child)
+    db.update_assistant_message(child, 'Pass two', None, 'done')
+    store.complete(child, True, 'completed_and_synced')
+    store.reconcile()
+
+    assert store.claim(set()) is None
+    assert store.loop_status(origin) == dict(state='cancelled', reason='loop_cancelled', limit=3)
+    with db._connection() as conn:
+        assert store.sequence_outcome(conn, origin) == ('failed', 'descendant_failed')
 
 
 def test_stopall_freezes_only_matching_prompt_loops(setup):
