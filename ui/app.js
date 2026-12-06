@@ -3829,9 +3829,10 @@ function promptHistoryAutocompleteItems(entries) {
     const displayRouteKey = promptHistoryDisplayRoute(routeKey);
     const routeHtml = routeKey ? _acRouteHtml(displayRouteKey) : '';
     return {
-      label: `<span class="ac-history-prompt">${escapeHtml(truncate(promptText, 55))}</span>`,
+      label: `<span class="ac-history-prompt">${escapeHtml(promptText)}</span>`,
       labelClass: 'ac-prompt-label',
       rowClass: 'ac-prompt-row',
+      promptText,
       insert: parseLoopRoute(route) ? ph : promptText,
       trail: false,
       deletePromptEntry: ph,
@@ -16433,6 +16434,7 @@ let acOpen  = false;
 let acItems = [];
 let acSel   = -1;
 let _acStashedForNav = false;
+let acPreviewObserver = null;
 
 function invalidateTopicsCache() { _topicsCache = null; }
 
@@ -16470,6 +16472,8 @@ async function _acAgents() {
 function hideAutocomplete() {
   const wasOpen = acOpen;
   acEl.classList.remove('open');
+  acPreviewObserver?.disconnect();
+  acPreviewObserver = null;
   acOpen = false; acItems = []; acSel = -1; _acStashedForNav = false;
   if (wasOpen) {
     updateSearchButton();
@@ -16513,15 +16517,18 @@ function _acHighlight() {
 
 function _acRender(items, title = 'Suggestions', selectedIndex = 0, stashTab = null, stashQuery = null) {
   if (!items.length && !stashTab) { hideAutocomplete(); return; }
+  acPreviewObserver?.disconnect();
+  acPreviewObserver = null;
   acItems = items; acSel = selectedIndex;
   const rows = items.map((item, i) => {
     const routeSwitchLabel = item.routeSwitchLabel ? escapeHtml(item.routeSwitchLabel) : '';
     const routeButton = item.routeHtml ? `<button class="ac-route-btn" type="button" data-i="${i}" title="${routeSwitchLabel || 'Switch to this route'}"${routeSwitchLabel ? ` aria-label="${routeSwitchLabel}"` : ''}>${item.routeHtml}${item.routeSwitchIcon === false ? '' : '<span class="ac-route-switch-icon" aria-hidden="true"></span>'}</button>` : '';
     const label = `<span class="ac-label${title === 'Routes' && !item.routeHtml ? ' ac-route-label' : ''}${item.labelClass ? ` ${item.labelClass}` : ''}">${item.label}</span>`;
+    const previewButton = item.promptText ? '<button class="ac-preview-btn" type="button" aria-label="View full prompt" title="View full prompt" aria-expanded="false" hidden></button>' : '';
     return `<div class="ac-item" data-i="${i}"${item.execute != null ? ' data-cmd' : ''}>` +
       `<div class="ac-row${item.rowClass ? ` ${item.rowClass}` : ''}">` +
       (item.favorite != null ? `<button class="ac-favorite-btn" type="button" data-i="${i}" aria-label="Favorite prompt" aria-pressed="${item.favorite}" title="${item.favorite ? 'Remove favorite' : 'Add favorite'}">${item.favorite ? '★' : '☆'}</button>` : '') +
-      (item.routeSwitchEntry ? `${label} ${routeButton}` : `${routeButton}${routeButton ? ' ' : ''}${label}`) +
+      (item.routeSwitchEntry ? `${label}${previewButton} ${routeButton}` : `${routeButton}${routeButton ? ' ' : ''}${label}${previewButton}`) +
       (item.sub ? `<span class="ac-sub">${item.sub}</span>` : '') +
       (item.meta ? `<span class="ac-meta">${item.meta}</span>` : '') +
       (item.deleteTopic ? `<button class="ac-del-btn" data-topic="${item.deleteTopic}" type="button" title="Delete #${item.deleteTopic} sessions">✕</button>` : '') +
@@ -16573,7 +16580,7 @@ function _acRender(items, title = 'Suggestions', selectedIndex = 0, stashTab = n
   });
   acEl.querySelectorAll('.ac-item').forEach(el =>
     el.addEventListener('mousedown', e => {
-      if (e.target.closest('.ac-del-btn, .ac-favorite-btn, .ac-route-btn')) return;
+      if (e.target.closest('.ac-del-btn, .ac-favorite-btn, .ac-route-btn, .ac-preview-btn, .ac-full-prompt')) return;
       e.preventDefault();
       _acSelect(Number(el.dataset.i));
     })
@@ -16652,9 +16659,101 @@ function _acRender(items, title = 'Suggestions', selectedIndex = 0, stashTab = n
   acEl.classList.add('open');
   if (!acOpen) updateSearchButton();
   acOpen = true;
+  const list = acEl.querySelector('.ac-list');
+  const previewButtons = [...list.querySelectorAll('.ac-preview-btn')];
+  if (previewButtons.length) {
+    const preview = document.createElement('div');
+    preview.className = 'ac-full-prompt';
+    preview.id = 'ac-full-prompt';
+    preview.tabIndex = 0;
+    preview.setAttribute('role', 'region');
+    preview.setAttribute('aria-label', 'Full prompt');
+    preview.setAttribute('aria-keyshortcuts', 'Enter');
+    let expandedButton = null;
+    const selectPreview = () => {
+      if (expandedButton) _acSelect(Number(expandedButton.closest('.ac-item').dataset.i));
+    };
+    preview.addEventListener('click', () => {
+      const selection = window.getSelection();
+      if (selection && !selection.isCollapsed && selection.containsNode(preview, true)) return;
+      selectPreview();
+    });
+    let enterPressedInPreview = false;
+    preview.addEventListener('keydown', event => {
+      if (event.key !== 'Enter' || event.isComposing) return;
+      event.preventDefault();
+      if (!event.repeat) enterPressedInPreview = true;
+    });
+    // Keep repeated Enter events in the preview until the key is released.
+    preview.addEventListener('keyup', event => {
+      if (event.key !== 'Enter' || !enterPressedInPreview) return;
+      enterPressedInPreview = false;
+      if (!event.isComposing) selectPreview();
+    });
+    preview.addEventListener('blur', () => { enterPressedInPreview = false; });
+    const rows = previewButtons.map(button => {
+      const row = button.closest('.ac-item');
+      return {
+        button, row, label: row.querySelector('.ac-prompt-label'),
+        promptText: items[Number(row.dataset.i)].promptText,
+      };
+    });
+    const placePreview = row => {
+      const inline = isMobileViewport() || getComputedStyle(acEl).getPropertyValue('--ac-inline-preview') === '1';
+      const parent = inline ? row : acEl;
+      if (preview.parentElement === parent) return;
+      const hadFocus = document.activeElement === preview;
+      const scrollTop = preview.scrollTop;
+      if (parent === row) row.appendChild(preview);
+      else list.after(preview);
+      preview.scrollTop = scrollTop;
+      if (hadFocus) preview.focus({ preventScroll: true });
+    };
+    let measuredWidth;
+    const updatePreviewButtons = () => {
+      if (expandedButton) placePreview(expandedButton.closest('.ac-item'));
+      if (list.clientWidth === measuredWidth) return;
+      measuredWidth = list.clientWidth;
+      // Measure each label with the full space available before adding its button.
+      const focusedButton = document.activeElement;
+      for (const { button } of rows) button.hidden = true;
+      const visible = rows.map(({ button, label, promptText }) =>
+        button === expandedButton || /[\r\n]/.test(promptText) || label.scrollWidth > label.clientWidth);
+      rows.forEach(({ button }, index) => { button.hidden = !visible[index]; });
+      if (previewButtons.includes(focusedButton) && focusedButton.hidden) input.focus();
+    };
+    for (const { button, row, promptText } of rows) {
+      button.addEventListener('mousedown', event => event.preventDefault());
+      button.addEventListener('click', event => {
+        const wasExpanded = expandedButton === button;
+        const hadFocus = document.activeElement === preview;
+        if (expandedButton) {
+          expandedButton.setAttribute('aria-expanded', 'false');
+          expandedButton.removeAttribute('aria-controls');
+        }
+        expandedButton = wasExpanded ? null : button;
+        if (wasExpanded) {
+          preview.remove();
+          if (hadFocus) button.focus();
+        } else {
+          button.setAttribute('aria-expanded', 'true');
+          button.setAttribute('aria-controls', preview.id);
+          preview.textContent = promptText;
+          placePreview(row);
+          preview.scrollTop = 0;
+          if (event.detail === 0 || hadFocus) preview.focus();
+          else if (preview.parentElement === row) preview.scrollIntoView({ block: 'nearest' });
+        }
+        measuredWidth = undefined;
+        updatePreviewButtons();
+      });
+    }
+    updatePreviewButtons();
+    acPreviewObserver = new ResizeObserver(updatePreviewButtons);
+    acPreviewObserver.observe(list);
+  }
   _acHighlight();
   if (!stashTab) {
-    const list = acEl.querySelector('.ac-list');
     requestAnimationFrame(() => {
       if (list.isConnected && acSel === 0) list.scrollTop = list.scrollHeight;
     });

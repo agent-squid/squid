@@ -63,7 +63,7 @@ test('typing in a manually opened stash selects the matching tab and hides when 
     '#other@codex draft a response',
   ])));
   await page.goto('/');
-  await expect.poll(() => page.evaluate(() => promptHistoryLoaded)).toBe(true);
+  await page.waitForFunction(() => typeof promptHistoryLoaded !== 'undefined' && promptHistoryLoaded);
 
   const composer = page.locator('#input');
   const popup = page.locator('#autocomplete');
@@ -199,7 +199,7 @@ test('flow-backed prompt history displays the submitted origin route', async ({ 
 test('route and prompt history use the same typography and row height', async ({ page }) => {
   await mockBackend(page);
   await page.goto('/');
-  await expect.poll(() => page.evaluate(() => promptHistoryLoaded)).toBe(true);
+  await page.waitForFunction(() => typeof promptHistoryLoaded !== 'undefined' && promptHistoryLoaded);
   for (const width of [390, 1280]) {
     await page.setViewportSize({ width, height: 800 });
     const { metrics: [prompt, route, routeWithoutPrompt], firstElements } = await page.evaluate(() => {
@@ -288,7 +288,7 @@ test('route history includes older database routes alongside saved and recent ro
     topic: 'squid', agent: 'codex', adhoc: false, lookback: 0,
   })));
   await page.goto('/');
-  await expect.poll(() => page.evaluate(() => promptHistoryLoaded)).toBe(true);
+  await page.waitForFunction(() => typeof promptHistoryLoaded !== 'undefined' && promptHistoryLoaded);
   await page.locator('#input').press('ArrowLeft');
   const rows = page.locator('#autocomplete .ac-item');
   await expect(rows).toHaveCount(12);
@@ -526,7 +526,7 @@ test('route autocomplete includes saved flows matching an agent route prefix', a
     topic: 'squid', agent: 'qwen', adhoc: false, lookback: 0,
   })));
   await page.goto('/');
-  await expect.poll(() => page.evaluate(() => promptHistoryLoaded)).toBe(true);
+  await page.waitForFunction(() => typeof promptHistoryLoaded !== 'undefined' && promptHistoryLoaded);
 
   const composer = page.locator('#input');
   await page.locator('#topic-chip').click();
@@ -555,6 +555,7 @@ test('broadcast route autocomplete keeps saved repeated-agent flows visible afte
     { agent: 'claude', last_prompt: 'Changed FOOT to random number string', last_adhoc_prompt: 'Changed FOOT to random number string' },
   ] }));
   await page.goto('/');
+  await page.waitForFunction(() => typeof promptHistoryLoaded !== 'undefined' && promptHistoryLoaded);
   await page.evaluate(() => clearTopicChip());
 
   const composer = page.locator('#input');
@@ -753,7 +754,7 @@ for (const dismissal of ['Escape', 'outside click', 'close button']) {
       setTopicChip('squid', 'codex');
       applyHistoryFilter({ topic: 'squid', agent: 'codex', adhoc: false });
     });
-    await expect.poll(() => page.evaluate(() => promptHistoryLoaded)).toBe(true);
+    await page.waitForFunction(() => typeof promptHistoryLoaded !== 'undefined' && promptHistoryLoaded);
 
     const composer = page.locator('#input');
     const chip = page.locator('#topic-chip');
@@ -784,7 +785,7 @@ test('refresh keeps an explicitly selected sessioned default route with its draf
   } }));
   await page.goto('/');
   await page.evaluate(() => setTopicChip('other', 'codex'));
-  await expect.poll(() => page.evaluate(() => promptHistoryLoaded)).toBe(true);
+  await page.waitForFunction(() => typeof promptHistoryLoaded !== 'undefined' && promptHistoryLoaded);
 
   const composer = page.locator('#input');
   await composer.fill('review');
@@ -799,6 +800,7 @@ test('refresh keeps an explicitly selected sessioned default route with its draf
 test('an untouched tab leaves a newer draft and route intact on reload', async ({ page, context }) => {
   await mockBackend(page);
   await page.goto('/');
+  await page.waitForFunction(() => typeof setTopicChip === 'function');
   await page.evaluate(() => {
     setTopicChip('squid', 'codex');
     localStorage.setItem('squid_draft', 'older draft');
@@ -1163,40 +1165,103 @@ test('prompt autocomplete dedupes exact duplicate recent prompts', async ({ page
   await expect(page.locator('#autocomplete .ac-item', { hasText: 'Push the change and update the v0.1 to latest commit.' })).toHaveCount(1);
 });
 
-test('long prompt autocomplete rows keep the remove button visible', async ({ page }) => {
-  await page.setViewportSize({ width: 390, height: 844 });
-  await mockBackend(page);
-  await page.route('**/prompts/recent**', r => r.fulfill({ json: { items: [
-    '#squid@codex maybe i am on v0.1.0',
-    '#squid@codex This is a very long saved prompt that should truncate before it can push the remove button outside the autocomplete row.',
-    '#squid@codex This is another very long saved prompt matching the input so the selected row still keeps its remove button visible.',
-  ] } }));
-  await page.addInitScript(() => localStorage.setItem('squid_sticky_chip', JSON.stringify({
-    topic: 'squid', agent: 'codex', adhoc: false, lookback: 0,
-  })));
-  await page.goto('/');
+for (const width of [390, 1000]) {
+  test(`long prompt previews keep autocomplete open at ${width}px`, async ({ page }) => {
+    await page.setViewportSize({ width, height: 844 });
+    await mockBackend(page);
+    await page.route('**/prompts/recent**', r => r.fulfill({ json: { items: [
+      '#squid@codex Review recent changes and include any regressions in the release notes.',
+      '#squid@codex This is a very long saved prompt. ' + 'Review recent changes and flag regressions. '.repeat(12),
+      '#squid@codex This is another very long saved prompt. ' + 'Include useful details in the release notes. '.repeat(12),
+    ] } }));
+    await page.addInitScript(() => localStorage.setItem('squid_sticky_chip', JSON.stringify({
+      topic: 'squid', agent: 'codex', adhoc: false, lookback: 0,
+    })));
+    await page.goto('/');
 
-  await page.fill('#input', 'This');
+    await page.fill('#input', 'This');
 
-  const autocomplete = page.locator('#autocomplete');
-  const removeButtons = page.locator('#autocomplete .ac-del-prompt-btn');
-  await expect(removeButtons).toHaveCount(2);
-  const boxes = await page.evaluate(() => {
-    const ac = document.getElementById('autocomplete').getBoundingClientRect();
-    const buttons = [...document.querySelectorAll('#autocomplete .ac-del-prompt-btn')]
-      .map(btn => btn.getBoundingClientRect());
-    return {
-      acLeft: ac.left,
-      acRight: ac.right,
-      buttons: buttons.map(btn => ({ left: btn.left, right: btn.right })),
-    };
+    const autocomplete = page.locator('#autocomplete');
+    const removeButtons = page.locator('#autocomplete .ac-del-prompt-btn');
+    await expect(removeButtons).toHaveCount(2);
+    const boxes = await page.evaluate(() => {
+      const ac = document.getElementById('autocomplete').getBoundingClientRect();
+      const buttons = [...document.querySelectorAll('#autocomplete .ac-del-prompt-btn')]
+        .map(btn => btn.getBoundingClientRect());
+      return {
+        acLeft: ac.left,
+        acRight: ac.right,
+        buttons: buttons.map(btn => ({ left: btn.left, right: btn.right })),
+      };
+    });
+    for (const btn of boxes.buttons) {
+      expect(btn.left).toBeGreaterThanOrEqual(boxes.acLeft);
+      expect(btn.right).toBeLessThanOrEqual(boxes.acRight);
+    }
+    const previews = autocomplete.getByRole('button', { name: 'View full prompt' });
+    await expect(previews).toHaveCount(2);
+    await expect(autocomplete.locator('.ac-prompt-label + .ac-preview-btn + .ac-route-btn')).toHaveCount(2);
+    if (width === 1000) await previews.first().press('Enter');
+    else await previews.first().click();
+    const preview = autocomplete.locator(width === 390 ? '.ac-item > .ac-full-prompt' : '.ac-list + .ac-full-prompt');
+    await expect(preview).toBeVisible();
+    await expect(previews.first()).toHaveAttribute('aria-expanded', 'true');
+    await expect(preview).toHaveAccessibleName('Full prompt');
+    if (width === 390) await preview.focus();
+    await expect(preview).toBeFocused();
+    if (width === 1000) {
+      const inlinePreview = autocomplete.locator('.ac-item > .ac-full-prompt');
+      await page.setViewportSize({ width: 390, height: 844 });
+      await expect(inlinePreview).toBeFocused();
+      await page.setViewportSize({ width, height: 844 });
+      await expect(preview).toBeFocused();
+      await page.setViewportSize({ width, height: 260 });
+      await expect(inlinePreview).toBeFocused();
+      await page.setViewportSize({ width, height: 844 });
+      await expect(preview).toBeFocused();
+    }
+    await expect(autocomplete).toHaveClass(/open/);
+    await expect(page.locator('#input')).toHaveValue('This');
+    const firstPrompt = await preview.textContent();
+    await previews.last().click();
+    await expect(preview).not.toHaveText(firstPrompt);
+    await previews.last().click();
+    await expect(preview).toHaveCount(0);
+    await expect(previews.last()).toHaveAttribute('aria-expanded', 'false');
+    await expect(autocomplete).toHaveClass(/open/);
+    if (width === 1000) {
+      await page.fill('#input', 'Review recent changes and include');
+      await expect(autocomplete.locator('.ac-prompt-label')).toHaveCount(1);
+      const previewButton = autocomplete.locator('.ac-preview-btn');
+      await expect(previewButton).toBeHidden();
+      await page.setViewportSize({ width: 390, height: 844 });
+      await expect(previewButton).toBeVisible();
+      await page.setViewportSize({ width, height: 844 });
+      await expect(previewButton).toBeHidden();
+    }
+    const composer = page.locator('#input');
+    await composer.fill('This');
+    await previews.last().click();
+    const fullPrompt = await preview.textContent();
+    await preview.click();
+    await expect(composer).toHaveValue(fullPrompt);
+    await expect(composer).toBeFocused();
+    await expect(autocomplete).toBeHidden();
+    if (width === 1000) {
+      await composer.fill('This');
+      await previews.first().press('Enter');
+      await expect(preview).toBeFocused();
+      const keyboardPrompt = await preview.textContent();
+      await page.keyboard.down('Enter');
+      await page.keyboard.down('Enter');
+      await expect(preview).toBeFocused();
+      await page.keyboard.up('Enter');
+      await expect(composer).toHaveValue(keyboardPrompt);
+      await expect(composer).toBeFocused();
+      await expect(autocomplete).toBeHidden();
+    }
   });
-  for (const btn of boxes.buttons) {
-    expect(btn.left).toBeGreaterThanOrEqual(boxes.acLeft);
-    expect(btn.right).toBeLessThanOrEqual(boxes.acRight);
-  }
-  await expect(autocomplete).toContainText('This is a very long saved prompt');
-});
+}
 
 test('bare default prompts are recorded without a default route chip', async ({ page }) => {
   await mockBackend(page);
@@ -1278,7 +1343,7 @@ test('Backspace and chip click show the same scrollable route history and preser
     topic: 'squid', agent: 'codex', adhoc: false, lookback: 0,
   })));
   await page.goto('/');
-  await expect.poll(() => page.evaluate(() => promptHistoryLoaded)).toBe(true);
+  await page.waitForFunction(() => typeof promptHistoryLoaded !== 'undefined' && promptHistoryLoaded);
 
   const composer = page.locator('#input');
   const chip = page.locator('#topic-chip');
@@ -1377,7 +1442,7 @@ test('Editing an expanded route switches between agent suggestions, topic sugges
     topic: 'squid', agent: 'codex', adhoc: true, lookback: 12,
   })));
   await page.goto('/');
-  await expect.poll(() => page.evaluate(() => promptHistoryLoaded)).toBe(true);
+  await page.waitForFunction(() => typeof promptHistoryLoaded !== 'undefined' && promptHistoryLoaded);
 
   const composer = page.locator('#input');
   await composer.fill('fix the bug');

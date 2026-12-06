@@ -5738,6 +5738,7 @@ button {
   }
 
   #view-chat > #autocomplete {
+    --ac-inline-preview: 1;
     --panel-bottom: calc(max(var(--composer-controls-height), var(--compact-draft-height)) + var(--composer-row-gap));
   }
 
@@ -5853,6 +5854,47 @@ button {
   text-overflow: ellipsis;
   white-space: nowrap;
 }
+.ac-preview-btn {
+  flex: 0 0 auto;
+  margin-inline-start: 0.3rem;
+  padding: 0 0.2rem;
+  border: 0;
+  background: transparent;
+  color: var(--text-muted);
+  font: inherit;
+  cursor: pointer;
+}
+.ac-preview-btn::before { content: "▼"; font-size: 0.65rem; }
+.ac-preview-btn[aria-expanded="true"]::before { content: "▲"; }
+.ac-preview-btn:hover { color: var(--text); }
+.ac-preview-btn[aria-expanded="true"] { color: var(--accent-light); }
+.ac-item:has(.ac-preview-btn[aria-expanded="true"]) {
+  box-shadow: inset 2px 0 var(--accent-dim);
+}
+.ac-item:has(.ac-preview-btn[aria-expanded="true"]):not(.selected, :hover) {
+  background: var(--surface-3);
+}
+#autocomplete:has(.ac-full-prompt) { max-height: 300px; }
+.ac-full-prompt {
+  flex-shrink: 0;
+  max-height: min(7rem, 25vh);
+  min-height: 0;
+  overflow: auto;
+  overscroll-behavior: contain;
+  padding: 0.4rem 0.75rem;
+  border-top: 1px solid var(--border);
+  background: var(--surface-3);
+  color: var(--text-muted);
+  font-size: var(--text-body);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  cursor: pointer;
+  user-select: text;
+}
+.ac-item > .ac-full-prompt {
+  margin-top: 0.35rem;
+  font-size: inherit;
+}
 .ac-label :is(.ac-topic, .ac-cmd) { color: var(--accent-dim); }
 .ac-label .ac-agent { color: var(--agent-color, #848899); }
 .ac-meta  { color: var(--text-ghost); font-size: var(--text-body); margin-left: auto; padding-left: 0.5rem; white-space: nowrap; flex-shrink: 0; }
@@ -5945,7 +5987,7 @@ button {
   scrollbar-width: thin;
   -webkit-overflow-scrolling: touch;
 }
-.ac-prompt-label + .ac-route-btn { margin: 0 0 0 0.4rem; }
+:is(.ac-prompt-label, .ac-preview-btn) + .ac-route-btn { margin: 0 0 0 0.4rem; }
 .ac-route-btn::-webkit-scrollbar { height: 4px; }
 .ac-route-btn::-webkit-scrollbar-thumb { background: var(--border); border-radius: 999px; }
 .ac-route-btn:hover { border-color: var(--accent-dim); background: var(--surface-2); }
