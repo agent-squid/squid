@@ -845,17 +845,31 @@ test('file viewer editor can find text and jump to lines', async ({ page }) => {
 test('mobile file viewer breadcrumb starts at the path end', async ({ page }) => {
   await mockApp(page);
   await page.setViewportSize({ width: 390, height: 800 });
-  await page.route('**/localfile**', route => route.fulfill({
-    status: 200,
-    contentType: 'text/plain',
-    body: 'file contents',
-  }));
+  let releaseFile;
+  const pendingFile = new Promise(resolve => { releaseFile = resolve; });
+  await page.route('**/localfile**', async route => {
+    await pendingFile;
+    await route.fulfill({
+      status: 200,
+      contentType: 'text/plain',
+      body: 'file contents',
+    });
+  });
 
   await page.goto('/');
-  await page.evaluate(() => openFileViewer('/tmp/work/project/src/components/deeply/nested/file.md'));
+  await page.evaluate(() => openFileViewer('/tmp/work/project/src/components/deeply/nested/folder-with-a-long-name/file.md'));
 
-  await expect(page.locator('#file-modal-breadcrumb')).toContainText('file.md');
-  await expect.poll(() => page.locator('#file-modal-breadcrumb').evaluate(el => el.scrollLeft)).toBeGreaterThan(0);
+  const breadcrumb = page.locator('#file-modal-breadcrumb');
+  await expect(breadcrumb).toContainText('file.md');
+  await expect.poll(() => breadcrumb.evaluate(el => el.scrollLeft)).toBeGreaterThan(0);
+  await expect.poll(() => breadcrumb.evaluate(el =>
+    Math.abs(el.scrollWidth - el.clientWidth - el.scrollLeft)
+  )).toBeLessThanOrEqual(1);
+
+  await breadcrumb.evaluate(el => { el.scrollLeft = 0; });
+  releaseFile();
+  await expect(page.locator('#file-modal-body')).toContainText('file contents');
+  await expect.poll(() => breadcrumb.evaluate(el => el.scrollLeft)).toBe(0);
 });
 
 test('analytics measures dropdown controls cost and quota columns independently', async ({ page }) => {

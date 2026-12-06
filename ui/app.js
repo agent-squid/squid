@@ -729,7 +729,7 @@ function initMobileViewNavigation() {
   let swipeStart = null;
   const EDGE_EXCLUSION = 24; // px from screen edge reserved for OS back-gesture; don't start our swipe there
   const ignoredSwipeTarget = target => !!target.closest(
-    'input, textarea, select, button, a, [contenteditable="true"], .cm-editor, #input-area, #stats-content, #file-modal-body, iframe'
+    'input, textarea, select, button, a, [contenteditable="true"], .cm-editor, #input-area, #stats-content, #file-modal-breadcrumb, #file-modal-body, iframe'
   );
 
   app.addEventListener('pointerdown', e => {
@@ -20599,6 +20599,7 @@ function openFileViewer(initialPath, initialLine, initialEndLine, inlineContaine
 
   const breadcrumb = document.createElement('div');
   breadcrumb.id = 'file-modal-breadcrumb';
+  let breadcrumbPath;
 
   const actions = document.createElement('div');
   actions.className = 'fv-header-actions';
@@ -20806,6 +20807,7 @@ function openFileViewer(initialPath, initialLine, initialEndLine, inlineContaine
   }
 
   function updateNav() {
+    const wasAtPathEnd = breadcrumb.scrollWidth - breadcrumb.clientWidth - breadcrumb.scrollLeft <= 1;
     backBtn.disabled = historyIdx === 0;
     fwdBtn.disabled = historyIdx === navHistory.length - 1;
     homeBtn.disabled = !path;
@@ -20825,6 +20827,7 @@ function openFileViewer(initialPath, initialLine, initialEndLine, inlineContaine
       copyBtn.hidden = true;
       deleteBtn.hidden = true;
       breadcrumb.textContent = 'Files';
+      breadcrumbPath = null;
       return;
     }
     copyBtn.hidden = false;
@@ -20840,6 +20843,11 @@ function openFileViewer(initialPath, initialLine, initialEndLine, inlineContaine
     const isText = isFile && (pathIsText || _isTextPath(path));
     editBtn.hidden = !isText;
     historyBtn.hidden = !isText;
+    if (breadcrumbPath === path) {
+      if (wasAtPathEnd) breadcrumb.scrollLeft = breadcrumb.scrollWidth;
+      return;
+    }
+    breadcrumbPath = path;
     breadcrumb.innerHTML = '';
     const parts = path.split('/').filter(Boolean);
     const addSep = () => {
@@ -20868,9 +20876,7 @@ function openFileViewer(initialPath, initialLine, initialEndLine, inlineContaine
       const isLast = i === parts.length - 1;
       addCrumb(part, isLast ? null : '/' + parts.slice(0, i + 1).join('/'));
     });
-    if (window.matchMedia?.('(720px < width <= 768px)').matches) {
-      requestAnimationFrame(() => { breadcrumb.scrollLeft = breadcrumb.scrollWidth; });
-    }
+    breadcrumb.scrollLeft = breadcrumb.scrollWidth;
   }
 
   // ── Events ───────────────────────────────────────────────────────────────────

@@ -1100,12 +1100,12 @@ test('mobile right-swipe goes back to the previous view via history', async ({ p
   await page.setViewportSize({ width: 390, height: 720 });
   await page.goto('/');
 
-  const swipeRight = async () => {
-    await page.locator('#app').evaluate(app => {
-      app.dispatchEvent(new PointerEvent('pointerdown', {
+  const swipeRight = async target => {
+    await page.locator(target).evaluate(element => {
+      element.dispatchEvent(new PointerEvent('pointerdown', {
         bubbles: true, clientX: 60, clientY: 240, pointerId: 1, pointerType: 'touch',
       }));
-      app.dispatchEvent(new PointerEvent('pointerup', {
+      element.dispatchEvent(new PointerEvent('pointerup', {
         bubbles: true, clientX: 350, clientY: 245, pointerId: 1, pointerType: 'touch',
       }));
     });
@@ -1118,8 +1118,19 @@ test('mobile right-swipe goes back to the previous view via history', async ({ p
   await page.locator('#hamburger-menu').getByRole('button', { name: 'Files' }).click();
   await expect(page.locator('#view-files')).toHaveClass(/active/);
 
+  await page.evaluate(() => {
+    window.historyBackCalls = 0;
+    const back = history.back.bind(history);
+    history.back = () => {
+      window.historyBackCalls++;
+      back();
+    };
+  });
+  await swipeRight('#view-files #file-modal-breadcrumb');
+  expect(await page.evaluate(() => window.historyBackCalls)).toBe(0);
+
   // Right-swipe → back to Chat
-  await swipeRight();
+  await swipeRight('#app');
   await expect(page.locator('#view-chat')).toHaveClass(/active/);
 
   // Navigate to Agents via hamburger → pushes another history entry

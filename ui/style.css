@@ -2855,7 +2855,7 @@ body {
 .fv-crumb { color: #5a5a7a; text-decoration: none; padding: 0 0.1rem; border-radius: 2px; }
 .fv-crumb:hover { color: #aaa; }
 .fv-crumb-current { color: #999; }
-.fv-crumb-sep { color: #333348; padding: 0 0.05rem; user-select: none; }
+.fv-crumb-sep { color: var(--text-mid); padding: 0 0.05rem; user-select: none; }
 .fv-header-actions { display: flex; gap: 0.05rem; flex-shrink: 0; align-items: center; }
 .fv-action-btn {
   display: inline-flex;
@@ -3625,15 +3625,11 @@ body {
   }
   #file-modal-breadcrumb {
     grid-area: 2 / 1 / 3 / -1;
-    display: block;
-    overflow: visible;
-    white-space: normal;
+    background: var(--surface-2);
+    border-radius: 4px;
+    padding: 0.2rem 0.35rem;
   }
   #file-modal-breadcrumb .fv-crumb {
-    display: inline-block;
-    max-width: 100%;
-    overflow-wrap: anywhere;
-    vertical-align: top;
     color: var(--text-muted);
   }
   #file-modal-breadcrumb .fv-crumb-current {
