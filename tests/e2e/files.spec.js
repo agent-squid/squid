@@ -68,6 +68,19 @@ test('Files menu opens configured roots and browses into files', async ({ page }
   await expect(page.locator('#file-modal-body')).toContainText('Editable file');
   await expect(page.getByRole('button', { name: 'Edit file' })).toBeVisible();
 
+  await page.getByRole('button', { name: 'Back' }).click();
+  await page.locator('.nav-tab[data-view="chat"]').click();
+  await page.evaluate(() => { void openFileViewer('/tmp/chat-note.md'); });
+  await expect(page.locator('#file-modal #file-modal-breadcrumb')).toContainText('chat-note.md');
+  await expect(page.locator('#file-modal').getByRole('button', { name: 'Back' })).toBeDisabled();
+  await page.locator('#file-modal').getByRole('button', { name: 'Close' }).click();
+
+  await page.locator('.nav-tab[data-view="files"]').click();
+  await expect(page.locator('#file-modal-breadcrumb')).toContainText('tmp/work/project');
+  await expect(page.getByRole('button', { name: 'Back' })).toBeEnabled();
+  await page.getByRole('button', { name: 'Forward' }).click();
+  await expect(page.locator('#file-modal-breadcrumb')).toContainText('README.md');
+
   await page.getByRole('button', { name: 'File roots' }).click();
   await expect(page.locator('#file-modal-breadcrumb')).toHaveText('Files');
   await expect(page.getByRole('button', { name: 'File roots' })).toBeDisabled();
@@ -848,6 +861,43 @@ test('html preview stays in file viewer and back returns to source', async ({ pa
   await page.evaluate(() => history.back());
   await expect(page.locator('#file-modal-body iframe.fv-web-preview')).toHaveCount(0);
   await expect(page.locator('#file-modal-body')).toContainText('<h1>Community</h1>');
+});
+
+test('mobile Chat navigation skips the browser preview entry and Files restores it', async ({ page }) => {
+  await mockApp(page);
+  await page.setViewportSize({ width: 390, height: 800 });
+  await page.addInitScript(() => localStorage.setItem('squid_fv_last_path_browser', '/tmp/page.html'));
+  await page.route(url => url.pathname === '/localfile', route => route.fulfill({
+    contentType: 'text/html', body: '<!doctype html><h1>Preview</h1>',
+  }));
+  const openView = async name => {
+    await page.locator('#hamburger-btn').click();
+    await page.locator('#hamburger-menu').getByRole('button', { name, exact: true }).click();
+  };
+  await page.goto('/');
+  await openView('Files');
+  await page.getByRole('button', { name: 'Preview', exact: true }).click();
+  const preview = page.locator('#view-files iframe.fv-web-preview');
+  await expect(preview).toBeVisible();
+
+  await openView('Chat');
+  await expect(page.locator('#view-chat')).toHaveClass(/active/);
+  await expect.poll(() => page.evaluate(() => history.state?.squidView)).toBe('chat');
+
+  await openView('Files');
+  await expect(preview).toBeVisible();
+  await page.evaluate(() => history.back());
+  await expect(page.locator('#view-chat')).toHaveClass(/active/);
+
+  await openView('Files');
+  await expect(preview).toBeVisible();
+  await page.getByRole('button', { name: 'Back', exact: true }).click();
+  await expect(preview).toHaveCount(0);
+  await page.getByRole('button', { name: 'Forward', exact: true }).click();
+  await expect(preview).toBeVisible();
+  await page.evaluate(() => history.back());
+  await expect(preview).toHaveCount(0);
+  await expect.poll(() => page.evaluate(() => history.state?.squidView)).toBe('files');
 });
 
 test('plain text file has no preview button', async ({ page }) => {

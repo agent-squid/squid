@@ -7,6 +7,8 @@ updated: 2026-08-15
 
 [ADR-0058](0058-persistent-credential-profiles.md) proposes targeting a
 dedicated Codex subscription provider through the scoped login flow.
+[ADR-0063](0063-dedicated-agy-profiles.md) adds interactive AGY setup and
+quick OAuth for a dedicated Antigravity profile.
 
 ## Context and Problem Statement
 

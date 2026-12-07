@@ -93,6 +93,23 @@ test('staged files clear across trees and stay cleared on return', () => {
   assert.equal(cart.getAttachedFiles('work').length, 0);
 });
 
+test('attachments delivered after switching trees stay used in their original tree', () => {
+  const cart = setup();
+  const topic = 'work';
+  const path = '/sent.txt';
+  cart.sessionStorage.setItem('attachedFiles', JSON.stringify({ root: topic, items: [{ path }] }));
+  const settle = cart.trackAttachmentSend({ topic }, cart.getAttachedFiles(topic));
+  cart.clearAttachmentsForTreeSwitch('other');
+  cart.setAttachedFiles([{ path: '/other.txt' }], 'other');
+  settle(true);
+
+  assert.equal(cart.getAttachedFiles('other')[0].path, '/other.txt');
+  const [file] = cart.getAttachedFiles('work.sibling');
+  assert.equal(file.path, path);
+  assert.equal(file.used, true);
+  assert.equal(file.selected, false);
+});
+
 test('automatic lookback uses the last visible replies across routes', () => {
   const cart = setup();
   assert.deepEqual(Array.from(cart._activeLookbackItems('work.first', true, 2), item => item.id), [2, 3]);
@@ -344,13 +361,14 @@ test('missing files stay in the cart and recover their previous selection', asyn
   assert.equal(cart._attachedFilesState([target], cart.getAttachedFiles(target.topic)).selected[0].path, path);
 });
 
-test('an old send cannot consume a file restaged after switching trees', () => {
+test('an old send cannot consume an explicitly replaced file after switching trees', () => {
   const cart = setup();
   const topic = 'work';
   const path = '/draft.txt';
   cart.setAttachedFiles([{ path }], topic);
   const settle = cart.trackAttachmentSend({ topic }, cart.getAttachedFiles(topic));
   cart.clearAttachmentsForTreeSwitch('other');
+  cart.setAttachedFiles([], topic);
   cart.setAttachedFiles([{ path }], topic);
   settle(true);
   assert.equal(cart._attachedFilesState([{ topic }], cart.getAttachedFiles(topic)).selected[0].path, path);
@@ -538,6 +556,23 @@ test('a late acknowledgment restores attachment tracking after local timeout cle
   assert.equal(cart.getAttachedFiles(topic)[0].selected, false);
 });
 
+test('an early quota refresh leaves context pending until the stored turn settles', async () => {
+  const events = [];
+  const context = vm.createContext({
+    msgId: 42, quotaFinalized: true,
+    settleAttachments: success => events.push(['attachments', success]),
+    clearPendingContext: () => events.push(['context']),
+    savePendingCartTurn: (id, value) => events.push(['recovery', id, value]),
+  });
+  const start = source.indexOf('  async function finalizeQuotaTracking(');
+  const end = source.indexOf('  function attachMsgId(', start);
+  vm.runInContext(source.slice(start, end), context);
+  await context.finalizeQuotaTracking({ statusKnown: false });
+  assert.deepEqual(events, []);
+  await context.finalizeQuotaTracking();
+  assert.deepEqual(events, [['attachments', false], ['context'], ['recovery', 42, null]]);
+});
+
 test('refresh restores the sending badge on its route until the stored turn settles', async () => {
   for (const status of ['done', 'cancelled']) {
     const sender = setup();
@@ -548,6 +583,7 @@ test('refresh restores the sending badge on its route until the stored turn sett
 
     const cart = setup({}, sender.localStorage);
     cart.sessionStorage = sender.sessionStorage;
+    cart.clearAttachmentsForTreeSwitch('other');
     let destination = target;
     cart._currentContextTarget = () => destination;
     cart._topicMemoryState = () => ({ exists: false });
@@ -591,11 +627,15 @@ test('realtime completion retries an unavailable or pending status before releas
   let finalized = 0;
   const context = vm.createContext({
     msgId: 42, lastSessionId: null, turnStatus: 'pending', resolvedAgent: null,
+    topic: 'work', adhoc: false, nativeShell: false, _sessionIds: {},
     startStatusFallback: id => fallback.push(id),
-    markSessionContextDelivered: id => delivered.push(id),
+    markSessionContextDelivered(id) {
+      assert.equal(context._sessionIds['work@echo'], id);
+      delivered.push(id);
+    },
     finalizeQuotaTracking: () => { finalized++; },
   });
-  const start = source.indexOf('          onSettled: data => {');
+  const start = source.indexOf('          onSettled: (data, streamEnded) => {');
   const end = source.indexOf('          onProcessing:', start);
   const { onSettled } = vm.runInContext('({' + source.slice(start, end) + '})', context);
 

@@ -56,6 +56,7 @@ window.scrollTo(0, 0);
   function setVh() {
     const h = window.visualViewport?.height ?? window.innerHeight;
     document.body.style.height = h + 'px';
+    document.body.style.setProperty('--visual-height', `${h}px`);
     document.body.classList.toggle('short-viewport', h <= 240);
     document.body.style.setProperty('--composer-max-height', `${h * 0.34}px`);
   }
@@ -660,10 +661,17 @@ function switchView(name) {
   setTimeout(() => { void checkConnectionHealth(); }, 0);
 }
 
+function mobileViewDepthToChat() {
+  const state = history.state;
+  const inlinePreview = currentView === 'files' && state?.squidView === 'files'
+    && state.squidFilePreview && !state.squidFileViewer;
+  return _mobileViewHistoryDepth + (inlinePreview ? 1 : 0);
+}
+
 function navigateView(name, { recordHistory = true } = {}) {
   if (name === currentView) return;
   if (recordHistory && name === 'chat' && isMobileViewport() && _mobileViewHistoryDepth > 0 && history.go) {
-    const depth = _mobileViewHistoryDepth;
+    const depth = mobileViewDepthToChat();
     _mobileViewHistorySkip = depth;
     _mobileViewHistoryDepth = 0;
     switchView(name);
@@ -680,7 +688,7 @@ function navigateView(name, { recordHistory = true } = {}) {
 function navigateViewFromHistoryAnchor(anchorName, name) {
   if (name === currentView) return;
   if (name === 'chat' && isMobileViewport() && _mobileViewHistoryDepth > 0 && history.go) {
-    const depth = _mobileViewHistoryDepth;
+    const depth = mobileViewDepthToChat();
     _mobileViewHistorySkip = depth;
     _mobileViewHistoryDepth = 0;
     switchView(name);
@@ -713,11 +721,11 @@ function initMobileViewNavigation() {
       return;
     }
     if (e.state?.squidMediaViewer) return;
-    if (_fvHandlePopState?.(e)) return;
     const name = e.state?.squidView || 'chat';
     if (_mobileViewHistorySkip > 0) {
       _mobileViewHistorySkip = 0;
     } else {
+      if (_fvHandlePopState?.(e)) return;
       _mobileViewHistoryDepth = Math.max(0, _mobileViewHistoryDepth - 1);
     }
     switchView(name);
@@ -5481,6 +5489,7 @@ const authPanelTitle = document.getElementById('auth-panel-title');
 const authPanelTerm = document.getElementById('auth-panel-term');
 const authPanelKeypad = document.getElementById('auth-panel-keypad');
 const authPanelCancelBtn = document.getElementById('auth-panel-cancel-btn');
+const authPanelAgySetupBtn = document.getElementById('auth-panel-agy-setup-btn');
 const authPanelRetryBtn = document.getElementById('auth-panel-retry-btn');
 const authPanelUnlockBtn = document.getElementById('auth-panel-unlock-btn');
 const agentsAuthPanel = document.getElementById('agents-auth-panel');
@@ -5580,9 +5589,9 @@ function _setCatalogOperationBusy(busy) {
 
 // Read the rendered buffer so ANSI styling and URLs wrapped across PTY rows
 // never leak into the device-code UI. Unknown output stays available in details.
-function authPromptText(buffer) {
+function authPromptText(buffer, start = 0) {
   let text = '';
-  for (let i = 0; i < buffer.length; i++) {
+  for (let i = start; i < buffer.length; i++) {
     const line = buffer.getLine(i);
     if (!line) continue;
     text += (line.isWrapped ? '' : '\n') + line.translateToString(true);
@@ -5635,6 +5644,32 @@ function terminalWebPrompt(buffer, endpoints) {
   return { url: url || null, code: null, success: false };
 }
 
+function agySetupWebUrl(buffer) {
+  // AGY hard-wraps the URL in both its browser-launch screen and its
+  // terminal-only flow. Wait for the code prompt or the closing rule.
+  const text = authPromptText(buffer, buffer.baseY);
+  const start = [...text.matchAll(/(?:^|[ \t])(?=https:\/\/)/gm)].at(-1);
+  if (!start) return null;
+  const frame = text.slice(start.index + start[0].length);
+  const rows = frame.match(/^((?:[ \t]*[^\s<>"│─]+[ \t]*│?\n)+?)(?:[ \t]*[└├╰╭╞]?[─━═]{3,}|[ \t]*\n[ \t]*If you aren['’]t automatically redirected)/)?.[1];
+  const url = rows
+    ? rows.split('\n').map(row => row.replace(/│$/, '').trim()).join('')
+    : terminalWebPrompt(buffer, [
+      'https://accounts.google.com/o/oauth2/auth',
+      'https://accounts.google.com/o/oauth2/v2/auth',
+    ]).url;
+  if (!url || (!rows && !frame.startsWith(url))) return null;
+  try {
+    const parsed = new URL(url);
+    if (parsed.protocol !== 'https:' || parsed.username || parsed.password) return null;
+    if (parsed.origin !== 'https://accounts.google.com') return null;
+    const required = ['client_id', 'redirect_uri', 'response_type', 'state'];
+    if (!/^\/o\/oauth2\/(?:v2\/)?auth$/.test(parsed.pathname)
+        || !required.every(key => parsed.searchParams.get(key))) return null;
+    return url;
+  } catch { return null; }
+}
+
 // Recover completion even if the browser suspended the auth event stream.
 function monitorDeviceLogin(session, finishExit) {
   let checking = false;
@@ -5667,16 +5702,18 @@ function monitorDeviceLogin(session, finishExit) {
 }
 
 async function openAuthPanel(harness, onSuccessRetry, opts = {}) {
-  const mode = opts.mode || 'login';
   const model = opts.model || null;
   const provider = opts.provider || null;
+  const agyAuth = harness === 'antigravity';
+  const mode = opts.mode || (agyAuth ? 'setup' : 'login');
+  const agySetup = agyAuth && mode === 'setup';
   const providerLabel = provider ? (_providerMetadata[provider]?.label || provider) : null;
   const isApiOperation = mode === 'pull' || mode === 'remove';
   // "unlock" (the macOS keychain-unlock remediation) reuses the plain login
   // panel — it's triggered from inside an in-progress cursor login and should
   // replace that same panel's content, not the separate Agents catalog panel
   // that install/pull/remove use.
-  const isCatalogOperation = mode !== 'login' && mode !== 'unlock';
+  const isCatalogOperation = !['login', 'unlock', 'setup'].includes(mode);
   const panel = isCatalogOperation ? agentsAuthPanel : authPanel;
   const panelTitle = isCatalogOperation ? agentsAuthPanelTitle : authPanelTitle;
   const panelTerm = isCatalogOperation ? agentsAuthPanelTerm : authPanelTerm;
@@ -5693,11 +5730,31 @@ async function openAuthPanel(harness, onSuccessRetry, opts = {}) {
   panelRetryBtn.hidden = true;
   if (!isCatalogOperation) authPanelUnlockBtn.hidden = true;
   if (isCatalogOperation) agentsAuthPanelRestartBtn.hidden = true;
-  panelTitle.textContent = providerLabel ? `Sign in to ${providerLabel}` : _authPanelTitle(harness, mode, model);
+  const agyProfileLabel = provider ? (providerLabel === provider ? provider : `${providerLabel} (${provider})`) : 'Host login';
+  panelTitle.textContent = agySetup ? `AGY setup · ${agyProfileLabel}`
+    : agyAuth && mode === 'login' ? `Google sign-in · ${agyProfileLabel}`
+    : providerLabel ? `Sign in to ${providerLabel}` : _authPanelTitle(harness, mode, model);
+  if (!isCatalogOperation) {
+    authPanelAgySetupBtn.hidden = !agyAuth;
+    authPanelAgySetupBtn.disabled = agyAuth;
+    authPanelAgySetupBtn.textContent = agySetup ? 'Quick Google sign-in' : 'Open AGY setup';
+    authPanelCancelBtn.querySelector('.close-desktop').textContent = agySetup ? '×' : 'Esc';
+  }
   panelTerm.innerHTML = '';
   const claudeLogin = harness === 'claudecode' && mode === 'login';
   const cursorLogin = harness === 'cursor' && mode === 'login';
   const agyLogin = harness === 'antigravity' && mode === 'login';
+  if (!isCatalogOperation) {
+    document.getElementById('auth-panel-agy-keychain-hint').hidden = !(provider && (agyLogin || mode === 'setup'));
+  }
+  const agyProfileQuota = harness === 'antigravity' && provider && gaugeTypeFor(provider) === 'antigravity';
+  const clearAgyQuota = () => {
+    if (!agyProfileQuota) return;
+    const state = quotaStateFor(provider);
+    state.authGeneration = (state.authGeneration ?? 0) + 1;
+    state.raw = null;
+    showQuotaError(provider, 'Refresh AGY usage after sign-in');
+  };
   const pasteLogin = claudeLogin || agyLogin;
   const deviceLogin = (harness === 'codex' || pasteLogin || cursorLogin) && mode === 'login';
   const deviceUi = document.getElementById('codex-device-login');
@@ -5791,6 +5848,20 @@ async function openAuthPanel(harness, onSuccessRetry, opts = {}) {
     theme: { background: '#13131c' },
   });
   term.open(panelTerm);
+  const agyOpen = document.getElementById('auth-panel-agy-open');
+  if (!isCatalogOperation) {
+    agyOpen.hidden = true;
+    agyOpen.removeAttribute('href');
+  }
+  if (agySetup) {
+    term.onWriteParsed(() => {
+      if (_authSession?.term !== term || !_authSession.running) return;
+      const url = agySetupWebUrl(term.buffer.active);
+      agyOpen.hidden = !url;
+      if (url) agyOpen.href = url;
+      else agyOpen.removeAttribute('href');
+    });
+  }
   if (deviceLogin) term.onWriteParsed(() => {
     if (_authSession?.term !== term || !_authSession.running) return;
     const buffer = term.buffer.active;
@@ -5874,10 +5945,9 @@ async function openAuthPanel(harness, onSuccessRetry, opts = {}) {
     },
   });
 
-  // Esc closes the auth panel (xterm.js swallows Esc for escape sequences,
-  // so it never reaches the document-level closeEscSurfaces handler).
+  // AGY owns Escape while its terminal is focused, including in auth menus.
   term.attachCustomKeyEventHandler((e) => {
-    if (e.type === 'keydown' && e.key === 'Escape') { closeAuthPanel(); return false; }
+    if (!agySetup && e.type === 'keydown' && e.key === 'Escape') { closeAuthPanel(); return false; }
     return true;
   });
 
@@ -5908,6 +5978,7 @@ async function openAuthPanel(harness, onSuccessRetry, opts = {}) {
     }, 150);
   };
   window.addEventListener('resize', handleResize);
+  window.visualViewport?.addEventListener('resize', handleResize);
 
   _authSession = { id: null, harness, mode, model, provider, providerLabel, panel, panelTitle, panelTerm,
     panelRetryBtn, anchor, term, fitAddon, handleResize, onSuccessRetry, running: true };
@@ -5930,6 +6001,7 @@ async function openAuthPanel(harness, onSuccessRetry, opts = {}) {
     if (_authSession?.term !== term || !_authSession.running) return;
     _authSession.stopCompletionMonitor?.();
     _authSession.running = false;
+    if (agyProfileQuota) void fetchQuotaForBackend(provider, true);
     if (isCatalogOperation) _setCatalogOperationBusy(false);
     if (code === 0) {
       const retry = _authSession?.onSuccessRetry;
@@ -5938,7 +6010,9 @@ async function openAuthPanel(harness, onSuccessRetry, opts = {}) {
       // onSuccessRetry (wired by the unlock affordance below) re-open the
       // original cursor login, rather than staying open like a catalog
       // install/pull/remove result does.
-      if (finishedMode && finishedMode !== 'login' && finishedMode !== 'unlock') {
+      if (finishedMode === 'setup') {
+        panelTitle.textContent = 'AGY setup exited';
+      } else if (isCatalogOperation) {
         const binaryInstalled = finishedMode === 'install';
         panelTitle.textContent = _authPanelDoneTitle(harness, mode, model) +
           (binaryInstalled ? ' — restart required' : '');
@@ -5959,7 +6033,7 @@ async function openAuthPanel(harness, onSuccessRetry, opts = {}) {
         showCmdFeedback(`${label} login successful.${retry ? ' Retrying your request…' : ''}`)
           .setAttribute('role', 'status');
         session.loginSucceeded = true;
-        if (session.provider && _providerMetadata[session.provider]?.dedicated_login
+        if (session.provider && !agyLogin && _providerMetadata[session.provider]?.dedicated_login
             && quotaConfigFor(session.provider)) {
           const state = quotaStateFor(session.provider);
           if (gaugeTypeFor(session.provider) === 'codex') {
@@ -6042,7 +6116,11 @@ async function openAuthPanel(harness, onSuccessRetry, opts = {}) {
       }
       return;
     }
+    if (agyAuth && (data || transportMode === 'websocket' || authError?.realtimeCommandResult)) {
+      authPanelAgySetupBtn.disabled = false;
+    }
     if (data && data.ok === true) {
+      clearAgyQuota();
       // The PTY execs its allowlisted argv directly, without a shell prompt to
       // echo it. Show the exact server-derived command before replay/live output.
       if (!isApiOperation) term.write(`$ ${data.command}\r\n\r\n`);
@@ -6106,6 +6184,7 @@ async function openAuthPanel(harness, onSuccessRetry, opts = {}) {
     }
     return;
   }
+  if (agyAuth) authPanelAgySetupBtn.disabled = false;
   if (!res || !res.ok) {
     term.write(((data.detail || data.error) || 'Failed to start').replace(/\n/g, '\r\n'));
     if (deviceLogin) deviceStatus.textContent = 'Could not start login. Open terminal details for the error.';
@@ -6117,6 +6196,7 @@ async function openAuthPanel(harness, onSuccessRetry, opts = {}) {
   }
 
   if (!isApiOperation) term.write(`$ ${data.command}\r\n\r\n`);
+  clearAgyQuota();
   const es = new EventSource(`/auth/session/${data.id}/events`);
   _authSession = { id: data.id, harness, mode, model, provider, providerLabel, panel, panelTitle, panelTerm,
     panelRetryBtn, anchor, es, term, fitAddon, handleResize, onSuccessRetry, running: true, transport: 'sse' };
@@ -6157,21 +6237,25 @@ async function cancelAuthSession(id, transport) {
 async function closeAuthPanel({ refreshCatalog = true, cancelSession = true } = {}) {
   const session = _authSession;
   _authSession = null;
+  let cancellation;
   if (session) {
     clearTimeout(session.successTimer);
     session.stopCompletionMonitor?.();
-    if (session.handleResize) window.removeEventListener('resize', session.handleResize);
+    if (session.handleResize) {
+      window.removeEventListener('resize', session.handleResize);
+      window.visualViewport?.removeEventListener('resize', session.handleResize);
+    }
     if (session.es) session.es.close();
     if (session.transport === 'ws') realtimeV1?.clearAuth();
     // The endpoint only signals a running child; for a completed session it
     // simply releases the retained server-side replay buffer immediately.
     if (session.id && cancelSession && !session.loginSucceeded) {
-      void cancelAuthSession(session.id, session.transport);
+      cancellation = cancelAuthSession(session.id, session.transport);
     }
     if (session.term) session.term.dispose();
   }
   (session?.panel || authPanel).classList.remove('open');
-  const wasCatalogOperation = session?.mode && session.mode !== 'login' && session.mode !== 'unlock';
+  const wasCatalogOperation = session?.mode && !['login', 'unlock', 'setup'].includes(session.mode);
   if (wasCatalogOperation) {
     _setCatalogOperationBusy(false);
     agentsAuthPanelHome.before(agentsAuthPanel);
@@ -6179,8 +6263,15 @@ async function closeAuthPanel({ refreshCatalog = true, cancelSession = true } = 
   }
   form.classList.remove('dimmed');
   session?.onLoginSuccessClose?.();
+  await cancellation;
 }
 
+authPanelAgySetupBtn.addEventListener('click', () => {
+  const session = _authSession;
+  if (session?.harness !== 'antigravity') return;
+  const mode = session.mode === 'setup' ? 'login' : 'setup';
+  openAuthPanel('antigravity', session.onSuccessRetry, { mode, provider: session.provider });
+});
 authPanelCancelBtn.addEventListener('click', () => closeAuthPanel());
 authPanelKeypad.addEventListener('click', e => {
   const btn = e.target.closest('button[data-auth-key]');
@@ -6650,16 +6741,36 @@ async function sendMessage(text, opts = {}) {
     settleAttachments ??= trackAttachmentSend({ topic, agent: _effectiveAgent, adhoc }, _attachedFiles);
   }
 
-  async function finalizeQuotaTracking() {
-    settleAttachments?.(false);
-    settleAttachments = null;
-    clearPendingContext();
-    clearPendingContext = () => {};
-    if (msgId) savePendingCartTurn(msgId, null);
+  function applyResolvedQuotaProvider({ provider, dedicated_codex }) {
+    if (!provider) return;
+    dedicatedQuota = dedicated_codex ?? !!_providerMetadata[provider]?.dedicated_login;
+    if (provider === quotaBackend) return;
+    if (!nativeShell) quotaTrackEnd(quotaBackend);
+    quotaBackend = provider;
+    if (nativeShell) return;
+    quotaBackendHasConfig = !!quotaConfigFor(quotaStatusProviderKey(quotaBackend));
+    if (quotaBeforeSnapshot?.backend && quotaBeforeSnapshot.backend !== quotaBackend) {
+      quotaBeforeSnapshot = null;
+    }
+    quotaTrackStart(quotaBackend);
+  }
+
+  async function finalizeQuotaTracking({ statusKnown = true } = {}) {
+    if (statusKnown) {
+      settleAttachments?.(false);
+      settleAttachments = null;
+      clearPendingContext();
+      clearPendingContext = () => {};
+      if (msgId) savePendingCartTurn(msgId, null);
+    }
     if (quotaFinalized) return;
     quotaFinalized = true;
     const afterOnly = gaugeTypeFor(quotaBackend) === 'antigravity';
-    if (nativeShell || dedicatedQuota || (afterOnly && (turnStatus !== 'done' || !msgId))) return;
+    if (nativeShell) return;
+    if (afterOnly ? turnStatus !== 'done' || !msgId : dedicatedQuota) {
+      quotaTrackEnd(quotaBackend);
+      return;
+    }
     // Quota is a backend-wide meter, so this before/after difference is only an
     // observational signal. Parallel prompts have overlapping windows and can
     // double-count each other's usage; provider reporting lag can shift usage to
@@ -6683,7 +6794,7 @@ async function sendMessage(text, opts = {}) {
     // reads as "not captured" in stats, and for balance gauges like DeepSeek an
     // unchanged balance is the common case. Only a terminal failure with no
     // meter reading at all falls through to the explicit 0 below.
-    const terminalFailure = turnStatus !== 'done';
+    const terminalFailure = statusKnown && turnStatus !== 'done';
     const recordQuota = (before, after) => {
       if (msgId) {
         fetch(`/chat/${msgId}/quota-delta`, {
@@ -7326,6 +7437,7 @@ async function sendMessage(text, opts = {}) {
         flowRunId = result.flow_run_id || flowRunId;
         if (opts.onFlowRunId) { opts.onFlowRunId(flowRunId); flowRunIdEmitted = true; }
         attachMsgId(result.msg_id);
+        applyResolvedQuotaProvider(result);
         acceptChatStart(result.context_ids);
         markSessionContextPending();
         detachedPolling = true;
@@ -7345,8 +7457,13 @@ async function sendMessage(text, opts = {}) {
           status: 'pending',
         }, thinkingBubble, {
           // Settle the turn even when there is no pending bubble to replace.
-          onSettled: data => {
+          onSettled: (data, streamEnded) => {
             if (!data || !['done', 'error', 'cancelled'].includes(data.status)) {
+              // The end of the stream can bound a before/after sample even
+              // if the stored response still needs to be recovered.
+              if (streamEnded && gaugeTypeFor(quotaBackend) !== 'antigravity') {
+                finalizeQuotaTracking({ statusKnown: false });
+              }
               startStatusFallback(msgId);
               return;
             }
@@ -7354,6 +7471,9 @@ async function sendMessage(text, opts = {}) {
             turnStatus = data.status;
             if (turnStatus === 'done') {
               resolvedAgent = data.agent || resolvedAgent;
+              if (lastSessionId && !adhoc && !nativeShell) {
+                _sessionIds[`${topic}@${resolvedAgent || '_'}`] = lastSessionId;
+              }
               markSessionContextDelivered(lastSessionId, data);
             }
             finalizeQuotaTracking();
@@ -7450,27 +7570,7 @@ async function sendMessage(text, opts = {}) {
               resolvedAgent = meta.agent || null;
               if (adhoc) markSessionContextPending();
               const metaRuntime = runtimeRef(meta.harness || '', meta.provider || null);
-              // Correct the send-time provider guess once the resolved provider
-              // arrives. Must move activeCount tracking and recompute
-              // quotaBackendHasConfig too, not just the backend field: leaving
-              // activeCount on the guessed backend can leak +1 there forever
-              // (stalling _stopQuotaPoll), and a stale hasConfig would let
-              // finalizeQuotaTracking's terminal-failure fallback fabricate a
-              // 0,0 delta against a resolved backend that has no meter at all.
-              dedicatedQuota = meta.dedicated_codex ?? !!_providerMetadata[meta.provider]?.dedicated_login;
-              if (meta.provider && meta.provider !== quotaBackend) {
-                if (nativeShell) {
-                  quotaBackend = meta.provider;
-                } else {
-                  quotaTrackEnd(quotaBackend);
-                  quotaBackend = meta.provider;
-                  quotaBackendHasConfig = !!quotaConfigFor(quotaStatusProviderKey(quotaBackend));
-                  if (quotaBeforeSnapshot?.backend && quotaBeforeSnapshot.backend !== quotaBackend) {
-                    quotaBeforeSnapshot = null;
-                  }
-                  quotaTrackStart(quotaBackend);
-                }
-              }
+              applyResolvedQuotaProvider(meta);
               const resolvedAdhoc = adhoc; // server echoes back what we sent; use closure as reliable source
               const newTag = makeTopicTag(topic, resolvedAgent, { adhoc: resolvedAdhoc, clickable: true, lookback, backend: metaRuntime || null });
               responseHeaderTag.replaceWith(newTag);
@@ -10457,7 +10557,7 @@ async function reconnectPendingItem(item, wipBubble, { forceSse = false, onStore
           onProcessing?.();
         }
         else if (frame.type === 'chat.queued') statusBuf += (statusBuf && !statusBuf.endsWith('\n') ? '\n' : '') + `#${frame.payload.topic} · queued — position ${frame.payload.position}\n`;
-        if (frame.type === 'chat.done') finish();
+        if (frame.type === 'chat.done') finish(true);
         else if (frame.type === 'chat.error' && String(frame.payload?.text || '').trim()) finish();
         else if (frame.type === 'message.changed' && frame.payload.status !== 'pending') finish();
         else updatePreview();
@@ -10487,13 +10587,15 @@ async function reconnectPendingItem(item, wipBubble, { forceSse = false, onStore
     });
     stop = () => { stopped = true; clearTimeout(idleTimer); stopWatch(); };
     armIdleWatchdog();
-    async function finish() {
+    async function finish(streamEnded = false) {
       if (finishing) return;
       finishing = true;
       clearTimeout(idleTimer);
       stop();
       pendingPollTimers.delete(wipBubble);
-      await replacePendingWithStoredItem(item, wipBubble, onStored, onSettled);
+      await replacePendingWithStoredItem(
+        item, wipBubble, onStored, onSettled && (data => onSettled(data, streamEnded)),
+      );
     }
     pendingPollTimers.set(wipBubble, stop);
     return;
@@ -11835,6 +11937,7 @@ async function fetchQuotaForBackend(backend, explicitRefresh = false, turnId = n
   let finishRequest;
   state.requestDone = new Promise(resolve => { finishRequest = resolve; });
   const label = backendDisplayName(provider);
+  const authGeneration = state.authGeneration;
   try {
     // Turn-boundary samples ask the server for a recent reading; passive
     // polls reuse the snapshot it shares across browsers.
@@ -11845,6 +11948,7 @@ async function fetchQuotaForBackend(backend, explicitRefresh = false, turnId = n
       options.body = JSON.stringify({ turn_id: turnId });
     }
     const res = await fetch(url, options);
+    if (nativeQuota && authGeneration !== state.authGeneration) return null;
     if (nativeQuota) {
       const sample = Number(res.headers.get('X-Squid-Quota-Sample'));
       if (Number.isSafeInteger(sample) && sample > 0) {
@@ -11853,6 +11957,7 @@ async function fetchQuotaForBackend(backend, explicitRefresh = false, turnId = n
       }
     }
     if (!res.ok) {
+      if (nativeQuota && turnId != null && res.status === 409) return null;
       const isAuthFailure = [400, 401, 403].includes(res.status);
       if (isAuthFailure && _providerMetadata[provider]?.dedicated_login) {
         state.raw = null;
@@ -11876,6 +11981,7 @@ async function fetchQuotaForBackend(backend, explicitRefresh = false, turnId = n
       return null;
     }
     const data = await res.json();
+    if (nativeQuota && authGeneration !== state.authGeneration) return null;
     if (data.status === 'none') {
       clearQuotaRetry(state);
       return null;
@@ -11922,9 +12028,9 @@ async function fetchQuotaForBackend(backend, explicitRefresh = false, turnId = n
       // like-for-like readings within one reset period, and rebase decreases.
       const limiting = (data.buckets || []).reduce((max, bucket) =>
         !max || bucket.used_percent > max.used_percent ? bucket : max, null);
-      const readingKey = JSON.stringify(limiting
-        ? [limiting.group, limiting.window, limiting.reset_at]
-        : [resetAt]);
+      const generation = res.headers.get('X-Squid-Quota-Profile-Generation');
+      const bucketKey = limiting ? [limiting.group, limiting.window, limiting.reset_at] : [resetAt];
+      const readingKey = JSON.stringify(generation == null ? bucketKey : [generation, ...bucketKey]);
       if (state.readingKey !== readingKey || snapshot.raw < previousRaw) previousRaw = null;
       state.readingKey = readingKey;
     }
@@ -11933,6 +12039,7 @@ async function fetchQuotaForBackend(backend, explicitRefresh = false, turnId = n
     if (data.stale && explicitRefresh) return null;
     return { backend: provider, ...state, previousRaw };
   } catch {
+    if (nativeQuota && authGeneration !== state.authGeneration) return null;
     if (nativeQuota) showQuotaError(provider, `${label} usage unavailable`);
     else showTransientQuotaError(provider, `${label} error`);
     return null;
@@ -15652,12 +15759,16 @@ function renderProvidersCatalog() {
       </div>`;
     }
 
+    const agyProfile = info.subscription_harness === 'antigravity' && info.dedicated_login;
     const subscriptionName = info.subscription_harness === 'claudecode' ? 'Claude' : 'Codex';
     const loginStatus = info.subscription_busy ? 'Sign-in in progress'
       : info.subscription_needs_verification ? 'Account needs verification'
       : info.subscription_fresh_only ? 'Sign in again in Squid'
       : info.codex_signed_in ? 'Signed in' : 'Signed out';
-    const subscriptionLogin = info.dedicated_login
+    const subscriptionLogin = agyProfile
+      ? `<span class="bcat-hint">Separate AGY login</span>
+        <button type="button" class="bcat-agy-setup" data-provider="${escapeHtml(id)}">Open AGY setup</button>`
+      : info.dedicated_login
       ? `<span class="bcat-hint">Separate ${subscriptionName} login</span>
         <span class="bcat-hint">${info.codex_home_unavailable || !info.codex_home
           ? `${subscriptionName} home unavailable`
@@ -15681,6 +15792,12 @@ function renderProvidersCatalog() {
         btn.textContent = 'copied';
         setTimeout(() => { btn.textContent = 'copy'; }, 1500);
       });
+    });
+  });
+  el.querySelectorAll('.bcat-agy-setup').forEach(btn => {
+    btn.addEventListener('click', () => {
+      navigateView('chat');
+      openAuthPanel('antigravity', null, { mode: 'setup', provider: btn.dataset.provider });
     });
   });
   el.querySelectorAll('.bcat-auth-home-link').forEach(link => {
@@ -18715,15 +18832,33 @@ window.addEventListener('storage', event => {
 });
 
 function getStagedAttachments() {
-  try { return JSON.parse(sessionStorage.getItem('attachedFiles') || '{}') || {}; } catch { return {}; }
+  try {
+    const saved = JSON.parse(sessionStorage.getItem('attachedFiles') || '{}');
+    if (saved?.byRoot) return saved.byRoot;
+    if (saved?.root) return { [saved.root]: saved.items || [] };
+  } catch {}
+  return {};
 }
 function clearAttachmentsForTreeSwitch(topic) {
-  if (getStagedAttachments().root !== _memoryRootTopic(topic)) sessionStorage.removeItem('attachedFiles');
+  const root = _memoryRootTopic(topic);
+  const byRoot = getStagedAttachments();
+  // The saved chip can be restored before restorePendingCartTurns runs.
+  const pendingIds = new Set(Object.values(readPendingCartTurns()).flatMap(turn => turn.fileIds || []));
+  let changed = false;
+  for (const [key, files] of Object.entries(byRoot)) {
+    if (key === root) continue;
+    const kept = files.filter(file => file.used || pendingAttachmentCounts.has(file.id) || pendingIds.has(file.id));
+    if (kept.length === files.length) continue;
+    if (kept.length) byRoot[key] = kept;
+    else delete byRoot[key];
+    changed = true;
+  }
+  if (changed) sessionStorage.setItem('attachedFiles', JSON.stringify({ byRoot }));
 }
 function getAttachedFiles(topic = _currentContextTarget().topic) {
+  const root = _memoryRootTopic(topic);
   const staged = getStagedAttachments();
-  if (staged.root !== _memoryRootTopic(topic)) return [];
-  const items = staged.items || [];
+  const items = Object.hasOwn(staged, root) ? staged[root] : [];
   if (items.every(file => file.id)) return items;
   const previouslySent = new Set(Object.values(getAttachedFilesInSession()).flat());
   const migrated = items.map(file => file.id ? file : {
@@ -18734,7 +18869,8 @@ function getAttachedFiles(topic = _currentContextTarget().topic) {
   return migrated;
 }
 function setAttachedFiles(items, topic = _currentContextTarget().topic) {
-  sessionStorage.setItem('attachedFiles', JSON.stringify({ root: _memoryRootTopic(topic), items }));
+  const byRoot = { ...getStagedAttachments(), [_memoryRootTopic(topic)]: items };
+  sessionStorage.setItem('attachedFiles', JSON.stringify({ byRoot }));
 }
 function newAttachmentId() {
   return globalThis.crypto?.randomUUID?.() || Math.random().toString(36).slice(2);
@@ -19206,7 +19342,7 @@ function trackPendingCartContext(target, pinIds, revision, lookbackItems = []) {
 }
 
 function readPendingCartTurns() {
-  try { return JSON.parse(sessionStorage.getItem('squid_pending_cart_turns') || '{}'); }
+  try { return JSON.parse(sessionStorage.getItem('squid_pending_cart_turns') || '{}') || {}; }
   catch { return {}; }
 }
 
@@ -20608,9 +20744,16 @@ function openFileRootBrowser() {
   openFileViewer(null);
 }
 
+let filesTabNavigation;
+
 function openFilesTabView() {
-  const savedPath = localStorage.getItem('squid_fv_last_path_browser') || null;
-  openFileViewer(savedPath, null, null, document.getElementById('view-files'), null, null, { persistKey: 'browser' });
+  filesTabNavigation ??= {
+    entries: [{ path: localStorage.getItem('squid_fv_last_path_browser') || null }],
+    index: 0,
+  };
+  openFileViewer(null, null, null, document.getElementById('view-files'), null, null, {
+    persistKey: 'browser', navigation: filesTabNavigation,
+  });
 }
 
 const FV_MAX_PREVIEW_BYTES = 2 * 1024 * 1024;
@@ -20627,20 +20770,24 @@ function openFileViewer(initialPath, initialLine, initialEndLine, inlineContaine
 
   const isInline = !!inlineContainer;
 
-  const navHistory = [{ path: initialPath, line: initialLine, endLine: initialEndLine }];
-  const startInPreview = viewerOpts?.preview && _isHtmlPreviewPath(initialPath);
-  if (startInPreview) navHistory.push({ ...navHistory[0], preview: 'web' });
-  let historyIdx = navHistory.length - 1;
-  let path = initialPath;
-  let line = initialLine;
-  let endLine = initialEndLine;
+  const navigation = viewerOpts?.navigation || {
+    entries: [{ path: initialPath, line: initialLine, endLine: initialEndLine }],
+    index: 0,
+  };
+  const navHistory = navigation.entries;
+  if (viewerOpts?.preview && _isHtmlPreviewPath(initialPath)) {
+    navHistory.push({ ...navHistory[0], preview: 'web' });
+    navigation.index = navHistory.length - 1;
+  }
+  let { path, line = null, endLine = null, preview } = navHistory[navigation.index];
   let changedLines = initialChangedLines;
-  let pathKind = initialPath ? null : 'roots';
+  let pathKind = path ? null : 'roots';
   let pathIsText = false;
   let fileText = '';
   let markdownPreview = false;
-  let webPreview = Boolean(startInPreview);
+  let webPreview = preview === 'web';
   let pushedFileViewerHistory = false;
+  let pushedFilePreviewHistory = false;
   let setDirUploadStatus = null;
   const initialSearch = viewerOpts?.search || '';
 
@@ -20878,21 +21025,25 @@ function openFileViewer(initialPath, initialLine, initialEndLine, inlineContaine
     _historyOpen = false;
     historyBtn.style.opacity = '';
     editToolbar.hidden = true;
-    navHistory.splice(historyIdx + 1);
+    navHistory.splice(navigation.index + 1);
     navHistory.push({ path: newPath, line: newLine, endLine: newEndLine });
-    historyIdx = navHistory.length - 1;
+    navigation.index = navHistory.length - 1;
     path = newPath; line = newLine; endLine = newEndLine;
     pathKind = path ? null : 'roots';
     pathIsText = false;
     fileText = '';
     markdownPreview = false;
     webPreview = false;
-    if (viewerOpts?.persistKey) {
-      const key = 'squid_fv_last_path_' + viewerOpts.persistKey;
-      if (path) localStorage.setItem(key, path); else localStorage.removeItem(key);
-    }
+    persistLocation();
     updateNav();
     loadFile();
+  }
+
+  function persistLocation() {
+    if (!viewerOpts?.persistKey) return;
+    const key = 'squid_fv_last_path_' + viewerOpts.persistKey;
+    if (path) localStorage.setItem(key, path);
+    else localStorage.removeItem(key);
   }
 
   function updatePreviewButtonLabel() {
@@ -20909,8 +21060,8 @@ function openFileViewer(initialPath, initialLine, initialEndLine, inlineContaine
 
   function updateNav() {
     const wasAtPathEnd = breadcrumb.scrollWidth - breadcrumb.clientWidth - breadcrumb.scrollLeft <= 1;
-    backBtn.disabled = historyIdx === 0;
-    fwdBtn.disabled = historyIdx === navHistory.length - 1;
+    backBtn.disabled = navigation.index === 0;
+    fwdBtn.disabled = navigation.index === navHistory.length - 1;
     homeBtn.disabled = !path;
     if (!path) {
       pathKind = 'roots';
@@ -20992,17 +21143,27 @@ function openFileViewer(initialPath, initialLine, initialEndLine, inlineContaine
     loadFile();
   }
 
+  function pushFilePreviewHistory() {
+    if (isMobileViewport() && history.pushState) {
+      const state = (history.state && typeof history.state === 'object') ? history.state : {};
+      history.pushState({ ...state, squidView: currentView, squidFilePreview: true }, '', location.href);
+      pushedFilePreviewHistory = true;
+    }
+  }
+
   function goFileHistory(delta) {
-    const nextIdx = historyIdx + delta;
+    const nextIdx = navigation.index + delta;
     if (nextIdx < 0 || nextIdx >= navHistory.length) return false;
     exitEditMode();
-    historyIdx = nextIdx;
-    applyHistoryEntry(navHistory[historyIdx]);
+    navigation.index = nextIdx;
+    applyHistoryEntry(navHistory[navigation.index]);
+    if (delta > 0 && webPreview) pushFilePreviewHistory();
+    if (viewerOpts?.navigation) persistLocation();
     return true;
   }
 
   backBtn.addEventListener('click', () => {
-    if (historyIdx > 0) {
+    if (navigation.index > 0) {
       if (webPreview && isMobileViewport() && history.state?.squidFilePreview) {
         history.back();
         return;
@@ -21011,7 +21172,7 @@ function openFileViewer(initialPath, initialLine, initialEndLine, inlineContaine
     }
   });
   fwdBtn.addEventListener('click', () => {
-    if (historyIdx < navHistory.length - 1) {
+    if (navigation.index < navHistory.length - 1) {
       goFileHistory(1);
     }
   });
@@ -21036,17 +21197,14 @@ function openFileViewer(initialPath, initialLine, initialEndLine, inlineContaine
       else goFileHistory(-1);
       return;
     }
-    navHistory.splice(historyIdx + 1);
+    navHistory.splice(navigation.index + 1);
     navHistory.push({ path, line, endLine, preview: 'web' });
-    historyIdx = navHistory.length - 1;
+    navigation.index = navHistory.length - 1;
     webPreview = true;
     updateNav();
     editToolbar.hidden = true;
     _renderWebFilePreview(body, path);
-    if (isMobileViewport() && history.pushState) {
-      const state = (history.state && typeof history.state === 'object') ? history.state : {};
-      history.pushState({ ...state, squidView: currentView, squidFilePreview: true }, '', location.href);
-    }
+    pushFilePreviewHistory();
   });
   copyBtn.addEventListener('click', () => {
     navigator.clipboard?.writeText(path).then(() => {
@@ -21668,7 +21826,10 @@ function openFileViewer(initialPath, initialLine, initialEndLine, inlineContaine
 
   _fvNavigate = navigate;
   _fvHandlePopState = () => {
-    if (webPreview) return goFileHistory(-1);
+    if (webPreview && (!isInline || pushedFilePreviewHistory)) {
+      pushedFilePreviewHistory = false;
+      return goFileHistory(-1);
+    }
     if (!isInline && document.getElementById('file-modal')) {
       closeModal({ fromHistory: true });
       return true;

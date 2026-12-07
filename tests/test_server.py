@@ -776,6 +776,22 @@ def test_realtime_chat_start_preserves_persisted_error_details():
     }
 
 
+@pytest.mark.asyncio
+async def test_realtime_chat_start_returns_resolved_provider_and_login_binding(monkeypatch):
+    prepared = {
+        "asst_msg_id": 202, "provider": "google_pers",
+        "codex_binding": SimpleNamespace(dedicated=True),
+    }
+    monkeypatch.setattr(server, "_prepare_chat_turn", AsyncMock(return_value=prepared))
+    monkeypatch.setattr(server, "maybe_sync", AsyncMock())
+    monkeypatch.setattr(server, "_run_realtime_chat", AsyncMock())
+
+    result = await server._realtime_chat_start({"message": "hello", "topic": "squid"})
+    assert result["ok"]
+    assert result["provider"] == "google_pers"
+    assert result["dedicated_codex"] is True
+
+
 def test_flow_plan_failure_prevents_http_and_websocket_execution():
     prepared = {"user_msg_id": 201, "asst_msg_id": 202}
     error = "Durable Flow plan could not be persisted. The turn was not started."
@@ -3131,6 +3147,38 @@ def test_antigravity_quota_shares_turn_check_across_clients(monkeypatch, status_
         assert check.await_count == 2
 
     asyncio.run(run())
+
+
+@pytest.mark.asyncio
+async def test_antigravity_quota_discards_turn_sample_after_profile_change(monkeypatch):
+    provider = server._validate_provider("google_pers", {
+        "auth": {"type": "subscription", "dedicated_login": True},
+        "supported_apis": ["/native/antigravity"],
+        "gauge": "antigravity",
+    })
+    monkeypatch.setattr(server, "get_provider", {provider.id: provider}.get)
+    monkeypatch.setattr(server, "get_message", lambda _: {
+        "role": "assistant", "status": "done", "source": "human",
+        "stats": {"backend": "antigravity:google_pers"},
+    })
+    monkeypatch.setattr(server, "_native_quota_turn_checks", server.OrderedDict())
+    generation = 0
+    monkeypatch.setattr(server.codex_subscription, "provider_generation", lambda _: generation)
+
+    async def sample(*args, **kwargs):
+        nonlocal generation
+        # A completed reading can have released the profile lock by the time
+        # the waiting request resumes.
+        generation += 1
+        return JSONResponse({"used_percent": 42})
+
+    monkeypatch.setattr(server, "quota_antigravity", sample)
+    response = await server.refresh_native_provider_quota(
+        provider.id, server.NativeQuotaRefreshRequest(turn_id=123),
+    )
+    assert response.status_code == 409
+    assert "used_percent" not in json.loads(response.body)
+    assert not server._native_quota_turn_checks
 
 
 def test_antigravity_quota_missing_cli(monkeypatch):

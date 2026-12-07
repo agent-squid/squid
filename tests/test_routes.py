@@ -570,6 +570,8 @@ def test_native_mcp_stdio_calls_same_issuing_instance_api(monkeypatch):
     from mcp import ClientSession, StdioServerParameters
     from mcp.client.stdio import stdio_client
     calls = []
+    schedule = dict(request_key='morning-check', run_at='2030-04-01T09:00:00-07:00',
+                    mode='isolated', prompt='Check the local changes')
     class Handler(BaseHTTPRequestHandler):
         def do_POST(self):
             calls.append((self.path, self.headers['Authorization'],
@@ -594,16 +596,18 @@ def test_native_mcp_stdio_calls_same_issuing_instance_api(monkeypatch):
                 await session.initialize()
                 catalog = await session.list_tools()
                 assert {tool.name for tool in catalog.tools} == set(shared_tools.OPERATIONS)
-                result = await session.call_tool('route_launch', BODY)
-                assert not result.isError
-                assert json.loads(result.content[0].text) == dict(id='accepted', state='waiting')
+                for name, body in [('route_launch', BODY), ('schedule_create', schedule)]:
+                    result = await session.call_tool(name, body)
+                    assert not result.isError
+                    assert json.loads(result.content[0].text) == dict(id='accepted', state='waiting')
     try:
         asyncio.run(run())
     finally:
         http.shutdown()
         http.server_close()
         thread.join()
-    assert calls == [('/routes', 'Bearer test-turn-secret', BODY)]
+    assert calls == [('/routes', 'Bearer test-turn-secret', BODY),
+                     ('/continuations/schedule', 'Bearer test-turn-secret', schedule)]
 
 
 @pytest.mark.parametrize('success', [True, False])

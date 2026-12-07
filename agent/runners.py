@@ -868,7 +868,7 @@ async def _stream_lines(
                 from .watch_async import call as settled_thread_call
                 current_account = await settled_thread_call(codex_subscription.account_identity, codex_home, backend)
             else:
-                current_account = codex_subscription.account_identity(codex_home)
+                current_account = codex_subscription.account_identity(codex_home, backend)
             if (
                 subscription_revision is not None
                 and subscription_revision != codex_subscription.agent_revision(agent)
@@ -953,9 +953,8 @@ async def _stream_lines(
             yield line.decode(errors="replace").rstrip("\n")
     finally:
         try:
-            # The Codex and Claude parsers close the stream on errors and
-            # cancellation. Stop the CLI before releasing its credential lock.
-            if backend in {"codex", "claudecode"} and not stdout_exhausted:
+            # Stop the CLI before releasing its credential lock.
+            if (guard is not None or backend in {"codex", "claudecode"}) and not stdout_exhausted:
                 if proc.returncode is None and not _signal_process_group(pid, signal.SIGKILL):
                     proc.kill()
             _deregister_proc(pid)
@@ -2043,6 +2042,8 @@ async def run_antigravity(
     backend_id: str = "antigravity", backend_env: Optional[dict] = None,
     backend_settings: Optional[dict] = None, backend_args: tuple[str, ...] = (),
     prompt_preview: Optional[str] = None,
+    codex_home: Optional[Path] = None, codex_account: Optional[str] = None,
+    subscription_revision: Optional[int] = None,
 ) -> AsyncGenerator[Union[str, dict], None]:
     """Run agy's native headless NDJSON protocol (init/step_update/result)."""
     if not AGY_PATH:
@@ -2076,74 +2077,77 @@ async def run_antigravity(
     completed_tools = set()
     tool_error = None
     result = None
-    async for line in _stream_lines(
+    async with aclosing(_stream_lines(
         cmd, cwd=cwd, backend=backend_id, topic=topic, agent=agent, adhoc=adhoc,
         msg_id=msg_id, response_timeout=response_timeout, prompt=prompt,
         prompt_preview=prompt_preview, extra_env=backend_env,
-    ):
-        capture.record(line)
-        try:
-            event = json.loads(line)
-        except json.JSONDecodeError:
-            continue
-        if not isinstance(event, dict):
-            continue
-        kind = event.get("event")
-        if kind == "init":
-            session_id = event.get("conversation_id") or session_id
-            attach_session(session_id)
-        elif kind == "step_update":
-            step = event.get("step_update")
-            if not isinstance(step, dict):
+        codex_home=codex_home, codex_account=codex_account,
+        subscription_revision=subscription_revision,
+    )) as lines:
+        async for line in lines:
+            capture.record(line)
+            try:
+                event = json.loads(line)
+            except json.JSONDecodeError:
                 continue
-            # A truncated stream may identify its session only in a step.
-            # Attach before yielding so cancellation cannot orphan its log.
-            if isinstance(step.get("conversation_id"), str) and step["conversation_id"]:
-                session_id = step["conversation_id"]
+            if not isinstance(event, dict):
+                continue
+            kind = event.get("event")
+            if kind == "init":
+                session_id = event.get("conversation_id") or session_id
                 attach_session(session_id)
-            if step.get("step_type") == "agent_response":
-                text = step.get("text_delta")
-                if isinstance(text, str) and text:
-                    streamed_text = True
-                    yield text
-            elif step.get("step_type") == "tool" and step.get("state") == "ERROR":
-                info = step.get("tool_info") if isinstance(step.get("tool_info"), dict) else {}
-                error = info.get("error") if isinstance(info.get("error"), dict) else {}
-                name = info.get("name") or step.get("tool_name") or "tool"
-                tool_error = f"{name}: {(error.get('message') or 'failed').splitlines()[0]}"
-            elif step.get("step_type") == "tool" and step.get("state") == "DONE":
-                index = step.get("step_index")
-                if index is not None and index in completed_tools:
+            elif kind == "step_update":
+                step = event.get("step_update")
+                if not isinstance(step, dict):
                     continue
-                if index is not None:
-                    completed_tools.add(index)
-                info = step.get("tool_info") or {}
-                if not isinstance(info, dict):
-                    continue
-                name = info.get("name") or step.get("tool_name", "tool")
-                parameters = info.get("parameters") or {}
-                if not isinstance(parameters, dict):
-                    continue
-                if name == "run_command":
-                    yield {"_tool": _tool_data("Bash", json.dumps({
-                        "command": parameters.get("CommandLine", ""),
-                    }))}
-                else:
-                    yield {"_tool": _tool_data(name, json.dumps(parameters))}
-        elif kind == "result":
-            result = event.get("result")
-            if isinstance(result, dict):
-                session_id = result.get("conversation_id") or session_id
-                attach_session(session_id)
-            if not isinstance(result, dict) or result.get("status") != "SUCCESS":
-                detail = (result.get("error") or result.get("status")
-                          if isinstance(result, dict) else "invalid result")
-                raise CLIError(f"Antigravity run failed: {detail}")
-            if not streamed_text and result.get("response"):
-                yield result["response"]
-            elif not streamed_text and tool_error:
-                # agy reports SUCCESS with no reply when a tool call fails and it gives up.
-                raise CLIError(f"Antigravity stopped without a reply after a tool error ({tool_error})")
+                # A truncated stream may identify its session only in a step.
+                # Attach before yielding so cancellation cannot orphan its log.
+                if isinstance(step.get("conversation_id"), str) and step["conversation_id"]:
+                    session_id = step["conversation_id"]
+                    attach_session(session_id)
+                if step.get("step_type") == "agent_response":
+                    text = step.get("text_delta")
+                    if isinstance(text, str) and text:
+                        streamed_text = True
+                        yield text
+                elif step.get("step_type") == "tool" and step.get("state") == "ERROR":
+                    info = step.get("tool_info") if isinstance(step.get("tool_info"), dict) else {}
+                    error = info.get("error") if isinstance(info.get("error"), dict) else {}
+                    name = info.get("name") or step.get("tool_name") or "tool"
+                    tool_error = f"{name}: {(error.get('message') or 'failed').splitlines()[0]}"
+                elif step.get("step_type") == "tool" and step.get("state") == "DONE":
+                    index = step.get("step_index")
+                    if index is not None and index in completed_tools:
+                        continue
+                    if index is not None:
+                        completed_tools.add(index)
+                    info = step.get("tool_info") or {}
+                    if not isinstance(info, dict):
+                        continue
+                    name = info.get("name") or step.get("tool_name", "tool")
+                    parameters = info.get("parameters") or {}
+                    if not isinstance(parameters, dict):
+                        continue
+                    if name == "run_command":
+                        yield {"_tool": _tool_data("Bash", json.dumps({
+                            "command": parameters.get("CommandLine", ""),
+                        }))}
+                    else:
+                        yield {"_tool": _tool_data(name, json.dumps(parameters))}
+            elif kind == "result":
+                result = event.get("result")
+                if isinstance(result, dict):
+                    session_id = result.get("conversation_id") or session_id
+                    attach_session(session_id)
+                if not isinstance(result, dict) or result.get("status") != "SUCCESS":
+                    detail = (result.get("error") or result.get("status")
+                              if isinstance(result, dict) else "invalid result")
+                    raise CLIError(f"Antigravity run failed: {detail}")
+                if not streamed_text and result.get("response"):
+                    yield result["response"]
+                elif not streamed_text and tool_error:
+                    # agy reports SUCCESS with no reply when a tool call fails and it gives up.
+                    raise CLIError(f"Antigravity stopped without a reply after a tool error ({tool_error})")
     # Drain to EOF so the shared runner checks the exit code and owns cleanup.
     if result is None:
         raise CLIError("Antigravity stream ended without a result")

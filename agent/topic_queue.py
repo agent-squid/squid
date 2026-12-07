@@ -561,7 +561,10 @@ class TopicWorker:
         codex_home = None
         session_codex_home = None
         runtime_fingerprint = resolved.fingerprint
-        check_codex_binding = harness in {"codex", "claudecode"} and not item.native_shell
+        check_codex_binding = not item.native_shell and (
+            harness in {"codex", "claudecode"} or binding is not None
+            or (harness == "antigravity" and resolved.provider.dedicated_login)
+        )
         if check_codex_binding and resolved.provider.dedicated_login and binding is None:
             await item.out_q.put({"_error": "Dedicated subscription turn is missing its provider binding. Resubmit the turn."})
             await item.out_q.put(None)
@@ -1308,7 +1311,9 @@ class TopicDispatcher:
             can_bind = decision is None or (decision == "provider_approval_required" and approved_runtime is not None)
         except provider_policy.InvalidPolicy:
             can_bind = False  # The worker reports the policy error before launch.
-        if can_bind and resolved_harness in {"codex", "claudecode"} and provider_obj is not None and not native_shell:
+        if (can_bind and provider_obj is not None and not native_shell
+                and (resolved_harness in {"codex", "claudecode"}
+                     or (resolved_harness == "antigravity" and provider_obj.dedicated_login))):
             from . import codex_subscription
             if codex_binding is None:
                 revision = codex_subscription.agent_revision(agent)

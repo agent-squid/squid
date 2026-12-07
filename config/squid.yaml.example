@@ -164,6 +164,15 @@ providers:
     gauge: antigravity
     supported_apis: [/native/antigravity]
 
+  # Optional second AGY login. Choose this provider on an Antigravity agent
+  # and use Open AGY setup in the Providers view to select an auth method.
+  # google_personal:
+  #   label: Google Personal
+  #   color: "#34A853"
+  #   auth: {type: subscription, dedicated_login: true}
+  #   gauge: antigravity
+  #   supported_apis: [/native/antigravity]
+
   # Native Claude Code. Uses the local `claude` CLI subscription/login.
   anthropic:
     label: Anthropic
@@ -375,16 +384,6 @@ providers:
   #   links:
   #     - {label: admin, url: /admin}
 
-# ADR-0053 watches. Restart required. Observation and execution each require
-# explicit human grants. Execution is opt-in; publication is never authorized.
-watches:
-  # Execution agents retain ambient shell/filesystem access. External data is untrusted.
-  # Local-work restrictions are prompt instructions, not an OS sandbox.
-  enabled: false
-  policy:
-    execution_enabled: false
-    max_runs: 3
-    max_attempts: 1
-  registry:
-    servers: {}
-    probes: {}
+# Time-based scheduling uses the durable continuation queue when
+# worktree.enabled is true. Use schedule_create via agentsquid mcp or
+# pass run_at to agentsquid continue create. Legacy event watches are disabled.

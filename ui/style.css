@@ -1742,6 +1742,7 @@ body {
   flex-shrink: 0;
 }
 .bcat-copy:hover { border-color: var(--accent); color: var(--accent); }
+.bcat-agy-setup,
 .bcat-install-btn,
 .bcat-pull-btn,
 .bcat-rm-btn {
@@ -1753,6 +1754,7 @@ body {
   cursor: pointer;
   flex-shrink: 0;
 }
+.bcat-agy-setup:hover,
 .bcat-install-btn:hover,
 .bcat-pull-btn:hover:not(:disabled) { border-color: var(--accent); color: var(--accent); }
 .bcat-rm-btn:hover:not(:disabled) { border-color: #7a4a4a; color: #7a4a4a; }
@@ -3084,8 +3086,8 @@ body {
 .fv-dir-name {
   flex: 1;
   min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
+  overflow-x: auto;
+  scrollbar-width: thin;
   white-space: nowrap;
 }
 .fv-dir-meta {
@@ -4886,6 +4888,7 @@ body {
   letter-spacing: 0.04em;
   text-transform: uppercase;
 }
+#auth-panel-agy-setup-btn,
 #auth-panel-unlock-btn,
 #auth-panel-retry-btn,
 #agents-auth-panel-retry-btn,
@@ -4899,6 +4902,7 @@ body {
   font-size: var(--text-sm);
   padding: 0.15rem 0.55rem;
 }
+#auth-panel-agy-setup-btn:hover,
 #auth-panel-unlock-btn:hover,
 #auth-panel-retry-btn:hover,
 #agents-auth-panel-retry-btn:hover,
@@ -4919,6 +4923,11 @@ body {
 }
 #auth-panel-cancel-btn:hover,
 #agents-auth-panel-cancel-btn:hover { color: var(--accent-light); background: var(--surface-2); }
+#auth-panel-agy-keychain-hint {
+  margin: 0;
+  padding: 0.5rem 0.7rem;
+  font-size: var(--text-body);
+}
 #auth-panel-term,
 #agents-auth-panel-term {
   /* addon-fit's proposeDimensions() reads this element's computed
@@ -4940,6 +4949,34 @@ body {
 #auth-panel-term .xterm,
 #agents-auth-panel-term .xterm { height: 100%; }
 #auth-panel-keypad { display: none; }
+.auth-panel-keypad-actions {
+  display: flex;
+  gap: 0.5rem;
+  margin-left: auto;
+}
+#auth-panel-keypad #auth-panel-agy-open:not([hidden]) {
+  display: inline-flex;
+  align-items: center;
+  min-height: 40px;
+  text-decoration: none;
+  padding: 0.25rem 0.65rem;
+  border: 1px solid var(--accent);
+  border-radius: 5px;
+  background: var(--accent);
+  color: #fff;
+  font-family: inherit;
+  font-size: var(--text-body);
+  font-weight: 600;
+  white-space: nowrap;
+}
+@media (min-width: 769px) {
+  #auth-panel-keypad:has(#auth-panel-agy-open:not([hidden])) {
+    display: flex;
+    padding: 0.5rem 0.7rem;
+    border-top: 1px solid var(--surface-2);
+  }
+  #auth-panel-keypad [data-auth-key] { display: none; }
+}
 #agents-auth-panel { width: 100%; min-width: 0; max-width: 100%; margin: 0.4rem 0 0.7rem; }
 #agents-auth-panel-term {
   height: 170px;
@@ -5101,9 +5138,30 @@ button {
 .send-icon { display: none; }
 
 @media (max-width: 768px) {
-  #auth-panel-term { height: calc(320px - 1rem + 48px); }
+  #auth-panel.open {
+    position: fixed;
+    z-index: 110;
+    inset: var(--topbar-height, calc(45px + env(safe-area-inset-top))) 0 auto;
+    box-sizing: border-box;
+    max-height: calc(var(--visual-height, 100dvh) - var(--topbar-height, calc(45px + env(safe-area-inset-top))));
+    margin: 0;
+    overflow-y: auto;
+    overscroll-behavior-y: contain;
+    padding-bottom: env(safe-area-inset-bottom);
+  }
+  #auth-panel.open:is(:not(.device-login), .device-details) {
+    height: calc(var(--visual-height, 100dvh) - var(--topbar-height, calc(45px + env(safe-area-inset-top))));
+  }
+  #auth-panel-term {
+    flex: 1 0 144px;
+    min-height: 144px;
+  }
+  #auth-panel-agy-keychain-hint,
+  #codex-device-login,
+  #auth-panel-keypad { flex-shrink: 0; }
   #auth-panel-keypad {
     display: flex;
+    flex-wrap: wrap;
     gap: 0.5rem;
     padding: 0.5rem 0.7rem;
     border-top: 1px solid var(--surface-2);
@@ -5117,7 +5175,6 @@ button {
     color: var(--text);
     font: 600 var(--text-body) ui-monospace, monospace;
   }
-  #auth-panel-keypad button:last-child { margin-left: auto; }
 
   body {
     font-size: 16px;

@@ -1004,6 +1004,47 @@ def test_create_session_pull_unknown_provider_raises(monkeypatch):
         assert "Unknown Ollama provider" in str(exc)
 
 
+@pytest.mark.asyncio
+async def test_cancel_during_host_agy_spawn_reaps_child(monkeypatch):
+    loop = asyncio.get_running_loop()
+    started = asyncio.Event()
+    release = threading.Event()
+    master_fd, slave_fd = os.openpty()
+    pid = 99999
+
+    def spawn(argv, env, cols, rows, *, cwd):
+        loop.call_soon_threadsafe(started.set)
+        assert release.wait(timeout=5)
+        return pid, master_fd
+
+    reap_child = AsyncMock()
+    signals = []
+    monkeypatch.setattr(auth_sessions, "AGY_PATH", "/usr/bin/agy")
+    monkeypatch.setattr(auth_sessions, "_spawn_pty", spawn)
+    monkeypatch.setattr(auth_sessions, "_signal_process_group", lambda *args: signals.append(args))
+    monkeypatch.setattr(auth_sessions, "settled_thread_call", reap_child)
+
+    task = asyncio.create_task(auth_sessions.create_session("antigravity", 80, 24, mode="setup"))
+    try:
+        await asyncio.wait_for(started.wait(), timeout=5)
+        task.cancel()
+        release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert signals == [(pid, auth_sessions.signal.SIGKILL)]
+        reap_child.assert_awaited_once_with(os.waitpid, pid, 0)
+        with pytest.raises(OSError):
+            os.fstat(master_fd)
+    finally:
+        release.set()
+        await asyncio.gather(task, return_exceptions=True)
+        os.close(slave_fd)
+        try:
+            os.close(master_fd)
+        except OSError:
+            pass
+
+
 def test_resize_touches_idle_timer():
     # resize() must refresh last_activity so the idle reaper doesn't reap a
     # session a client is actively resizing (window drags / rotation produce

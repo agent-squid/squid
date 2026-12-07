@@ -11,11 +11,13 @@ import httpx
 from .watch_urls import valid_api_url
 
 
-def main(argv):
-    parser = argparse.ArgumentParser(prog='agentsquid continue', description=
+def main(argv, *, command='continue'):
+    scheduler = command != 'continue'
+    continuation_help = (
         'Schedule one bounded sequence (up to 30 steps) after this human turn succeeds and syncs. '
         'Enabled automatically with worktree.enabled: true. Watch and Flow successors use isolated local steps, read-only task_review, or explicitly granted host task_publication. '
         'Create input: {"request_key":"commit","mode":"backing_git","prompt":"Commit the requested changes"}. '
+        'For a one-time schedule, add run_at as an ISO 8601 timestamp with a UTC offset. Scheduled steps must use isolated mode. '
         'For multiple steps: {"request_key":"task","steps":[{"mode":"backing_git","prompt":"Commit"},{"mode":"isolated","prompt":"Next edit"}]}. '
         'Sequence steps must record their outcome with result --input using {"success":true} or {"success":false}. '
         'Standalone loop passes only need to report failures. '
@@ -26,7 +28,19 @@ def main(argv):
         'Edit manifests/lockfiles in the isolated turn first. No arbitrary commands; direct human turns only, without routes or task workspaces; Watch/Flow cannot use it. '
         'The host records exit status/output and stops successors on failure or interruption; report maintenance as queued until then. A requested restart must follow successful maintenance. '
         'task_review requires a separate read-only review and positive result. task_publication must be last and requires a recorded human grant for the saved task branch; the host commits, pushes that branch and creates/updates its PR. This records future work; it does not wait for completion. No automatic retry after uncertain execution.')
-    parser.add_argument('action', choices=['create', 'list', 'show', 'cancel', 'result'])
+    schedule_help = (
+        'Schedule a one-time local prompt or sequence after the current human turn succeeds and syncs. '
+        'Create input: {"request_key":"local-check","run_at":"2030-04-01T09:00:00-07:00",'
+        '"mode":"isolated","prompt":"Check the test results"}. '
+        'For multiple prompts use steps containing isolated mode and prompt. '
+        'List, show and cancel share the continuation queue.'
+    )
+    parser = argparse.ArgumentParser(prog='agentsquid ' + command,
+                                     description=schedule_help if scheduler else continuation_help)
+    actions = ['create', 'list', 'show', 'cancel']
+    if not scheduler:
+        actions.append('result')
+    parser.add_argument('action', choices=actions)
     parser.add_argument('identifier', nargs='?')
     parser.add_argument('--input', help='JSON file, or - for stdin')
     parser.add_argument('--api-url')
@@ -50,6 +64,8 @@ def main(argv):
             if not args.input:
                 raise ValueError()
             body = json.loads(sys.stdin.read() if args.input == '-' else Path(args.input).read_text())
+            if scheduler:
+                path += '/schedule'
         with httpx.Client(timeout=30, follow_redirects=False, trust_env=False) as client:
             response = client.request('POST' if args.action in {'create', 'cancel', 'result'} else 'GET',
                 url.rstrip('/') + path, headers={'Authorization': 'Bearer ' + token}, json=body)

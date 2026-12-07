@@ -134,6 +134,8 @@ class Provider:
         if (self.auth_type != "subscription" or self.base_url or self.api_key is not None
                 or self.settings or self.args or self.env):
             return None
+        if "/native/antigravity" in self.supported_apis:
+            return "antigravity" if self.supported_apis == {"/native/antigravity"} else None
         codex = "/v1/responses" in self.supported_apis
         claude = "/v1/messages" in self.supported_apis
         if codex == claude:
@@ -367,7 +369,7 @@ def _validate_provider(provider_id: str, raw: Any) -> Provider:
                         parallel, gauge, tuple(models), supported_apis, env, settings,
                         tuple(args), links, dedicated)
     if dedicated and provider.subscription_harness is None:
-        raise ValueError(f"Provider {provider_id!r} requires native Codex or Claude subscription settings with an unambiguous API")
+        raise ValueError(f"Provider {provider_id!r} requires native Codex, Claude, or Antigravity subscription settings with an unambiguous API")
     return provider
 
 

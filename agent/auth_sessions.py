@@ -71,7 +71,7 @@ _REPLAY_BUFFER_CAP = 64 * 1024
 # Single source of truth for the auth-session mode allowlist, shared by the
 # HTTP Pydantic model, the WS inline check, and _auth_session_validation_error
 # (all in server.py) so the four spots cannot drift (ADR-0035).
-AUTH_SESSION_MODES: tuple[str, ...] = ("login", "install", "pull", "remove", "unlock")
+AUTH_SESSION_MODES: tuple[str, ...] = ("login", "setup", "install", "pull", "remove", "unlock")
 
 
 class AuthSessionError(RuntimeError):
@@ -213,12 +213,10 @@ def get_session(session_id: str) -> Optional[AuthSession]:
     return _sessions.get(session_id)
 
 
-def _spawn_pty(argv: list[str], env: dict, cols: int, rows: int) -> tuple[int, int]:
+def _spawn_pty(argv: list[str], env: dict, cols: int, rows: int, *, cwd: str | None = None) -> tuple[int, int]:
     """Fork+exec argv[0] attached to a fresh PTY. Runs in a worker thread —
-    the child calls execvpe immediately with no other Python code in
-    between, same fork+exec shape asyncio.create_subprocess_exec already
-    uses elsewhere in this codebase, just with a real terminal instead of
-    pipes so CLIs that check isatty() behave as they do in a real shell.
+    the child optionally changes cwd and then calls execvpe. The PTY gives
+    CLIs that check isatty() the same terminal behavior as a shell.
     pty.fork() makes the child a session leader with the PTY slave as its
     controlling terminal (setsid + TIOCSCTTY), so os.killpg(pid, ...) works
     without any extra preexec_fn, consistent with ADR-0018's process-group
@@ -236,6 +234,8 @@ def _spawn_pty(argv: list[str], env: dict, cols: int, rows: int) -> tuple[int, i
     pid, master_fd = pty.fork()
     if pid == 0:
         try:
+            if cwd is not None:
+                os.chdir(cwd)
             os.execvpe(argv[0], argv, env)
         except Exception:
             os._exit(127)
@@ -284,19 +284,28 @@ async def create_session(
     target_id: str, cols: int, rows: int, mode: str = "login", model: Optional[str] = None,
     provider_id: Optional[str] = None,
 ) -> AuthSession:
-    """`target_id` is a harness id for mode="login"/"install", or "ollama"
-    for mode="install"/"pull"/"remove". `model` is required for pull/remove
-    and is validated before the API request. mode="unlock" ignores `target_id` for
+    """`target_id` is a harness id for login, setup, or install, or "ollama"
+    for install, pull, or remove. Setup runs the Antigravity terminal.
+    Pull and remove validate the required `model` before the API request. mode="unlock" ignores `target_id` for
     argv purposes (fixed `security unlock-keychain` command) — it is still
     used as the session's registry/prompt label. Raises AuthSessionError /
     NoLoginCommand."""
     credential_lock = None
     credential_account = None
-    if provider_id is not None and (mode != "login" or target_id not in {"codex", "claudecode"}):
-        raise AuthSessionError("A provider may be selected only for Codex or Claude sign-in")
-    if mode == "login":
+    spawn_options = {}
+    if mode == "setup" and target_id != "antigravity":
+        raise AuthSessionError("AGY setup requires the Antigravity harness")
+    if provider_id is not None and (
+        mode not in {"login", "setup"} or target_id not in {"codex", "claudecode", "antigravity"}
+    ):
+        raise AuthSessionError("This auth operation does not support a dedicated provider")
+    if mode in {"login", "setup"}:
         argv = _login_argv(target_id)
         env = _login_env(target_id)
+        if mode == "setup":
+            argv = [argv[0]]
+            spawn_options["cwd"] = os.path.expanduser("~")
+            env["TERM"] = "xterm-256color"
         if provider_id is not None:
             from . import codex_subscription
             from .providers import get_provider, require_provider
@@ -310,7 +319,7 @@ async def create_session(
                 _apply_env_overrides(env, codex_subscription.environment(home, target_id))
                 credential_lock = codex_subscription.lock(home, login=True)
                 managed_claude = codex_subscription.uses_managed_claude_login(target_id)
-                if not managed_claude:
+                if target_id != "antigravity" and not managed_claude:
                     credential_account = await settled_thread_call(
                         codex_subscription.account_identity, home, target_id, allow_unidentified=True,
                     )
@@ -320,6 +329,12 @@ async def create_session(
                     or current_provider.subscription_harness != target_id
                 ):
                     raise ValueError("Subscription provider changed before sign-in. Reopen sign-in.")
+                if target_id == "antigravity":
+                    # AGY may save credentials before exiting, even if the PTY
+                    # is later cancelled. Retire the old generation before spawn.
+                    codex_subscription.advance_generation(home)
+                    codex_subscription.invalidate_provider(provider.id)
+                    spawn_options["cwd"] = str(home)
             except asyncio.CancelledError:
                 if credential_lock is not None:
                     credential_lock.close()
@@ -359,29 +374,28 @@ async def create_session(
     else:
         raise AuthSessionError(f"Unknown auth-session mode {mode!r}")
 
-    if credential_lock is None:
-        pid, master_fd = await asyncio.to_thread(_spawn_pty, argv, env, cols, rows)
-    else:
-        spawn = asyncio.create_task(asyncio.to_thread(_spawn_pty, argv, env, cols, rows))
+    spawn = asyncio.create_task(asyncio.to_thread(_spawn_pty, argv, env, cols, rows, **spawn_options))
+    try:
+        pid, master_fd = await asyncio.shield(spawn)
+    except asyncio.CancelledError:
+        # The worker can still fork after cancellation. Reap its child before
+        # releasing the PTY and any dedicated profile lock.
         try:
-            pid, master_fd = await asyncio.shield(spawn)
-        except asyncio.CancelledError:
-            # The worker thread can still fork after cancellation. Keep the
-            # credential store locked until its child is stopped and reaped.
+            await settle(spawn)
+            pid, master_fd = spawn.result()
+            _signal_process_group(pid, signal.SIGKILL)
             try:
-                await settle(spawn)
-                pid, master_fd = spawn.result()
-                _signal_process_group(pid, signal.SIGKILL)
-                try:
-                    await settled_thread_call(os.waitpid, pid, 0)
-                finally:
-                    os.close(master_fd)
+                await settled_thread_call(os.waitpid, pid, 0)
             finally:
+                os.close(master_fd)
+        finally:
+            if credential_lock is not None:
                 credential_lock.close()
-            raise
-        except BaseException:
+        raise
+    except BaseException:
+        if credential_lock is not None:
             credential_lock.close()
-            raise
+        raise
     os.set_blocking(master_fd, False)
 
     session_id = uuid.uuid4().hex
@@ -391,6 +405,9 @@ async def create_session(
         session.credential_provider = provider_id
         session.credential_account = credential_account
     _sessions[session_id] = session
+
+    if target_id == "antigravity" and mode in {"login", "setup"}:
+        log.info("AGY auth session: mode=%s profile=%s", mode, provider_id or "host")
 
     prompt = f"{mode}: {target_id}" + (f" {model}" if model else "")
     _register_proc(
@@ -447,7 +464,7 @@ async def _finalize(session: AuthSession) -> None:
                     else:
                         session.broadcast(b"\r\nNo verified subscription login was saved for this provider.\r\n")
                         returncode = -1
-            else:
+            elif session.harness_id != "antigravity":
                 home = None
                 try:
                     home = codex_subscription.ensure_home(session.credential_provider, session.harness_id)

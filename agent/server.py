@@ -417,9 +417,11 @@ async def _server_lifespan(_app: FastAPI):
     runtime_templates()
     from . import continuations, watch_launch
     from .watch_config import load_watch_configuration
-    # Validate before starting tasks. Construction opens no transports and
-    # grants no activation or dispatch authority.
-    _app.state.watch_configuration = load_watch_configuration(_cfg)
+    legacy_watches = _cfg.get('watches')
+    if isinstance(legacy_watches, dict) and legacy_watches.get('enabled'):
+        log.warning('Legacy event watches are disabled. Use the continuation scheduler for time-based work.')
+    # Keep the disabled service for legacy records and interrupted-run recovery.
+    _app.state.watch_configuration = load_watch_configuration({})
     from .watch_service import WatchService
     _app.state.watch_service = WatchService(_app.state.watch_configuration)
     global _shore_connection
@@ -866,8 +868,6 @@ def _validate_config_content(content: str) -> dict:
     from .config import shore_enabled as validate_shore_enabled
     validate_shore_enabled(parsed)
     shore_identity_dir(parsed)
-    from .watch_config import load_watch_configuration
-    load_watch_configuration(parsed)
 
     _validate_harness_config(parsed.get("harnesses"))
 
@@ -938,7 +938,10 @@ def _request_is_loopback(headers, direct_host: Optional[str]) -> bool:
 
 def _auth_session_validation_error(harness: str, mode: str, model: Optional[str]) -> Optional[str]:
     """Semantic validation shared by HTTP and WebSocket auth-session starts."""
-    if mode == "login":
+    if mode == "setup":
+        if harness != "antigravity":
+            return "AGY setup requires the Antigravity harness"
+    elif mode == "login":
         if harness not in SUPPORTED_HARNESSES:
             return f"Unknown harness {harness!r}"
     elif mode == "install":
@@ -1207,7 +1210,10 @@ async def _prepare_chat_turn(
                              "detail": "Provider approval no longer matches this turn. Resubmit the turn."},
                             status_code=409)
     codex_binding = None
-    if harness in {"codex", "claudecode"} and not native_shell:
+    if not native_shell and (
+        harness in {"codex", "claudecode"}
+        or (harness == "antigravity" and resolved_runtime.provider.dedicated_login)
+    ):
         revision = codex_subscription.agent_revision(resolved_agent)
         codex_binding = await asyncio.to_thread(
             codex_subscription.bind, resolved_runtime.provider, resolved_agent, harness, revision=revision,
@@ -2196,7 +2202,7 @@ def _gauge_authed(gauge_type: str, provider: Provider) -> Optional[bool]:
 def _uses_dedicated_gauge(provider: Provider) -> bool:
     return provider.dedicated_login and (
         (provider.subscription_harness, provider.gauge.type)
-        in {("codex", "codex"), ("claudecode", "claude")}
+        in {("codex", "codex"), ("claudecode", "claude"), ("antigravity", "antigravity")}
     )
 
 
@@ -2211,12 +2217,13 @@ def _provider_health(provider: Provider) -> dict:
             home = codex_subscription.home_for(provider.id, harness)
             info["codex_home"] = str(home)
             account = None
-            if home.is_dir():
-                codex_subscription.ensure_home(provider.id, harness)
-                with codex_subscription.lock(home, login=False):
-                    account = codex_subscription.account_identity(home, harness)
-            info["codex_signed_in"] = bool(account)
-            info["subscription_fresh_only"] = account == codex_subscription.CLAUDE_UNVERIFIED
+            if harness != "antigravity":
+                if home.is_dir():
+                    codex_subscription.ensure_home(provider.id, harness)
+                    with codex_subscription.lock(home, login=False):
+                        account = codex_subscription.account_identity(home, harness)
+                info["codex_signed_in"] = bool(account)
+                info["subscription_fresh_only"] = account == codex_subscription.CLAUDE_UNVERIFIED
         except codex_subscription.ClaudeIdentityUnavailable:
             info["subscription_needs_verification"] = True
         except codex_subscription.SubscriptionBusy:
@@ -2225,6 +2232,8 @@ def _provider_health(provider: Provider) -> dict:
             info["codex_home_unavailable"] = True
     info["gauge_authed"] = (bool(info.get("codex_signed_in")) if dedicated_gauge
                             else _gauge_authed(info["gauge"]["type"], provider))
+    if provider.subscription_harness == "antigravity" and dedicated_gauge:
+        info["gauge_authed"] = None
     return info
 
 
@@ -4470,7 +4479,9 @@ def _codex_usage_windows(data: dict) -> tuple[Optional[dict], Optional[dict]]:
 _last_native_quota_sample = 0
 
 
-async def quota_antigravity():
+async def quota_antigravity(
+    provider: Provider | None = None, *, turn_id: int | None = None,
+):
     """Ask the native CLI for fresh quota, without starting a model turn."""
     global _last_native_quota_sample
     _last_native_quota_sample = max(_last_native_quota_sample + 1, time.time_ns() // 1000)
@@ -4478,10 +4489,27 @@ async def quota_antigravity():
     if not AGY_PATH:
         return JSONResponse({"error": "agy CLI not installed"}, status_code=503, headers=headers)
     proc = None
+    guard = None
     try:
+        env = None
+        home = None
+        if provider is not None:
+            from .runners import _apply_env_overrides
+            home = codex_subscription.ensure_home(provider.id, "antigravity")
+            guard = codex_subscription.lock(home, login=False)
+            generation = codex_subscription.account_identity(home, "antigravity")
+            if generation:
+                headers["X-Squid-Quota-Profile-Generation"] = generation
+            if turn_id is not None:
+                from .stats_db import get_codex_turn_bindings
+                expected = (str(home), generation)
+                if get_codex_turn_bindings([turn_id]).get(turn_id) != expected:
+                    return JSONResponse({"error": "AGY profile changed since this turn"}, status_code=409, headers=headers)
+            env = os.environ.copy()
+            _apply_env_overrides(env, codex_subscription.environment(home, "antigravity"))
         proc = await asyncio.create_subprocess_exec(
             AGY_PATH, "--print", "/usage", "--output-format", "json",
-            "--print-timeout", "30s",
+            "--print-timeout", "30s", env=env, cwd=home,
             stdin=asyncio.subprocess.DEVNULL,
             stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL,
         )
@@ -4515,15 +4543,21 @@ async def quota_antigravity():
             "used_percent": used, "reset_at": limiting["reset_at"],
             "title": title, "buckets": buckets,
         }, headers=headers)
+    except codex_subscription.SubscriptionBusy as exc:
+        return JSONResponse({"error": str(exc)}, status_code=409, headers=headers)
     except (OSError, ValueError, TypeError, AttributeError, asyncio.TimeoutError):
         return JSONResponse({"error": "Antigravity quota unavailable; check agy login"}, status_code=502, headers=headers)
     finally:
-        if proc is not None and proc.returncode is None:
-            try:
-                proc.kill()
-            except ProcessLookupError:
-                pass
-            await proc.wait()
+        try:
+            if proc is not None and proc.returncode is None:
+                try:
+                    proc.kill()
+                except ProcessLookupError:
+                    pass
+                await proc.wait()
+        finally:
+            if guard is not None:
+                guard.close()
 
 
 async def _dedicated_codex_quota(provider: Provider) -> JSONResponse:
@@ -4832,7 +4866,7 @@ class NativeQuotaRefreshRequest(BaseModel):
 
 
 # Share the native check, including failures, across browsers observing a turn.
-_native_quota_turn_checks: OrderedDict[tuple[str, int], asyncio.Task[JSONResponse]] = OrderedDict()
+_native_quota_turn_checks: OrderedDict[tuple[str, int, bool, int], asyncio.Task[JSONResponse]] = OrderedDict()
 _NATIVE_QUOTA_TURN_CACHE_SIZE = 1024
 
 
@@ -4842,12 +4876,15 @@ async def refresh_native_provider_quota(
 ):
     """Refresh on demand or reuse the check for a completed turn."""
     provider = get_provider(provider_id)
-    if provider is None or provider.gauge.type != "antigravity":
+    if provider is None or provider.gauge.type != "antigravity" or (
+        provider.dedicated_login and not _uses_dedicated_gauge(provider)
+    ):
         return JSONResponse({"error": "Native quota refresh unavailable"}, status_code=404)
     if refresh is None:
-        return await quota_antigravity()
+        return await (quota_antigravity(provider) if provider.dedicated_login else quota_antigravity())
 
-    key = (provider.id, refresh.turn_id)
+    generation = codex_subscription.provider_generation(provider.id)
+    key = (provider.id, refresh.turn_id, provider.dedicated_login, generation)
     check = _native_quota_turn_checks.get(key)
     if check is None:
         turn = get_message(refresh.turn_id)
@@ -4856,10 +4893,24 @@ async def refresh_native_provider_quota(
         _, recorded_provider = split_agent_ref((turn.get("stats") or {}).get("backend"))
         if recorded_provider != provider.id:
             return JSONResponse({"error": "Native quota refresh requires the turn's provider"}, status_code=409)
-        check = asyncio.create_task(quota_antigravity())
+        if not provider.dedicated_login:
+            from .stats_db import get_codex_turn_bindings
+            if refresh.turn_id in get_codex_turn_bindings([refresh.turn_id]):
+                return JSONResponse({"error": "AGY profile changed since this turn"}, status_code=409)
+        sample = (quota_antigravity(provider, turn_id=refresh.turn_id)
+                  if provider.dedicated_login else quota_antigravity())
+        check = asyncio.create_task(sample)
         _native_quota_turn_checks[key] = check
     # A disconnected browser must not cancel a check another browser is using.
     response = await asyncio.shield(check)
+    current_provider = get_provider(provider.id)
+    if (current_provider is None or current_provider.gauge.type != "antigravity"
+            or current_provider.dedicated_login != provider.dedicated_login
+            or (current_provider.dedicated_login and not _uses_dedicated_gauge(current_provider))
+            or codex_subscription.provider_generation(provider.id) != generation):
+        response = JSONResponse({"error": "AGY profile changed since this turn"}, status_code=409)
+    if response.status_code == 409 and _native_quota_turn_checks.get(key) is check:
+        _native_quota_turn_checks.pop(key)
     while len(_native_quota_turn_checks) > _NATIVE_QUOTA_TURN_CACHE_SIZE:
         oldest = next(iter(_native_quota_turn_checks))
         if not _native_quota_turn_checks[oldest].done():
@@ -5176,7 +5227,7 @@ async def session_log(agent: str, session_id: str, cwd: str = ""):
             "source": "opencode-sqlite" if entries else None,
             "turns": turns,
         })
-    if recorded_home:
+    if recorded_home and harness in {"codex", "claudecode"}:
         directory = Path(recorded_home) / ("projects" if harness == "claudecode" else "sessions")
         pattern = f"{session_id}.jsonl" if harness == "claudecode" else f"*{session_id}.jsonl"
         path = next(directory.rglob(pattern), None) if directory.is_dir() else None
@@ -5749,8 +5800,11 @@ async def _realtime_chat_start(payload: dict, browser_session_id: Optional[str] 
     task = asyncio.create_task(_run_realtime_chat(prepared), name=f"squid-ws-chat-{prepared['asst_msg_id']}")
     _realtime_chat_tasks.add(task)
     task.add_done_callback(_realtime_chat_tasks.discard)
+    binding = prepared.get("codex_binding")
     return {"ok": True, "msg_id": prepared["asst_msg_id"], "flow_run_id": flow_run_id,
-            "task_id": prepared.get("task_id"), "context_ids": prepared.get("context_ids", [])}
+            "task_id": prepared.get("task_id"), "context_ids": prepared.get("context_ids", []),
+            "provider": prepared.get("provider"),
+            **({"dedicated_codex": binding.dedicated} if binding else {})}
 
 
 def _detach_auth_listener(session_id: Optional[str], q: Optional[asyncio.Queue]) -> None:
@@ -6681,7 +6735,10 @@ def main():
     if args and args[0] == "pair-browser":
         from .instance_auth import pair_browser_cli
         return pair_browser_cli(args[1:])
-    if args and args[0] in {"watch", "tools"}:
+    if args and args[0] in {"continue", "schedule", "watch"}:
+        from .continuation_cli import main as continue_main
+        sys.exit(continue_main(args[1:], command=args[0]))
+    if args and args[0] == "tools":
         from .watch_cli import main as watch_main
         sys.exit(watch_main(args))
     if args and args[0] in {"login", "pair"} and not shore_enabled():

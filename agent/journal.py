@@ -150,7 +150,7 @@ async def _run_generation(prompt: str, topics: tuple[str, ...]) -> str:
             "backend_settings": resolved.harness_settings(),
             "backend_args": resolved.args,
         }
-        if rules and resolved.provider.dedicated_login:
+        if (rules or harness == "antigravity") and resolved.provider.dedicated_login:
             binding = await asyncio.to_thread(codex_subscription.bind, resolved.provider, gen_agent, harness)
             if binding.error:
                 raise ValueError(binding.error)

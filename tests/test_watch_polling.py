@@ -323,11 +323,8 @@ def test_real_host_restart_keeps_cursor_events_and_monitoring(tmp_path, executio
                     resumed = client.post(path + '/resume', json={'version': paused['version'], 'grant_id': grant})
                     assert resumed.status_code == 200
                 if execution:
-                    agent_response = client.post('/config/agents', json={'name': 'watch-echo', 'harness': 'echo', 'provider': 'echo'})
-                    assert agent_response.status_code == 200
                     target = dict(agent='watch-echo')
                     if execution == 'flow':
-                        assert client.post('/config/agents', json={'name': 'watch-review', 'harness': 'echo', 'provider': 'echo'}).status_code == 200
                         target = dict(flow_route='#squid@watch-echo>@watch-review')
                         if generic_plan == 'github_bugs':
                             target = dict(flow_route='#squid@watch-echo<>@watch-review')

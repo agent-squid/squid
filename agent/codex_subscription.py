@@ -28,21 +28,27 @@ _AUTH_ENV = (
 )
 
 
+_PROFILE_DIRS = {"codex": ".codex", "claudecode": ".claude", "antigravity": "home"}
+
+
 def home_for(provider_id: str, harness: str = "codex") -> Path:
     # Providers have already been validated, but this helper also accepts
     # provider IDs persisted in historical sessions.
     from .providers import _ID_RE
     if not _ID_RE.fullmatch(provider_id):
-        raise ValueError("Invalid Codex provider ID")
-    directory = ".claude" if harness == "claudecode" else ".codex"
-    variable = "CLAUDE_CONFIG_DIR" if harness == "claudecode" else "CODEX_HOME"
+        raise ValueError("Invalid provider ID")
+    directory = _PROFILE_DIRS[harness]
     home = ROOT / provider_id / directory
-    host = Path(os.environ.get(variable) or Path.home() / directory).expanduser().resolve()
+    if harness == "antigravity":
+        host = Path.home().resolve()
+    else:
+        variable = "CLAUDE_CONFIG_DIR" if harness == "claudecode" else "CODEX_HOME"
+        host = Path(os.environ.get(variable) or Path.home() / directory).expanduser().resolve()
     root = ROOT.parent.resolve() / ROOT.name
     if ROOT.resolve() != root or home.resolve() != root / provider_id / directory:
         raise ValueError(f"Provider {provider_id!r} has an invalid subscription home")
-    if home.resolve() == host or home.resolve() == (Path.home() / directory).resolve():
-        raise ValueError(f"Provider {provider_id!r} aliases the host Codex home or Claude configuration directory")
+    if home.resolve() == host or (harness != "antigravity" and home.resolve() == (Path.home() / directory).resolve()):
+        raise ValueError(f"Provider {provider_id!r} aliases the host credential directory")
     return home
 
 
@@ -53,6 +59,8 @@ def ensure_home(provider_id: str, harness: str = "codex") -> Path:
         info = directory.stat()
         if directory.is_symlink() or info.st_uid != os.geteuid() or info.st_mode & 0o077:
             raise ValueError(f"Provider {provider_id!r} requires a private subscription home")
+    if harness == "antigravity":
+        return home
     auth = home / (".credentials.json" if harness == "claudecode" else "auth.json")
     if auth.is_symlink() or (auth.exists() and (
         not auth.is_file() or auth.stat().st_uid != os.geteuid()
@@ -72,6 +80,16 @@ _CLAUDE_AUTH_ENV = (
 
 
 def environment(home: Path, harness: str = "codex") -> dict[str, str | None]:
+    if harness == "antigravity":
+        return {
+            "HOME": str(home),
+            # Keep OAuth credentials in the private profile home.
+            "AGY_CLI_FORCE_FILE_TOKEN_STORAGE": "1",
+            "XDG_CONFIG_HOME": None,
+            "XDG_DATA_HOME": None,
+            "XDG_STATE_HOME": None,
+            "XDG_CACHE_HOME": None,
+        }
     if harness == "claudecode":
         return {
             **dict.fromkeys(key for key in os.environ if key.startswith("ANTHROPIC_")),
@@ -89,6 +107,8 @@ def environment(home: Path, harness: str = "codex") -> dict[str, str | None]:
 
 
 def config_args(home: Path, harness: str = "codex") -> list[str]:
+    if harness == "antigravity":
+        return []
     if harness == "claudecode":
         return ["--setting-sources", "", "--settings", '{"forceLoginMethod":"claudeai"}']
     return [
@@ -325,7 +345,11 @@ def _managed_claude_account(home: Path, *, identity: str | None = None) -> str |
 
 
 def account_identity(home: Path, harness: str = "codex", *, allow_unidentified: bool = False) -> str | None:
-    """Read a credential binding or a signed-in marker without exposing secrets."""
+    """Read a credential binding or a profile generation without exposing secrets."""
+    if harness == "antigravity":
+        # AGY owns sign-in. This binds sessions to Squid-managed setup epochs,
+        # without asserting that a particular Google account is signed in.
+        return _account_generation(home, "agy-profile")
     if uses_managed_claude_login(harness):
         identity = _claude_account(home, allow_unidentified=allow_unidentified, identify_managed=True)
         if identity is None:
@@ -439,8 +463,7 @@ def bind(provider: Provider, agent: str | None, harness: str = "codex", *, revis
                 account = account_identity(home, harness)
         return Binding(True, revision, home, account, harness=harness)
     except (OSError, ValueError) as exc:
-        directory = ".claude" if harness == "claudecode" else ".codex"
-        return Binding(True, revision, ROOT / provider.id / directory, error=str(exc), harness=harness)
+        return Binding(True, revision, ROOT / provider.id / _PROFILE_DIRS[harness], error=str(exc), harness=harness)
 
 
 def session_fingerprint(runtime_fingerprint: str, binding: Binding) -> str:

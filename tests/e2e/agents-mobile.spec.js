@@ -192,7 +192,9 @@ for (const [harness, name, id, directory] of [
     const provider = catalog.locator('.bcat-row').filter({ hasText: `${name} Personal` });
     await expect(provider.getByText(`Separate ${name} login`)).toBeVisible();
     await expect(catalog.getByRole('checkbox')).toHaveCount(0);
-    await expect(provider.getByText(home)).toBeVisible();
+    const homeLink = provider.getByRole('link', { name: `${name} auth home` });
+    await expect(homeLink).toBeVisible();
+    await expect(homeLink).toHaveAttribute('data-path', home);
     await expect(provider).toContainText(harness === 'claudecode' ? 'Account needs verification' : 'Signed out');
     await expect(catalog.getByRole('button', { name: /Sign in/ })).toHaveCount(0);
     await page.locator('#hamburger-btn').click();
@@ -201,5 +203,123 @@ for (const [harness, name, id, directory] of [
     await page.locator('#input').fill(`#test@${selectedAgent} /login`);
     await page.locator('#input').press('Enter');
     expect((await slashRequest).postDataJSON()).toMatchObject({ harness, provider: id, mode: 'login' });
+    await expect(page.locator('#auth-panel-agy-keychain-hint')).toBeHidden();
   });
 }
+
+test('dedicated AGY profile opens setup and keeps quick OAuth available', async ({ page }) => {
+  await mockApp(page);
+  await page.route('**/health', route => route.fulfill({ json: {
+    status: 'ok',
+    harnesses: [{ id: 'antigravity', label: 'Antigravity', installed: true,
+      default_provider: 'google', compatible_providers: ['google', 'google_pers'] }],
+    providers: {
+      google: { label: 'Google', auth_type: 'subscription', subscription_harness: 'antigravity' },
+      google_pers: { label: 'Google Personal', auth_type: 'subscription',
+        subscription_harness: 'antigravity', dedicated_login: true },
+    },
+  } }));
+  await page.route('**/config/agents', route => route.fulfill({ json: [
+    { name: 'agy', harness: 'antigravity', provider: 'google', dedicated_login: false },
+    { name: 'agype', harness: 'antigravity', provider: 'google_pers', dedicated_login: true },
+  ] }));
+  await page.route('**/config/realtime', route => route.fulfill({ json: { transport: 'sse' } }));
+  let releaseAuthStart;
+  const authStart = new Promise(resolve => { releaseAuthStart = resolve; });
+  await page.route('**/auth/session', async route => {
+    await authStart;
+    await route.fulfill({ json: { id: 'agy-fixture-session', command: 'agy' } });
+  });
+  await page.route('**/auth/session/agy-fixture-session/**', route => route.fulfill({ json: { ok: true } }));
+  const signInUrl = 'https://accounts.google.com/o/oauth2/auth?response_type=code&client_id=fixture'
+    + '&redirect_uri=https%3A%2F%2Fantigravity.google%2Foauth-callback&scope=' + 'x'.repeat(490)
+    + '&state=fixture-state';
+  const urlRows = signInUrl.match(/.{1,41}/g).map(row => ' \x1b[4m' + row + '\x1b[m');
+  const frame = [
+    'Your browser should open automatically. If not:', '', ...urlRows, '',
+    "If you aren't automatically redirected, paste", 'the authorization code below:', '',
+  ].join('\r\n');
+  let releaseSignInOutput;
+  const signInOutput = new Promise(resolve => { releaseSignInOutput = resolve; });
+  await page.route('**/auth/session/agy-fixture-session/events', async route => {
+    await signInOutput;
+    await route.fulfill({
+      contentType: 'text/event-stream',
+      body: `event: data\ndata: ${Buffer.from(frame).toString('base64')}\n\n`,
+    });
+  });
+  const authRequest = () => page.waitForRequest(req => new URL(req.url()).pathname === '/auth/session');
+  const target = { harness: 'antigravity', provider: 'google_pers' };
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.goto('/');
+  await navigateToAgentsMobile(page);
+
+  const catalogSetup = authRequest();
+  await page.locator('#providers-catalog').getByRole('button', { name: 'Open AGY setup' }).click();
+  expect((await catalogSetup).postDataJSON()).toMatchObject({ ...target, mode: 'setup' });
+  await expect(page.locator('#auth-panel')).toBeVisible();
+  const quickSignIn = page.locator('#auth-panel').getByRole('button', { name: 'Quick Google sign-in' });
+  try {
+    await expect(quickSignIn).toBeDisabled();
+  } finally {
+    releaseAuthStart();
+  }
+  await expect(quickSignIn).toBeEnabled();
+  const keychainHint = page.locator('#auth-panel-agy-keychain-hint');
+  await expect(keychainHint).toBeVisible();
+  await expect(keychainHint).toContainText('click Cancel');
+  await expect(page.locator('#codex-device-login')).toBeHidden();
+  const terminal = page.locator('#auth-panel-term');
+  expect((await terminal.boundingBox()).height).toBeGreaterThan(500);
+  const openLink = page.locator('#auth-panel-keypad a:has(+ [data-auth-key="enter"])');
+  try {
+    await expect(openLink).toBeHidden();
+  } finally {
+    releaseSignInOutput();
+  }
+  await expect(openLink).toHaveAttribute('href', signInUrl);
+  await page.context().route(signInUrl, route => route.fulfill({ body: 'Sign-in fixture' }));
+  const [signInPage] = await Promise.all([page.waitForEvent('popup'), openLink.click()]);
+  await expect(signInPage).toHaveURL(signInUrl);
+  await signInPage.close();
+  await page.setViewportSize({ width: 390, height: 240 });
+  const keypad = page.getByRole('button', { name: 'Enter', exact: true });
+  await keypad.scrollIntoViewIfNeeded();
+  await expect(keypad).toBeInViewport();
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.locator('#auth-panel-cancel-btn').click();
+
+  const setup = authRequest();
+  await page.locator('#input').fill('#test@agype /login');
+  await page.locator('#input').press('Enter');
+  expect((await setup).postDataJSON()).toMatchObject({ ...target, mode: 'setup' });
+  await expect(page.locator('#auth-panel-title')).toContainText('google_pers');
+  await expect(page.locator('#codex-device-login')).toBeHidden();
+  await expect(keychainHint).toBeVisible();
+  await page.locator('#auth-panel-term .xterm-helper-textarea').press('Escape');
+  await expect(page.locator('#auth-panel')).toBeVisible();
+
+  const oauth = authRequest();
+  await page.locator('#auth-panel').getByRole('button', { name: 'Quick Google sign-in' }).click();
+  expect((await oauth).postDataJSON()).toMatchObject({ ...target, mode: 'login' });
+  await expect(page.locator('#codex-device-login')).toBeVisible();
+  await expect(keychainHint).toBeVisible();
+  await page.locator('#auth-panel-cancel-btn').click();
+
+  const hostSetup = authRequest();
+  await page.locator('#input').fill('#test@agy /login');
+  await page.locator('#input').press('Enter');
+  expect((await hostSetup).postDataJSON()).toMatchObject({ harness: 'antigravity', mode: 'setup' });
+  expect((await hostSetup).postDataJSON()).not.toHaveProperty('provider');
+  await expect(page.locator('#auth-panel-title')).toContainText('Host login');
+  const docsOnly = await page.evaluate(() => {
+    const text = 'Learn more: https://docs.cloud.google.com/gemini/enterprise\n└────\n>';
+    const lines = text.split('\n');
+    return agySetupWebUrl({
+      length: lines.length, baseY: 0, cursorY: 1,
+      getLine: index => ({ isWrapped: false, translateToString: () => lines[index] }),
+    });
+  });
+  expect(docsOnly).toBeNull();
+  await expect(page.locator('#codex-device-login')).toBeHidden();
+});

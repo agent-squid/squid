@@ -723,3 +723,119 @@ def test_health_keeps_provider_snapshot_during_reload(isolated, monkeypatch):
     assert response.status_code == 200
     assert response.json()["providers"]["clape"]["subscription_fresh_only"]
     assert "clape" not in client.get("/health").json()["providers"]
+
+
+def test_agy_profiles_share_setup_turn_resume_and_quota_home(isolated, monkeypatch):
+    def agy_provider(provider_id, dedicated):
+        provider = providers._validate_provider(provider_id, {
+            "auth": {"type": "subscription", "dedicated_login": dedicated},
+            "supported_apis": ["/native/antigravity"],
+            "gauge": "antigravity",
+        })
+        monkeypatch.setitem(providers.PROVIDERS, provider_id, provider)
+        return provider
+
+    personal = agy_provider("google_personal", True)
+    other = agy_provider("google_other", True)
+    host = agy_provider("google", False)
+    host_home = isolated / "host"
+    host_home.mkdir()
+    (host_home / "login").write_text("host")
+    monkeypatch.setenv("HOME", str(host_home))
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(host_home / "config"))
+    monkeypatch.delenv("AGY_CLI_FORCE_FILE_TOKEN_STORAGE", raising=False)
+    monkeypatch.setenv("SQUID_LOG_DIR", str(isolated / "logs"))
+    monkeypatch.setattr(server, "_native_quota_turn_checks", server.OrderedDict())
+    monkeypatch.setattr(subscription, "_provider_generations", {})
+    stats_db.upsert_agent("personal", "antigravity", personal.id, None, str(isolated))
+    executable = isolated / "agy"
+    executable.write_text(f"#!{sys.executable}\n" + """
+import json
+import os
+import pathlib
+import sys
+
+args = sys.argv[1:]
+home = pathlib.Path(os.environ["HOME"])
+login = home / "login"
+if home.name == "home":
+    assert "XDG_CONFIG_HOME" not in os.environ
+    assert os.environ["AGY_CLI_FORCE_FILE_TOKEN_STORAGE"] == "1"
+    if not args or args == ["acp", "--login"] or "/usage" in args:
+        assert pathlib.Path.cwd() == home
+else:
+    assert "AGY_CLI_FORCE_FILE_TOKEN_STORAGE" not in os.environ
+if not args:
+    assert pathlib.Path.cwd() == home
+    if home.name == "home":
+        login.write_text("menu")
+elif args == ["acp", "--login"]:
+    login.write_text("oauth")
+elif "/usage" in args:
+    used = {"host": 0.125, "menu": 0.25, "oauth": 0.5}[login.read_text()]
+    print(json.dumps({"status": "SUCCESS", "command": {"data": {"groups": [
+        {"name": "test", "buckets": [{"remaining_fraction": 1 - used}]}
+    ]}}}))
+else:
+    session = "agy-turn-" + home.parent.name
+    resumed = "--conversation" in args
+    if resumed:
+        assert args[args.index("--conversation") + 1] == session
+    print(json.dumps({"event": "result", "result": {
+        "status": "SUCCESS", "conversation_id": session,
+        "response": login.read_text() + (" resumed" if resumed else " fresh"),
+    }}))
+""")
+    executable.chmod(0o700)
+    for owner in (auth_sessions, runners, server):
+        monkeypatch.setattr(owner, "AGY_PATH", str(executable))
+
+    async def sign_in(provider, mode):
+        session = await auth_sessions.create_session("antigravity", 80, 24, mode=mode, provider_id=provider.id if provider else None)
+        await asyncio.wait_for(session._closed.wait(), timeout=5)
+        assert session.returncode == 0
+
+    async def exercise():
+        dispatcher = TopicDispatcher()
+        worker = None
+
+        async def turn(expected):
+            nonlocal worker
+            user = stats_db.insert_user_message("test", "personal", "test")
+            assistant = stats_db.insert_assistant_message("test", "personal", user)
+            queue, _, worker = await dispatcher.dispatch(
+                topic="test", prompt="test", context_history=[], harness="antigravity", provider=personal.id,
+                agent="personal", cwd=str(isolated), configured_cwd=str(isolated), msg_id=assistant,
+            )
+            output = []
+            while (event := await asyncio.wait_for(queue.get(), timeout=5)) is not None:
+                output.append(event)
+            assert expected in output
+            return server.NativeQuotaRefreshRequest(turn_id=assistant)
+
+        with pytest.raises(auth_sessions.AuthSessionError, match="dedicated login"):
+            await sign_in(host, "setup")
+        await sign_in(None, "setup")
+        await sign_in(personal, "setup")
+        await sign_in(other, "login")
+        try:
+            await turn("menu fresh")
+            completed = await turn("menu resumed")
+            for provider, expected, refresh in [(personal, 25, completed), (other, 50, None), (host, 12.5, None)]:
+                response = await server.refresh_native_provider_quota(provider.id, refresh)
+                assert json.loads(response.body)["used_percent"] == expected
+            await sign_in(personal, "login")
+            old_quota = await server.refresh_native_provider_quota(personal.id, completed)
+            assert old_quota.status_code == 409
+            latest = await turn("oauth fresh")
+            agy_provider(personal.id, False)
+            old_profile = await server.refresh_native_provider_quota(personal.id, latest)
+            assert old_profile.status_code == 409
+            host_quota = await server.refresh_native_provider_quota(personal.id)
+            assert json.loads(host_quota.body)["used_percent"] == 12.5
+            assert (host_home / "login").read_text() == "host"
+        finally:
+            if worker is not None:
+                await worker.q.put(None)
+
+    asyncio.run(exercise())

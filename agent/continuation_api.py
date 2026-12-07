@@ -15,13 +15,16 @@ router = APIRouter()
 async def invoke(request, action, identifier=None):
     try:
         token = bearer(request)
-        if action in {'create', 'result'}:
+        if action in {'create', 'schedule', 'result'}:
             raw = bytearray()
             async for chunk in request.stream():
                 if len(raw) + len(chunk) > 65536:
                     raise ValueError('invalid_continuation_request')
                 raw.extend(chunk)
-            return await asyncio.to_thread(store.create if action == 'create' else store.result, token, json.loads(raw))
+            body = json.loads(raw)
+            if action == 'schedule' and (not isinstance(body, dict) or 'run_at' not in body):
+                raise ValueError('invalid_continuation_request')
+            return await asyncio.to_thread(store.result if action == 'result' else store.create, token, body)
         rows = await asyncio.to_thread(store.inspect, token, identifier, action == 'cancel')
         if action == 'cancel':
             from .server import dispatcher
@@ -39,6 +42,11 @@ async def invoke(request, action, identifier=None):
 @router.post('/continuations')
 async def create(request: Request):
     return await invoke(request, 'create')
+
+
+@router.post('/continuations/schedule')
+async def schedule(request: Request):
+    return await invoke(request, 'schedule')
 
 
 @router.post('/continuations/result')

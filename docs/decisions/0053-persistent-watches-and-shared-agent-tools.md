@@ -1,9 +1,17 @@
 ---
 status: proposed
 date: 2026-10-30
-updated: 2026-11-13
+updated: 2026-12-06
 ---
 # ADR-0053: Persistent Watches and Shared Agent Tools
+
+As of 2026-12-06, Squid disables legacy event watches and their external
+probes at startup. Existing records are retained for recovery and history. The
+legacy `watches:` configuration is ignored. `agentsquid watch` now aliases
+`agentsquid schedule` for [one-time scheduled continuations][scheduler]. The
+event-watch design below records the original proposal.
+
+[scheduler]: 0054-agent-callable-squid-capabilities-and-continuations.md#one-time-scheduling-2026-12-06
 
 ## Context
 

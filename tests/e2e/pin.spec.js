@@ -272,6 +272,7 @@ test('session send clears the will-inject pin badge once context is delivered', 
 });
 
 test('attached files lock in the receiving session and stay selectable elsewhere', async ({ page }) => {
+  await page.setViewportSize({ width: 650, height: 850 });
   await mockBackend(page, { topic: 'squid', agent: 'claude' });
   await page.route('**/topics/squid/memory', r => r.fulfill({
     json: {
@@ -279,7 +280,14 @@ test('attached files lock in the receiving session and stay selectable elsewhere
       squid: { code_roots: [], code_roots_skipped: true, code_roots_missing: false },
     },
   }));
-  const path = '/Users/haebin/Work/squid/pyproject.toml';
+  const directory = '/tmp/project';
+  const name = 'long-file-name-'.repeat(12) + 'report.txt';
+  const path = directory + '/' + name;
+  await page.route(url => url.pathname === '/localfile' && url.searchParams.get('path') === directory,
+    r => r.fulfill({ json: {
+      type: 'directory', path: directory,
+      entries: [{ name, path, is_dir: false, size: 12, mtime: 1 }],
+    } }));
   let persistedPaths = [];
   await page.route('**/topics/squid/session?agent=claude', r => r.fulfill({
     json: { session_id: 'test-sess-abc', cwd: null, attached_paths: persistedPaths },
@@ -295,9 +303,17 @@ test('attached files lock in the receiving session and stay selectable elsewhere
   });
 
   await page.goto('/');
-  await seedAttachedFile(page, path);
-
   await page.fill('#input', '#squid@claude hello');
+  await page.evaluate(path => { void openFileViewer(path); }, directory);
+  const filename = page.locator('.fv-dir-entry-link .fv-dir-name').filter({ hasText: name });
+  await expect(filename).toBeVisible();
+  expect(await filename.evaluate(el => {
+    el.scrollLeft = el.scrollWidth;
+    return getComputedStyle(el).overflowX === 'auto' && el.scrollLeft > 0;
+  })).toBe(true);
+  await page.getByRole('button', { name: `Actions for ${name}` }).click();
+  await page.getByRole('button', { name: 'Add to context' }).click();
+  await page.locator('#file-modal-close').click();
   await page.click('#pin-btn');
   await expect(page.locator('#pin-count')).toHaveText('1');
   await expect(page.locator('#pin-btn')).toHaveClass(/(^|\s)has-context(\s|$)/);
@@ -317,6 +333,11 @@ test('attached files lock in the receiving session and stay selectable elsewhere
   await expect(status).toHaveText('In session');
   await expect(checkbox).toBeChecked();
   await expect(checkbox).toBeDisabled();
+  await page.click('#pin-btn');
+
+  await page.evaluate(() => setTopicChip('unrelated', 'claude'));
+  await page.click('#pin-btn');
+  await expect(checkbox).toHaveCount(0);
   await page.click('#pin-btn');
 
   await page.evaluate(() => setTopicChip('squid', 'codex'));

@@ -1,6 +1,7 @@
 """Durable bounded sequences with inherited human, watch and Flow ownership."""
 import asyncio
 from contextlib import contextmanager
+from datetime import datetime
 import hashlib
 import json
 from pathlib import Path
@@ -76,7 +77,7 @@ def initialize(conn=None):
 
     for name, kind in (('origin_parent_id', 'INTEGER'), ('remaining_json', "TEXT NOT NULL DEFAULT '[]'"),
                        ('request_json', 'TEXT'), ('requires_result', 'INTEGER NOT NULL DEFAULT 0'),
-                       ('result_success', 'INTEGER'), ('deadline_at', 'REAL'),
+                       ('result_success', 'INTEGER'), ('deadline_at', 'REAL'), ('run_at', 'REAL'),
                        ('cancel_requested', 'INTEGER NOT NULL DEFAULT 0'),
                        ('loop_passes', 'INTEGER NOT NULL DEFAULT 0'), ('loop_history_json', 'TEXT'),
                        ('loop_complete', 'INTEGER NOT NULL DEFAULT 0'), ('loop_route', 'TEXT')):
@@ -424,7 +425,18 @@ def _steps(body):
 
 
 def create(token, body):
-    steps = _steps(body)
+    run_at = None
+    request = body
+    if isinstance(body, dict) and 'run_at' in body:
+        request = {key: value for key, value in body.items() if key != 'run_at'}
+        try:
+            when = datetime.fromisoformat(body['run_at'])
+            if when.utcoffset() is None:
+                raise ValueError()
+            run_at = when.timestamp()
+        except (TypeError, ValueError, OverflowError, OSError):
+            raise ValueError('invalid_continuation_request') from None
+    steps = _steps(request)
     request_json = json.dumps(body, sort_keys=True)
     with _connection() as conn:
         conn.execute('BEGIN IMMEDIATE')
@@ -455,6 +467,8 @@ def create(token, body):
         if not owners.valid(conn, credential['owner_json'], topic=parent['topic'], agent=parent['agent']):
             raise PermissionError('continuation_not_authorized')
         owner = json.loads(credential['owner_json'])
+        if run_at is not None and (owner['kind'] != 'human' or any(step['mode'] != 'isolated' for step in steps)):
+            raise PermissionError('continuation_not_authorized')
         if owner['kind'] != 'human' and any(step['mode'] == 'dependency_sync' for step in steps):
             raise PermissionError('continuation_not_authorized')
         if any(step['mode'] in {'backing_git','dependency_sync','task_review','task_publication'} for step in steps):
@@ -503,10 +517,11 @@ def create(token, body):
                     raise PermissionError('continuation_not_authorized')
         identifier = uuid4().hex
         conn.execute('''INSERT INTO continuations(id,parent_id,request_key,prompt,mode,topic,agent,created,
-                        scope_json,origin_parent_id,remaining_json,request_json,requires_result,owner_json,deadline_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)''',
+                        scope_json,origin_parent_id,remaining_json,request_json,requires_result,owner_json,deadline_at,run_at)
+                        VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)''',
                      (identifier, parent_id, body['request_key'], steps[0]['prompt'], steps[0]['mode'],
                       parent['topic'], parent['agent'], time.time(), credential['scope_json'], parent_id,
-                      json.dumps(steps[1:]), request_json, int('steps' in body or steps[0]['mode'] in {'task_review','task_publication'}), credential['owner_json'], deadline))
+                      json.dumps(steps[1:]), request_json, int('steps' in body or steps[0]['mode'] in {'task_review','task_publication'}), credential['owner_json'], deadline, run_at))
         return dict(conn.execute('SELECT * FROM continuations WHERE id=?', (identifier,)).fetchone())
 
 
@@ -743,7 +758,10 @@ def claim(busy):
     with _connection() as conn:
         conn.execute('BEGIN IMMEDIATE')
         conn.execute("UPDATE continuations SET state='blocked',reason='parent_cancelled_or_deleted' WHERE state='waiting' AND NOT EXISTS (SELECT 1 FROM chat_messages m WHERE m.id=continuations.parent_id AND m.status IN ('pending','done'))")
-        candidates = [r['id'] for r in conn.execute("SELECT id FROM continuations WHERE state='eligible' ORDER BY created")]
+        candidates = [r['id'] for r in conn.execute(
+            "SELECT id FROM continuations WHERE state='eligible' AND (run_at IS NULL OR run_at<=?) ORDER BY created",
+            (time.time(),),
+        )]
     for identifier in candidates:
         # This connection has no write transaction. Slow Git reads must not
         # prevent cancellation, grant revocation or unrelated message writes.

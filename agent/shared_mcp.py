@@ -29,7 +29,10 @@ def server():
 
     @app.list_tools()
     async def list_tools():
-        return [Tool(name=item['name'], description='Squid turn-scoped ' + item['name'].replace('_', ' '),
+        return [Tool(name=item['name'], description=(
+            'Schedule a one-time local prompt or sequence. Requires the issuing human turn to succeed and sync. '
+            'Use continuation_list, continuation_show, and continuation_cancel to manage it.'
+            if item['name'] == 'schedule_create' else 'Squid turn-scoped ' + item['name'].replace('_', ' ')),
                      inputSchema=item['input_schema']) for item in shared_tools.catalog()]
 
     @app.call_tool()
@@ -49,7 +52,7 @@ async def run():
 
 def main(argv):
     parser = argparse.ArgumentParser(prog='agentsquid mcp', description=
-        'Optional stdio adapter for Squid history, route and continuation tools. Uses the issuing turn\'s '
+        'Optional stdio adapter for Squid history, schedule, route and continuation tools. Uses the issuing turn\'s '
         'SQUID_API_URL and turn credentials from the environment; does not change harness configuration. '
         'Install the mcp extra to use this transport. CLI remains available without it.')
     parser.parse_args(argv)

@@ -335,6 +335,31 @@ def test_session_log_finds_only_captured_agy_logs(tmp_path, monkeypatch):
     assert server._find_session_log('antigravity', '../escape', '', 'agy') is None
 
 
+@pytest.mark.parametrize("completed", [False, True])
+def test_session_log_finds_dedicated_agy_capture(tmp_path, monkeypatch, completed):
+    from agent import server
+    from agent.agy_logs import Capture, session_log_path
+
+    monkeypatch.setenv("SQUID_LOG_DIR", str(tmp_path))
+    monkeypatch.setattr(stats_db, "_DB_PATH", tmp_path / "squid.db")
+    stats_db.init_db()
+    agent, session = "agy", "session-1"
+    profile = str(tmp_path / "provider-homes" / "google_pers" / "home")
+    user = stats_db.insert_user_message("test", agent, "prompt")
+    turn = stats_db.insert_assistant_message("test", agent, user)
+    stats_db.record_codex_provider_home(turn, profile, "profile-generation", "antigravity")
+    stats_db.attach_assistant_session(turn, session)
+    Capture(agent, session, "prompt", turn)
+    if completed:
+        stats_db.save_stats(session, {}, topic="test", agent=agent, harness="antigravity",
+                            provider="google_pers", codex_home=profile, dedicated_codex=True)
+
+    response = asyncio.run(server.session_log(agent, session))
+    body = json.loads(response.body)
+    assert body["path"] == str(session_log_path(agent, session))
+    assert body["source"] == "agy-ndjson"
+
+
 def test_capture_never_splits_a_turn_between_conversations(tmp_path, monkeypatch):
     from agent.agy_logs import Capture, session_log_path
     monkeypatch.setenv('SQUID_LOG_DIR', str(tmp_path))

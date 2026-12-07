@@ -104,6 +104,16 @@ Topics and agents are not a rigid setup step. You can create a new `#topic` the 
 - **Per-prompt usage:** every completed prompt can show input, output, cache, reasoning, cost, duration, and quota signals when the backend exposes them.
 - **Phone/tablet access:** lie on the couch while your local machine keeps coding.
 
+## Scheduled work
+
+With worktree isolation enabled, ask an agent to schedule a local prompt or an ordered sequence for a specific time. The agent can use `schedule_create` through `agentsquid mcp`, or use `agentsquid schedule create` with the JSON input below. `agentsquid watch` is an alias for `agentsquid schedule`.
+
+```json
+{"request_key":"morning-check","run_at":"2030-04-01T09:00:00-07:00","mode":"isolated","prompt":"Check the local test results and summarize any failures"}
+```
+
+Squid starts the work once the scheduled time has arrived and the requesting turn has succeeded and synced. The schedule uses that turn’s topic, agent, repository scope, and durable sequence. Use the continuation list, show, and cancel tools to manage it. Legacy event watches and their external probes are disabled. Existing watch records stay in the database and do not become time-based schedules.
+
 ## Basic Usage
 
 | Syntax | Meaning |

@@ -15,10 +15,10 @@ def main():
     if len(sys.argv) > 1 and sys.argv[1] == 'mcp':
         from .shared_mcp import main as mcp_main
         raise SystemExit(mcp_main(sys.argv[2:]))
-    if len(sys.argv) > 1 and sys.argv[1] == 'continue':
+    if len(sys.argv) > 1 and sys.argv[1] in {'continue', 'schedule', 'watch'}:
         from .continuation_cli import main as continue_main
-        raise SystemExit(continue_main(sys.argv[2:]))
-    if len(sys.argv) > 1 and sys.argv[1] in {'watch', 'tools'}:
+        raise SystemExit(continue_main(sys.argv[2:], command=sys.argv[1]))
+    if len(sys.argv) > 1 and sys.argv[1] == 'tools':
         from .watch_cli import main as watch_main
         raise SystemExit(watch_main(sys.argv[1:]))
     from .server import main as server_main

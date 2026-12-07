@@ -1,5 +1,7 @@
 import asyncio
 import json
+from datetime import datetime, timezone
+from types import SimpleNamespace
 
 import httpx
 import pytest
@@ -65,6 +67,61 @@ def test_gate_claim_busy_topic_and_child_budget(setup, success):
     db.update_assistant_message(child, 'Committed', None, 'done')
     store.complete(child, True, 'committed')
     assert store.inspect(token)[0]['state'] == 'successful'
+
+
+@pytest.mark.parametrize('sequence', [False, True])
+def test_schedule_requires_due_time_and_successful_sync(setup, monkeypatch, sequence):
+    parent, token = setup
+    now = store.time.time()
+    due = int(now) + 60
+    clock = SimpleNamespace(time=lambda: now)
+    monkeypatch.setattr(store, 'time', clock)
+    step = dict(mode='isolated', prompt='Check the local changes')
+    action = dict(steps=[step, step]) if sequence else step
+    body = dict(request_key='scheduled', run_at=datetime.fromtimestamp(due, timezone.utc).isoformat(), **action)
+    row = store.create(token, body)
+    assert store.create(token, body) == row
+    assert row['run_at'] == due
+
+    if sequence:
+        now = due
+        assert store.claim(set()) is None
+    db.update_assistant_message(parent, 'Scheduled', None, 'done')
+    store.complete(parent, True, 'completed_and_synced')
+    store.recover()
+    if not sequence:
+        assert store.claim(set()) is None
+        now = due
+    assert store.claim(set())['id'] == row['id']
+    assert store.claim(set()) is None
+
+
+def test_schedule_requires_timezone_and_isolated_steps(setup):
+    _, token = setup
+    with pytest.raises(ValueError, match='invalid_continuation_request'):
+        store.create(token, dict(request_key='check', mode='isolated', prompt='Check', run_at='2030-04-01T10:00:00'))
+    with pytest.raises(PermissionError, match='continuation_not_authorized'):
+        store.create(token, BODY | {'run_at': '2030-04-01T10:00:00Z'})
+
+
+@pytest.mark.asyncio
+async def test_schedule_api_requires_due_time_and_supports_cancellation(setup):
+    _, token = setup
+    app = FastAPI()
+    app.include_router(router)
+    headers = {'Authorization': 'Bearer ' + token}
+    body = dict(request_key='scheduled', mode='isolated', prompt='Check the local changes')
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url='http://localhost') as client:
+        response = await client.post('/continuations/schedule', headers=headers, json=body)
+        assert response.status_code == 400
+        response = await client.post('/continuations/schedule', headers=headers,
+                                     json=body | {'run_at': '2030-04-01T10:00:00Z'})
+        assert response.status_code == 200
+        row = response.json()
+        assert row['run_at'] == datetime(2030, 4, 1, 10, tzinfo=timezone.utc).timestamp()
+        response = await client.post(f"/continuations/{row['id']}/cancel", headers=headers)
+        assert response.status_code == 200
+        assert response.json()[0]['state'] == 'cancelled'
 
 
 def test_recovery_never_replays_started_work(setup):

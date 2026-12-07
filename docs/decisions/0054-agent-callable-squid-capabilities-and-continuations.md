@@ -1,7 +1,7 @@
 ---
 status: proposed
 date: 2026-11-01
-updated: 2026-11-07
+updated: 2026-12-06
 ---
 # ADR-0054: Agent-Callable Squid Capabilities and Durable Continuations
 
@@ -77,6 +77,21 @@ unsupported. Mode violations stop execution
 before later steps become eligible; they must not silently promote a turn to
 broader access. Host operations may later optimize concrete steps without
 requiring a fixed catalogue of commit/tag/release actions now.
+
+### One-time scheduling (2026-12-06)
+
+With worktree isolation enabled, a human turn can request a one-time schedule
+using MCP `schedule_create`, `agentsquid schedule create`, or a continuation
+create request with `run_at`. Supply an ISO 8601 timestamp with a UTC offset
+and an isolated prompt or ordered sequence. `agentsquid watch` is a CLI alias
+for `agentsquid schedule`.
+
+The schedule occupies the requesting turn’s single durable sequence and
+inherits its topic, agent, and repository scope. The first step becomes
+dispatchable when the requested time has arrived and the turn has succeeded
+and synced. Later steps follow the normal completion and sync gates. List,
+show, and cancel use the continuation queue. Legacy event-watch records are
+retained without conversion to schedules.
 
 ### Completion and sync gate
 

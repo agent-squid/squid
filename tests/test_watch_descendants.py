@@ -201,15 +201,15 @@ async def test_human_flow_waits_for_its_bounded_descendants(enabled, monkeypatch
     assert dispatched == ['human-flow']
 
 
-def test_flow_members_share_eight_step_reservation(enabled):
+def test_flow_members_share_step_reservation(enabled):
     request, parent = human_flow()
-    steps = [dict(mode='isolated', prompt='Local review')] * 8
-    c.create(c.mint(parent), dict(request_key='eight', steps=steps))
+    steps = [dict(mode='isolated', prompt='Local review')] * c.MAX_STEPS
+    c.create(c.mint(parent), dict(request_key='full-reservation', steps=steps))
     second = db.insert_assistant_message('squid', 'watch-agent', request, source='workflow',
         flow_run_id='human-flow', flow_route='#squid@watch-agent>@watch-agent', flow_step_id='second')
     with db._connection() as conn:
         conn.execute("UPDATE flow_steps SET assistant_msg_id=?,status='running' WHERE flow_run_id='human-flow' AND step_id='second'", (second,))
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError, match='invalid_continuation_request'):
         c.create(c.mint(second), PLAN)
 
 

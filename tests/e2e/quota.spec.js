@@ -1139,16 +1139,24 @@ test('Antigravity refresh uses the selected provider and waits for fresh quota',
   expect(requests).toBe(beforePoll);
 });
 
-for (const baseline of [null, 40]) {
-  test(`Antigravity reads quota only after completion and uses the last check (${baseline})`, async ({ page }) => {
+for (const { baseline, dedicated = false, transport = 'sse' } of [
+  { baseline: null },
+  { baseline: 40 },
+  { baseline: 40, dedicated: true },
+  { baseline: 40, dedicated: true, transport: 'websocket' },
+]) {
+  test(`Antigravity reads quota only after completion and uses the last check (${transport}, ${dedicated ? 'dedicated, ' : ''}${baseline})`, async ({ page }) => {
     await mockShell(page);
-    await page.route('**/config/realtime', r => r.fulfill({ json: { transport: 'sse' } }));
+    await page.route('**/config/realtime', r => r.fulfill({ json: { transport } }));
     await page.route('**/quota/provider/anthropic', r => r.fulfill({ json: { status: 'ok', raw: 10, used_percent: 10 } }));
     let quotaReads = 0;
     await page.route('**/quota/provider/custom-agy', r => {
       expect(r.request().postDataJSON()).toEqual({ turn_id: 10 });
       quotaReads++;
-      return r.fulfill({ json: { status: 'ok', raw: 42, used_percent: 42 } });
+      return r.fulfill({
+        headers: dedicated ? { 'X-Squid-Quota-Profile-Generation': 'profile-1' } : {},
+        json: { status: 'ok', raw: 42, used_percent: 42 },
+      });
     });
     const deltas = [];
     await page.route('**/chat/*/quota-delta', r => {
@@ -1162,19 +1170,43 @@ for (const baseline of [null, 40]) {
       started = true;
       await new Promise(resolve => { finish = resolve; });
       await r.fulfill({ contentType: 'text/event-stream', body:
-        'event: meta\ndata: {"agent":"agy","provider":"custom-agy","harness":"antigravity","msg_id":10}\n\n' +
+        `event: meta\ndata: {"agent":"agy","provider":"custom-agy","harness":"antigravity","msg_id":10,"dedicated_codex":${dedicated}}\n\n` +
         'data: Done\n\nevent: stats\ndata: {"session_id":"agy-session","input_tokens":20,"output_tokens":5}\n\n' +
         'event: done\ndata: \n\n' });
     });
+    if (transport === 'websocket') {
+      await page.route('**/chat/10/status', r => r.fulfill({ json: {
+        id: 10, role: 'assistant', topic: 'default', agent: 'agy', status: 'done', content: 'Done',
+        stats: { backend: 'antigravity:custom-agy', session_id: 'agy-session', input_tokens: 20, output_tokens: 5 },
+      } }));
+      await page.routeWebSocket('**/ws/v1', ws => {
+        ws.send(JSON.stringify({ v: 1, type: 'hello', payload: {} }));
+        ws.onMessage(message => {
+          const frame = JSON.parse(message);
+          if (frame.type === 'subscribe') {
+            ws.send(JSON.stringify({ v: 1, type: 'subscribed', payload: {} }));
+          } else if (frame.type === 'chat.start') {
+            finish = () => ws.send(JSON.stringify({
+              v: 1, type: 'chat.done', event_id: 1, msg_id: 10, scope: { topic: 'default' }, payload: {},
+            }));
+            started = true;
+            ws.send(JSON.stringify({
+              v: 1, type: 'command.result', request_id: frame.request_id,
+              payload: { ok: true, msg_id: 10, provider: 'custom-agy', dedicated_codex: dedicated },
+            }));
+          }
+        });
+      });
+    }
     await page.goto('/');
     await page.evaluate(async () => { await bootBannerSettled; });
-    await page.evaluate(value => {
+    await page.evaluate(({ value, dedicated, transport }) => {
       resolveActiveQuotaBackend = async () => 'anthropic';
-      _providerMetadata['custom-agy'] = { label: 'AGY', gauge: { type: 'antigravity' } };
-      resolveQuotaProvider = async () => 'custom-agy';
+      _providerMetadata['custom-agy'] = { label: 'AGY', gauge: { type: 'antigravity' }, dedicated_login: dedicated };
+      resolveQuotaProvider = async () => transport === 'websocket' ? 'anthropic' : 'custom-agy';
       quotaStateFor('custom-agy').raw = value;
-      quotaStateFor('custom-agy').readingKey = JSON.stringify([null]);
-    }, baseline);
+      quotaStateFor('custom-agy').readingKey = JSON.stringify(dedicated ? ['profile-1', null] : [null]);
+    }, { value: baseline, dedicated, transport });
     await page.fill('#input', 'hello');
     await page.locator('#input').press('Enter');
     await expect.poll(() => started).toBe(true);
@@ -1203,9 +1235,11 @@ test('Antigravity baselines survive errors and rebase bucket switches and resets
   let payload;
   let fail = false;
   let sample;
+  let generation;
   await page.route('**/quota/provider/custom-agy', async r => {
     await new Promise(resolve => setTimeout(resolve, 30));
     const headers = sample == null ? {} : { 'X-Squid-Quota-Sample': String(sample) };
+    if (generation) headers['X-Squid-Quota-Profile-Generation'] = generation;
     return fail ? r.fulfill({ status: 502, headers }) : r.fulfill({ json: payload, headers });
   });
   const reading = (used, group = 'Gemini', reset = '2026-11-15T00:00:00Z') => ({
@@ -1253,6 +1287,13 @@ test('Antigravity baselines survive errors and rebase bucket switches and resets
     ])).map(r => ({ raw: r.raw, previousRaw: r.previousRaw }));
   });
   expect(results).toEqual([{ raw: 3, previousRaw: 1 }, { raw: 3, previousRaw: 3 }]);
+  generation = 'profile-one';
+  payload = reading(4, 'Claude', '2026-11-22T00:00:00Z');
+  expect(await fetchReading()).toEqual({ raw: 4, previousRaw: null });
+  payload = reading(5, 'Claude', '2026-11-22T00:00:00Z');
+  expect(await fetchReading()).toEqual({ raw: 5, previousRaw: 4 });
+  generation = 'profile-two';
+  expect(await fetchReading()).toEqual({ raw: 5, previousRaw: null });
 });
 
 test('discovered Antigravity completion refreshes once and local callbacks keep ownership', async ({ page, context }) => {

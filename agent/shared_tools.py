@@ -16,10 +16,20 @@ IDENTIFIER = obj(dict(identifier=TEXT), ['identifier'])
 ROUTE = obj(dict(route=dict(type='string', minLength=1, maxLength=2048)), ['route'])
 LAUNCH = obj(dict(request_key=dict(type='string', minLength=1, maxLength=128), route=ROUTE['properties']['route'],
                   prompt=dict(type='string', minLength=1, maxLength=16000)), ['request_key', 'route', 'prompt'])
+REQUEST_KEY = dict(type='string', minLength=1, maxLength=128)
 STEP = obj(dict(mode=dict(enum=['isolated', 'backing_git', 'dependency_sync', 'task_review', 'task_publication']),
                 prompt=dict(type='string', minLength=1, maxLength=16000)), ['mode', 'prompt'])
-CREATE = dict(type='object', oneOf=[obj(dict(request_key=dict(type='string', minLength=1, maxLength=128), **STEP['properties']), ['request_key', 'mode', 'prompt']),
-                    obj(dict(request_key=dict(type='string', minLength=1, maxLength=128), steps=dict(type='array', items=STEP, minItems=1, maxItems=8)), ['request_key', 'steps'])])
+CREATE = dict(type='object', oneOf=[obj(dict(request_key=REQUEST_KEY, **STEP['properties']), ['request_key', 'mode', 'prompt']),
+                    obj(dict(request_key=REQUEST_KEY, steps=dict(type='array', items=STEP, minItems=1, maxItems=30)), ['request_key', 'steps'])])
+RUN_AT = dict(type='string', format='date-time', description='Earliest start, with an explicit UTC offset. The issuing turn must also succeed and sync.')
+SCHEDULE_STEP = obj(dict(mode=dict(const='isolated'), prompt=STEP['properties']['prompt']), ['mode', 'prompt'])
+SCHEDULE = dict(type='object', oneOf=[
+    obj(dict(request_key=REQUEST_KEY, run_at=RUN_AT, **SCHEDULE_STEP['properties']),
+        ['request_key', 'run_at', 'mode', 'prompt']),
+    obj(dict(request_key=REQUEST_KEY, run_at=RUN_AT, steps=dict(type='array',
+        items=SCHEDULE_STEP, minItems=1, maxItems=30)),
+        ['request_key', 'run_at', 'steps']),
+])
 OPERATIONS = {
     'history_search': ('POST', '/agent-history/search', obj(dict(query=dict(type='string', minLength=1, maxLength=512), target=dict(enum=['responses', 'prompts']), scope=dict(enum=['exact', 'subtree', 'all']), limit=dict(type='integer', minimum=1, maximum=20)), ['query'])),
     'history_fetch': ('POST', '/agent-history/fetch', obj(dict(message_id=dict(type='integer', minimum=1, maximum=2**63 - 1), offset=dict(type='integer', minimum=0), scope=dict(enum=['exact', 'subtree', 'all'])), ['message_id'])),
@@ -29,6 +39,7 @@ OPERATIONS = {
     'route_list': ('GET', '/routes', obj()),
     'route_show': ('GET', '/routes/{identifier}', IDENTIFIER),
     'route_cancel': ('POST', '/routes/{identifier}/cancel', IDENTIFIER),
+    'schedule_create': ('POST', '/continuations/schedule', SCHEDULE),
     'continuation_create': ('POST', '/continuations', CREATE),
     'continuation_list': ('GET', '/continuations', obj()),
     'continuation_show': ('GET', '/continuations/{identifier}', IDENTIFIER),

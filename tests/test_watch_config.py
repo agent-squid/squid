@@ -40,26 +40,26 @@ def test_enabled_registry_is_lazy_and_uses_existing_probe_contract():
     assert not result.events
 
 
-def test_invalid_host_configuration_prevents_startup_before_tasks(monkeypatch):
-    from agent import server
+def test_legacy_watch_configuration_stays_inactive_on_startup(tmp_path, monkeypatch):
+    from fastapi.testclient import TestClient
+    from agent import continuations, server, stats_db
 
-    from agent import continuations
+    monkeypatch.setattr(stats_db, '_DB_PATH', tmp_path / 'scheduler.db')
+    stats_db.init_db()
     monkeypatch.setattr(server, 'WORKTREE_ISOLATION_ENABLED', True)
-    monkeypatch.setattr(server, '_cfg', {'watches': {'enabled': 'yes'}})
-    started = []
-    monkeypatch.setattr(server._realtime_notifier, 'start', lambda loop: started.append(True))
-
-    async def start():
-        async with server._lifespan(server.app):
-            pytest.fail('invalid watch configuration allowed startup')
-
-    with pytest.raises(ValueError, match='must be a boolean'):
-        asyncio.run(start())
-    assert started == []
-    assert continuations._enabled is False
+    monkeypatch.setitem(server._cfg, 'watches', {'enabled': True, 'registry': {'unknown': {}}})
+    monkeypatch.setitem(server._cfg, 'shore', {'enabled': False})
+    monkeypatch.setattr(server, '_sync_pi_agents_models_store', lambda: None)
+    with TestClient(server.app) as client:
+        assert client.get('/health').status_code == 200
+        assert continuations._enabled
+        assert not server.app.state.watch_configuration.enabled
+        assert server.app.state.watch_configuration.adapters == {}
+        assert not server.app.state.watch_service.monitoring_enabled
+        assert not server.app.state.watch_service.dispatch_enabled
 
 
-def test_config_editor_rejects_invalid_registry():
+def test_config_editor_preserves_legacy_registry():
     from agent.server import _validate_config_content
 
     content = '''
@@ -67,8 +67,7 @@ server: {host: 127.0.0.1, port: 8000}
 agent: {first_byte_timeout: 600, response_timeout: 3600}
 watches: {enabled: false, registry: {unknown: {}}}
 '''
-    with pytest.raises(ValueError, match='configuration fields'):
-        _validate_config_content(content)
+    assert _validate_config_content(content)['watches']['registry'] == {'unknown': {}}
 
 
 def test_topic_policy_cannot_expand_global_scope():
