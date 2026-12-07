@@ -5033,7 +5033,9 @@ def _looks_like_text_file(path: Path, sample_size: int = 65536) -> bool:
     return bad / len(text) <= 0.01
 
 @app.get("/localfile")
-async def serve_local_file(path: str, request: Request, render: bool = False):
+async def serve_local_file(
+    path: str, request: Request, render: bool = False, document_preview: bool = False
+):
     """Serve a local file — any path readable by the server's OS user is allowed."""
     import mimetypes
     from fastapi.responses import FileResponse, PlainTextResponse, HTMLResponse
@@ -5081,7 +5083,13 @@ async def serve_local_file(path: str, request: Request, render: bool = False):
     if mime in {"text/html", "application/xhtml+xml", "image/svg+xml"}:
         _nocache = document_headers
     if mime and mime.startswith("text/"):
-        return PlainTextResponse(p.read_text(errors="replace"), media_type=mime, headers=_nocache)
+        content = p.read_text(errors="replace")
+        if document_preview and mime == "text/html" and request.headers.get("sec-fetch-dest") == "iframe":
+            # Preserve the document's doctype while attaching the viewer's link handler.
+            bridge = (UI_DIR / "document-preview.js").read_text(encoding="utf-8")
+            content += f"<script>{bridge}</script>"
+            _nocache = {**document_headers, "Content-Security-Policy": "sandbox allow-scripts allow-popups"}
+        return PlainTextResponse(content, media_type=mime, headers=_nocache)
     if (not mime or mime == "application/octet-stream") and _looks_like_text_file(p):
         return PlainTextResponse(p.read_text(errors="replace"), media_type="text/plain", headers=_nocache)
     return FileResponse(str(p), media_type=mime or "application/octet-stream", headers=_nocache)

@@ -2359,3 +2359,39 @@ def test_prompt_loop_blocks_interactive_launch_after_runtime_change(setup):
     assert store.link(row['id'], child)
     assert not store.check_execution_scope(child, [], None, protocol='interactive-cli')
     assert store.inspect(token)[0]['reason'] == 'loop_requires_standalone_oneshot_agent'
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('stage', ['initial', 'between_passes', 'successor_running'])
+async def test_cancelling_message_freezes_prompt_loop(setup, monkeypatch, stage):
+    from agent import runners
+
+    origin, token = setup
+    store.register_loop(origin, 'Fix the bug', 4, store.capture_scope([], None), [])
+    if stage != 'initial':
+        db.update_assistant_message(origin, 'Pass one', None, 'done')
+        store.complete(origin, True, 'completed_and_synced')
+        assert store.inspect(token)[0]['state'] == 'eligible'
+    if stage == 'successor_running':
+        claimed = store.claim(set())
+        user = db.insert_user_message('test', 'codex', 'Fix the bug', source='continuation')
+        child = db.insert_assistant_message('test', 'codex', user, source='continuation')
+        assert store.link(claimed['id'], child)
+
+    assert db.mark_assistant_cancelled(origin) is (stage == 'initial')
+    row = store.inspect(token)[0]
+    assert row['cancel_requested']
+    assert row['remaining_json'] == '[]'
+    assert store.claim(set()) is None
+    if stage != 'successor_running':
+        assert (row['state'], row['reason']) == ('cancelled', 'loop_cancelled')
+        return
+
+    stopped = []
+    monkeypatch.setattr(runners, 'kill_proc_by_msg_id', stopped.append)
+    dispatcher = SimpleNamespace(drain_topic=lambda topic, msg_id: None)
+    await store.cancel_descendants(dispatcher)
+    await store.cancel_descendants(dispatcher, store.cancel_loop_for_message(origin))
+    assert stopped == [child, child]
+    assert db.get_message(child)['status'] == 'cancelled'
+    assert db.get_message(origin)['status'] == 'done'

@@ -586,20 +586,30 @@ def cancel_sequence(conn, origin, reason):
     conn.execute("UPDATE continuations SET state='cancelled',reason=? WHERE COALESCE(origin_parent_id,parent_id)=? AND state IN ('waiting','eligible','claimed')", (reason, origin))
 
 
+def freeze_loop_for_message(conn, msg_id):
+    """Freeze the loop containing this pass inside the caller's transaction."""
+    row = conn.execute("""SELECT origin_parent_id FROM continuations WHERE loop_passes>0
+        AND (parent_id=? OR child_id=?)""", (msg_id, msg_id)).fetchone()
+    if not row:
+        return None
+    origin = row['origin_parent_id']
+    active = conn.execute("""SELECT MIN(cancel_requested) AS cancelled FROM continuations
+        WHERE origin_parent_id=? AND state IN ('waiting','eligible','claimed','running')""",
+        (origin,)).fetchone()
+    if active['cancelled'] is None:
+        return None
+    if not active['cancelled']:
+        cancel_sequence(conn, origin, 'loop_cancelled')
+    return origin
+
+
 def cancel_loop_for_message(msg_id):
     """Freeze an active loop even when cancellation arrives between passes."""
     with _connection() as conn:
         conn.execute('BEGIN IMMEDIATE')
-        row = conn.execute("""SELECT origin_parent_id FROM continuations WHERE loop_passes>0
-            AND (parent_id=? OR child_id=?)""", (msg_id, msg_id)).fetchone()
-        if not row:
+        origin = freeze_loop_for_message(conn, msg_id)
+        if origin is None:
             return []
-        origin = row['origin_parent_id']
-        active = conn.execute("""SELECT 1 FROM continuations WHERE origin_parent_id=?
-            AND state IN ('waiting','eligible','claimed','running')""", (origin,)).fetchone()
-        if not active:
-            return []
-        cancel_sequence(conn, origin, 'loop_cancelled')
         return [dict(r) for r in conn.execute('SELECT * FROM continuations WHERE origin_parent_id=?', (origin,))]
 
 

@@ -2126,9 +2126,13 @@ def get_run_event_snapshot(msg_id: int) -> dict:
 
 
 def mark_assistant_cancelled(msg_id: int, reason: str = "Cancelled") -> bool:
+    from .continuations import freeze_loop_for_message
     with _connection() as conn:
         now = _utc_now_iso()
         conn.execute("BEGIN IMMEDIATE")
+        # Topic stop and queue drains also use this path. Freeze the loop even
+        # if the selected pass already finished and handed off to a successor.
+        freeze_loop_for_message(conn, msg_id)
         snapshot = _run_event_cancel_snapshot(conn, msg_id)
         cur = conn.execute(
             """UPDATE chat_messages

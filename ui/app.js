@@ -533,7 +533,7 @@ function populateModelPicker(pickerId, inputId, backend) {
   }
 
   function isLocalFilePath(path) {
-    return /^(\/|~\/)/.test(path) && /\.\w{1,16}$/.test(path);
+    return /^(\/(?!\/)|~\/)/.test(path) && /\.\w{1,16}$/.test(path);
   }
 
   function localFileUrl(path, line, endLine) {
@@ -544,17 +544,19 @@ function populateModelPicker(pickerId, inputId, backend) {
   }
 
   function htmlPreviewLink(url, label, title) {
-    return `<a href="${escapeHtml(url + '#preview')}" title="${escapeHtml(title || 'Preview')}">${label}</a>`;
+    return `<a href="${escapeHtml(url)}" data-document-preview title="${escapeHtml(title || 'Preview')}">${label}</a>`;
   }
 
   function fileToLocal(url) {
     if (!url) return url;
-    let rawPath = url;
-    if (url.startsWith('file://')) rawPath = decodeURIComponent(url.replace(/^file:\/\//, ''));
+    const hashIndex = url.indexOf('#');
+    let rawPath = hashIndex < 0 ? url : url.slice(0, hashIndex);
+    const fragment = hashIndex < 0 ? '' : url.slice(hashIndex);
+    if (rawPath.startsWith('file://')) rawPath = _decodeFileLink(rawPath.slice('file://'.length));
     const { line, endLine } = extractLine(rawPath);
     const path = stripLineSuffix(rawPath);
     if (_isSquidWorktreePath(path)) return '#';
-    if (isLocalFilePath(path)) return localFileUrl(path, line, endLine);
+    if (isLocalFilePath(path)) return localFileUrl(path, line, endLine) + (line ? '' : fragment);
     return url;
   }
   // marked v5+ passes a token object; override href while forwarding everything else.
@@ -621,6 +623,7 @@ const VIEW_LABELS = {
 };
 let _activeMediaViewer = null;
 let _closingMediaViewerHistory = false;
+let _closingDocumentViewerHistory = false;
 let _mobileViewHistoryDepth = 0;
 let _mobileViewHistorySkip = 0;
 
@@ -712,6 +715,10 @@ function initMobileViewNavigation() {
   if (history.replaceState) history.replaceState({ squidView: currentView }, '', location.href);
 
   window.addEventListener('popstate', e => {
+    if (_closingDocumentViewerHistory) {
+      _closingDocumentViewerHistory = false;
+      return;
+    }
     if (_closingMediaViewerHistory) {
       _closingMediaViewerHistory = false;
       return;
@@ -20769,22 +20776,27 @@ function openFileViewer(initialPath, initialLine, initialEndLine, inlineContaine
   _fvHandlePopState = null;
 
   const isInline = !!inlineContainer;
+  const documentViewer = !isInline && !!viewerOpts?.documentViewer;
+  function documentPreview(filePath, fileLine) {
+    if (!documentViewer || fileLine || _isSquidWorktreePath(filePath || '')) return;
+    if (_isHtmlPreviewPath(filePath)) return 'web';
+    if (_isMarkdownPath(filePath || '')) return 'markdown';
+  }
 
   const navigation = viewerOpts?.navigation || {
-    entries: [{ path: initialPath, line: initialLine, endLine: initialEndLine }],
+    entries: [{
+      path: initialPath, line: initialLine, endLine: initialEndLine,
+      preview: documentPreview(initialPath, initialLine), fragment: viewerOpts?.fragment,
+    }],
     index: 0,
   };
   const navHistory = navigation.entries;
-  if (viewerOpts?.preview && _isHtmlPreviewPath(initialPath)) {
-    navHistory.push({ ...navHistory[0], preview: 'web' });
-    navigation.index = navHistory.length - 1;
-  }
-  let { path, line = null, endLine = null, preview } = navHistory[navigation.index];
+  let { path, line = null, endLine = null, preview, fragment = '' } = navHistory[navigation.index];
   let changedLines = initialChangedLines;
   let pathKind = path ? null : 'roots';
   let pathIsText = false;
   let fileText = '';
-  let markdownPreview = false;
+  let markdownPreview = preview === 'markdown';
   let webPreview = preview === 'web';
   let pushedFileViewerHistory = false;
   let pushedFilePreviewHistory = false;
@@ -20802,6 +20814,7 @@ function openFileViewer(initialPath, initialLine, initialEndLine, inlineContaine
   } else {
     modal = document.createElement('div');
     modal.id = 'file-modal';
+    if (documentViewer) modal.dataset.documentViewer = '';
     box = document.createElement('div');
     box.id = 'file-modal-box';
   }
@@ -21020,23 +21033,19 @@ function openFileViewer(initialPath, initialLine, initialEndLine, inlineContaine
   }
 
   // ── Navigation ───────────────────────────────────────────────────────────────
-  function navigate(newPath, newLine = null, newEndLine = null) {
+  function navigate(newPath, newLine = null, newEndLine = null, newFragment = '') {
     exitEditMode();
     _historyOpen = false;
     historyBtn.style.opacity = '';
     editToolbar.hidden = true;
     navHistory.splice(navigation.index + 1);
-    navHistory.push({ path: newPath, line: newLine, endLine: newEndLine });
+    navHistory.push({
+      path: newPath, line: newLine, endLine: newEndLine, fragment: newFragment,
+      preview: documentPreview(newPath, newLine),
+    });
     navigation.index = navHistory.length - 1;
-    path = newPath; line = newLine; endLine = newEndLine;
-    pathKind = path ? null : 'roots';
-    pathIsText = false;
-    fileText = '';
-    markdownPreview = false;
-    webPreview = false;
+    applyHistoryEntry(navHistory[navigation.index]);
     persistLocation();
-    updateNav();
-    loadFile();
   }
 
   function persistLocation() {
@@ -21133,9 +21142,9 @@ function openFileViewer(initialPath, initialLine, initialEndLine, inlineContaine
 
   // ── Events ───────────────────────────────────────────────────────────────────
   function applyHistoryEntry(entry) {
-    ({ path, line, endLine } = entry);
+    ({ path, line, endLine, fragment = '' } = entry);
     webPreview = entry.preview === 'web';
-    markdownPreview = false;
+    markdownPreview = entry.preview === 'markdown';
     pathKind = path ? null : 'roots';
     pathIsText = false;
     fileText = '';
@@ -21157,14 +21166,14 @@ function openFileViewer(initialPath, initialLine, initialEndLine, inlineContaine
     exitEditMode();
     navigation.index = nextIdx;
     applyHistoryEntry(navHistory[navigation.index]);
-    if (delta > 0 && webPreview) pushFilePreviewHistory();
+    if (!documentViewer && delta > 0 && webPreview) pushFilePreviewHistory();
     if (viewerOpts?.navigation) persistLocation();
     return true;
   }
 
   backBtn.addEventListener('click', () => {
     if (navigation.index > 0) {
-      if (webPreview && isMobileViewport() && history.state?.squidFilePreview) {
+      if (!documentViewer && webPreview && isMobileViewport() && history.state?.squidFilePreview) {
         history.back();
         return;
       }
@@ -21180,6 +21189,12 @@ function openFileViewer(initialPath, initialLine, initialEndLine, inlineContaine
     if (path) navigate(null);
   });
   previewBtn.addEventListener('click', () => {
+    if (documentViewer) {
+      const entry = navHistory[navigation.index];
+      entry.preview = webPreview || markdownPreview ? undefined : _isMarkdownPath(path) ? 'markdown' : 'web';
+      applyHistoryEntry(entry);
+      return;
+    }
     if (_isMarkdownPath(path || '')) {
       markdownPreview = !markdownPreview;
       if (markdownPreview) {
@@ -21410,13 +21425,22 @@ function openFileViewer(initialPath, initialLine, initialEndLine, inlineContaine
     if (!path || pathKind !== 'file') return;
     deleteLocalFile(path, path.split('/').filter(Boolean).pop() || path);
   });
+  let escHandler;
   const closeModal = ({ fromHistory = false } = {}) => {
-    if (!fromHistory && pushedFileViewerHistory && isMobileViewport() && history.state?.squidFileViewer) {
+    const restoreHistory = !fromHistory && pushedFileViewerHistory && history.state?.squidFileViewer
+      && (documentViewer || isMobileViewport());
+    if (restoreHistory && !documentViewer) {
       history.back();
       return;
     }
     fileViewerLoads.get(box)?.abort();
     if (!isInline) modal.remove();
+    viewerOpts?.trigger?.focus({ preventScroll: true });
+    if (escHandler) document.removeEventListener('keydown', escHandler);
+    if (restoreHistory) {
+      _closingDocumentViewerHistory = true;
+      history.back();
+    }
     _fvNavigate = null;
     _fvHandlePopState = null;
   };
@@ -21424,12 +21448,16 @@ function openFileViewer(initialPath, initialLine, initialEndLine, inlineContaine
   closeBtn.addEventListener('click', closeModal);
   if (!isInline) {
     modal.addEventListener('click', e => { if (e.target === modal) closeModal(); });
-    const escHandler = e => {
+    escHandler = e => {
+      if (!modal.isConnected) {
+        document.removeEventListener('keydown', escHandler);
+        return;
+      }
       if (e.key === 'Escape' && !pathModal.hidden) {
         closePathModal(null);
         return;
       }
-      if (e.key === 'Escape') { closeModal(); document.removeEventListener('keydown', escHandler); }
+      if (e.key === 'Escape') closeModal();
     };
     document.addEventListener('keydown', escHandler);
   }
@@ -21582,11 +21610,12 @@ function openFileViewer(initialPath, initialLine, initialEndLine, inlineContaine
     editToolbar.hidden = false;
   }
 
-  async function enterEditMode(text) {
+  async function enterEditMode(text, signal) {
     if (!window._cm) {
       editBtn.textContent = '…';
       const ok = await (window.loadCodeMirror?.() || Promise.resolve(false));
       editBtn.innerHTML = FV_ICON_PENCIL;
+      if (signal.aborted) return;
       if (!ok) {
         body.innerHTML = '';
         body.style.padding = '1rem';
@@ -21616,6 +21645,7 @@ function openFileViewer(initialPath, initialLine, initialEndLine, inlineContaine
     body._cmView = view;
 
     box.classList.add('fv-editing');
+    previewBtn.hidden = true;
     editToolbar.hidden = false;
     editBtn.hidden = true;
     historyBtn.hidden = true;
@@ -21663,10 +21693,19 @@ function openFileViewer(initialPath, initialLine, initialEndLine, inlineContaine
   }
 
   editBtn.addEventListener('click', async () => {
-    const res = await fetch('/localfile?' + new URLSearchParams({ path, _t: Date.now() }));
-    if (!res.ok) return;
-    const text = await res.text();
-    enterEditMode(text);
+    const signal = fileViewerLoads.get(box)?.signal;
+    if (!signal || signal.aborted) return;
+    editBtn.disabled = true;
+    try {
+      const res = await fetch('/localfile?' + new URLSearchParams({ path, _t: Date.now() }), { signal });
+      if (!res.ok) return;
+      const text = await res.text();
+      if (!signal.aborted) await enterEditMode(text, signal);
+    } catch (error) {
+      if (!signal.aborted) console.error('Unable to load file for editing', error);
+    } finally {
+      editBtn.disabled = false;
+    }
   });
 
   cancelBtn.addEventListener('click', () => {
@@ -21688,9 +21727,11 @@ function openFileViewer(initialPath, initialLine, initialEndLine, inlineContaine
       });
       const data = await res.json();
       if (!res.ok) throw new Error(data.error || 'Save failed');
+      if (!box.isConnected || body._cmView !== view) return;
       exitEditMode();
       loadFile();
     } catch (err) {
+      if (!box.isConnected || body._cmView !== view) return;
       editStatus.textContent = err.message || 'Save failed';
       saveBtn.disabled = false;
     }
@@ -21826,7 +21867,7 @@ function openFileViewer(initialPath, initialLine, initialEndLine, inlineContaine
 
   _fvNavigate = navigate;
   _fvHandlePopState = () => {
-    if (webPreview && (!isInline || pushedFilePreviewHistory)) {
+    if (!documentViewer && webPreview && (!isInline || pushedFilePreviewHistory)) {
       pushedFilePreviewHistory = false;
       return goFileHistory(-1);
     }
@@ -21941,7 +21982,8 @@ function openFileViewer(initialPath, initialLine, initialEndLine, inlineContaine
         markdownPreview = false;
         updateNav();
         editToolbar.hidden = true;
-        if (isImage) _renderImageFilePreview(body, path);
+        if (documentViewer && webPreview) _renderWebFilePreview(body, path, true, fragment);
+        else if (isImage) _renderImageFilePreview(body, path);
         else if (isVideo) _renderVideoFilePreview(body, path);
         else if (isDocx) void _renderDocxFilePreview(body, path, res, signal);
         else _renderFilePreviewFallback(body, path);
@@ -21986,11 +22028,13 @@ function openFileViewer(initialPath, initialLine, initialEndLine, inlineContaine
       pathKind = 'file';
       pathIsText = ct.includes('text/') || ct.includes('application/json');
       fileText = text;
-      markdownPreview = false;
       updateNav();
-      if (webPreview) {
+      if (markdownPreview) {
         editToolbar.hidden = true;
-        _renderWebFilePreview(body, path);
+        _renderMarkdownFilePreview(body, text, documentViewer ? path : null, fragment);
+      } else if (webPreview) {
+        editToolbar.hidden = true;
+        _renderWebFilePreview(body, path, documentViewer, fragment);
       } else {
         _renderFileViewer(body, text, line, endLine, path, changedLines);
         showFileViewToolbar();
@@ -22608,13 +22652,59 @@ async function _renderMarkdownDiagrams(preview) {
   }
 }
 
-function _renderMarkdownFilePreview(container, text) {
+function _renderMarkdownFilePreview(container, text, documentPath = null, initialFragment = '') {
   container.classList.remove('fv-web-preview-body');
   container.innerHTML = '';
   const preview = document.createElement('div');
   preview.className = 'fv-md-preview';
-  preview.innerHTML = renderAssistantMarkdown(text || '');
+  if (documentPath) {
+    const renderer = new marked.Renderer();
+    renderer.html = ({ text }) => escapeHtml(text);
+    const safeUrl = (href, protocols) => {
+      try { return protocols.includes(new URL(href, location.origin).protocol); }
+      catch { return false; }
+    };
+    const titleAttribute = title => title ? ` title="${escapeHtml(title)}"` : '';
+    renderer.link = function ({ href, title, tokens }) {
+      const label = this.parser.parseInline(tokens);
+      if (!safeUrl(href, ['http:', 'https:', 'mailto:', 'tel:', 'file:'])) return label;
+      return `<a href="${escapeHtml(href)}"${titleAttribute(title)}>${label}</a>`;
+    };
+    renderer.image = ({ href, title, text }) => {
+      const alt = escapeHtml(text);
+      const local = _resolveDocumentLink(href, documentPath);
+      const src = local ? '/localfile?' + new URLSearchParams({ path: local.path }) + local.hash : href;
+      if (!safeUrl(src, ['http:', 'https:'])) return alt;
+      return `<img src="${escapeHtml(src)}" alt="${alt}"${titleAttribute(title)}>`;
+    };
+    const parser = new marked.Marked({ renderer, gfm: true, breaks: true });
+    preview.innerHTML = parser.parse(escapeMarkdownTildes(text || ''));
+    for (const heading of preview.querySelectorAll('h1, h2, h3, h4, h5, h6')) {
+      heading.id = heading.textContent.trim().toLowerCase().replace(/[^\p{L}\p{N} _-]/gu, '').replace(/ +/g, '-');
+    }
+    preview.addEventListener('click', event => {
+      const link = event.target.closest('a[href]');
+      if (!link) return;
+      const href = link.getAttribute('href');
+      if (href.startsWith('#')) {
+        event.preventDefault();
+        if (href === '#') container.scrollTop = 0;
+        else _scrollToMarkdownFragment(preview, href);
+      } else if (_navigateDocumentLink(href, documentPath)) {
+        event.preventDefault();
+      }
+    });
+    for (const link of preview.querySelectorAll('a[href]')) {
+      if (/^(https?:|\/\/)/i.test(link.getAttribute('href'))) {
+        link.target = '_blank';
+        link.rel = 'noopener noreferrer';
+      }
+    }
+  } else {
+    preview.innerHTML = renderAssistantMarkdown(text || '');
+  }
   container.appendChild(preview);
+  if (initialFragment) _scrollToMarkdownFragment(preview, initialFragment);
   void _renderMarkdownDiagrams(preview);
 }
 
@@ -22766,37 +22856,90 @@ function _renderVideoFilePreview(container, path) {
   video.src = '/localfile?' + new URLSearchParams({ path, _t: Date.now() });
 }
 
-function _renderWebFilePreview(container, path) {
+function _renderWebFilePreview(container, path, documentViewer = false, fragment = '') {
   container.classList.add('fv-web-preview-body');
   container.innerHTML = '';
   const frame = document.createElement('iframe');
   frame.className = 'fv-web-preview';
   frame.title = 'File preview';
-  if (_isHtmlPreviewPath(path)) frame.setAttribute('sandbox', 'allow-scripts');
-  frame.src = '/localfile?' + new URLSearchParams({ path });
+  const params = new URLSearchParams({ path });
+  if (_isHtmlPreviewPath(path)) {
+    frame.setAttribute('sandbox', documentViewer ? 'allow-scripts allow-popups' : 'allow-scripts');
+    if (documentViewer) params.set('document_preview', 'true');
+  }
+  frame.src = '/localfile?' + params + fragment;
   container.appendChild(frame);
 }
 
+function _scrollToMarkdownFragment(preview, hash) {
+  const fragment = _decodeFileLink(hash.slice(1));
+  [...preview.querySelectorAll('[id]')].find(el => el.id === fragment)?.scrollIntoView();
+}
+
+function _decodeFileLink(value) {
+  try { return decodeURIComponent(value); } catch { return value; }
+}
+
+function _resolveDocumentLink(href, currentPath) {
+  if (typeof href !== 'string' || !href || href.startsWith('#')) return null;
+  let path, hash;
+  try {
+    const localUrl = new URL(href, location.origin);
+    if (localUrl.origin === location.origin && localUrl.pathname === '/localfile') {
+      path = localUrl.searchParams.get('path');
+      hash = localUrl.hash;
+    } else {
+      if (/^(?!file:)[a-z][a-z0-9+.-]*:|^\/\//i.test(href)) return null;
+      const base = currentPath.startsWith('~/') ? '/' + currentPath : currentPath;
+      const baseUrl = 'file://' + base.split('/').map(encodeURIComponent).join('/');
+      const url = new URL(href.startsWith('~/') ? '/' + href : href, baseUrl);
+      if (url.protocol !== 'file:' || url.hostname) return null;
+      path = _decodeFileLink(url.pathname).replace(/^\/~\//, '~/');
+      hash = url.hash;
+    }
+  } catch { return null; }
+  if (!path || _isSquidWorktreePath(path)) return null;
+  return { path, hash };
+}
+
+function _navigateDocumentLink(href, currentPath) {
+  const target = _resolveDocumentLink(href, currentPath);
+  if (!target) return false;
+  const { path, hash } = target;
+  const lines = hash.match(/^#L(\d+)(?:-L(\d+))?$/);
+  _fvNavigate?.(path, lines ? Number(lines[1]) : null, lines?.[2] ? Number(lines[2]) : null, lines ? '' : hash);
+  return true;
+}
+
+window.addEventListener('message', event => {
+  if (event.origin !== 'null' || event.data?.type !== 'squid-document-link') return;
+  const modal = document.querySelector('#file-modal[data-document-viewer]');
+  const frame = modal?.querySelector('#file-modal-body > iframe.fv-web-preview');
+  if (!frame || frame.contentWindow !== event.source || navigator.userActivation?.isActive === false) return;
+  const params = new URL(frame.src).searchParams;
+  if (params.get('document_preview') !== 'true') return;
+  _navigateDocumentLink(event.data.href, params.get('path'));
+});
+
 document.addEventListener('click', e => {
   const a = e.target.closest('a');
-  if (!a || a.hasAttribute('download') || a.target === '_blank') return;
+  if (e.defaultPrevented || !a || a.hasAttribute('download') || a.target === '_blank') return;
   const href = a.getAttribute('href') || '';
   if (!href.startsWith('/localfile')) return;
   const url = new URL(a.href);
   if (url.origin !== location.origin || url.pathname !== '/localfile') return;
   const pathVal = url.searchParams.get('path') || '';
   e.preventDefault();
-  if (url.hash === '#preview' && _isHtmlPreviewPath(pathVal) && !_isSquidWorktreePath(pathVal)) {
-    openFileViewer(pathVal, null, null, null, null, null, { preview: true });
-    return;
-  }
   const hm = url.hash.match(/^#L(\d+)(?:-L(\d+))?$/);
   const lineVal = hm ? parseInt(hm[1], 10) : null;
   const endLineVal = hm?.[2] ? parseInt(hm[2], 10) : null;
+  const fragment = hm ? '' : url.hash;
   if (_fvNavigate && document.getElementById('file-modal')) {
-    _fvNavigate(pathVal, lineVal, endLineVal);
+    _fvNavigate(pathVal, lineVal, endLineVal, fragment);
   } else {
-    openFileViewer(pathVal, lineVal, endLineVal);
+    const documentViewer = (_isHtmlPreviewPath(pathVal) || _isMarkdownPath(pathVal))
+      && (!!a.closest('#messages') || a.hasAttribute('data-document-preview'));
+    openFileViewer(pathVal, lineVal, endLineVal, null, null, null, { documentViewer, fragment, trigger: a });
   }
 });
 

@@ -1105,6 +1105,35 @@ test('file editor keeps controls at top, highlights generic suffix files, discar
   await expect(page.locator('.fv-history-diff')).toContainText('-   port: 8000');
   await expect(page.locator('.fv-history-diff')).toContainText('+   port: 9000');
   await expect(page.getByRole('button', { name: 'Revert to this' })).toBeVisible();
+
+  await page.evaluate(() => {
+    openFileViewer('/tmp/work/notes.md', null, null, null, null, null, { documentViewer: true });
+  });
+  const modal = page.locator('#file-modal');
+  await expect(modal.getByRole('button', { name: 'Show Markdown source' })).toBeVisible();
+  await modal.getByRole('button', { name: 'Edit file' }).click();
+  await modal.locator('.cm-editor textarea').fill('Unsaved notes');
+  await expect(modal.getByRole('button', { name: 'Show Markdown source' })).toBeHidden();
+  await modal.getByRole('button', { name: 'Discard changes' }).click();
+  await expect(modal.getByRole('button', { name: 'Show Markdown source' })).toBeVisible();
+
+  let releaseEditFetch;
+  const editFetchDone = new Promise(resolve => { releaseEditFetch = resolve; });
+  let startEditFetch;
+  const editFetchStarted = new Promise(resolve => { startEditFetch = resolve; });
+  await page.route(url => url.pathname === '/localfile' && url.searchParams.get('path') === '/tmp/work/notes.md',
+    async route => {
+      startEditFetch();
+      await editFetchDone;
+      await route.fulfill({ contentType: 'text/plain', body: '# Stale notes' });
+    }, { times: 1 });
+  await modal.getByRole('button', { name: 'Edit file' }).click();
+  await editFetchStarted;
+  await modal.getByRole('link', { name: 'work' }).click();
+  releaseEditFetch();
+  await modal.getByRole('link', { name: 'config.yaml.example' }).click();
+  await expect(modal.locator('#file-modal-body')).toContainText('port: 8000');
+  await expect(modal.locator('.cm-editor')).toHaveCount(0);
 });
 
 test('desktop burger only shows settings while mobile burger shows primary nav', async ({ page }) => {
@@ -1299,4 +1328,83 @@ test('mouse click-and-drag at a narrow viewport does not trigger view navigation
   });
 
   await expect(page.locator('#view-chat')).toHaveClass(/active/);
+});
+
+test('message documents share one mobile viewer with independent navigation and close', async ({ page }) => {
+  const bridge = require('node:fs').readFileSync(require.resolve('../../ui/document-preview.js'), 'utf8');
+  await page.setViewportSize({ width: 390, height: 800 });
+  await mockApp(page);
+  await page.route(url => url.pathname === '/localfile', route => {
+    const url = new URL(route.request().url());
+    const path = url.searchParams.get('path');
+    if (path.endsWith('.md')) {
+      return route.fulfill({
+        contentType: 'text/markdown',
+        body: '# Notes\n\n[Start](start.html)\n\n[External](https://example.test/)\n\n'
+          + '![Diagram](assets/diagram.png)\n\n<img src=x onerror="window.unsafePreview = true">',
+      });
+    }
+    const body = path.endsWith('/start.html')
+      ? '<h1>Start</h1><a href="#details">Jump</a><a id="preview" href="next.html">Next</a><p id="details">Details</p>'
+      : '<h1>Next</h1><a href="notes.md">Notes</a><a href="https://example.test/">External HTML link</a>';
+    const script = url.searchParams.has('document_preview') ? `<script>${bridge}</script>` : '';
+    return route.fulfill({ contentType: 'text/html', body: '<!doctype html>' + body + script });
+  });
+
+  await page.context().route('https://example.test/', route => route.fulfill({ body: 'External page' }));
+  await page.goto('/');
+  await page.evaluate(() => {
+    document.getElementById('messages').insertAdjacentHTML('beforeend', renderAssistantMarkdown([
+      '[Walkthrough](/tmp/start.html#preview)',
+      '[Read notes](/tmp/notes.md)',
+      '[Notes line 3](/tmp/notes.md:3)',
+    ].join(' ')));
+  });
+
+  const modal = page.locator('#file-modal');
+  const frame = modal.frameLocator('iframe');
+  const close = modal.getByRole('button', { name: 'Close', exact: true });
+  await page.getByRole('link', { name: 'Walkthrough' }).click();
+  await expect(frame.getByRole('heading', { name: 'Start' })).toBeVisible();
+  await expect(modal.locator('iframe')).toHaveAttribute('src', /#preview$/);
+  await expect(modal.getByRole('button', { name: 'Back', exact: true })).toBeDisabled();
+  const historyLength = await page.evaluate(() => history.length);
+  await frame.getByRole('link', { name: 'Jump' }).click();
+  await expect(frame.locator('#details:target')).toBeVisible();
+  expect(await page.evaluate(() => history.length)).toBe(historyLength);
+  await frame.getByRole('link', { name: 'Next' }).click();
+  await expect(frame.getByRole('heading', { name: 'Next' })).toBeVisible();
+  const [externalPage] = await Promise.all([
+    page.waitForEvent('popup'),
+    frame.getByRole('link', { name: 'External HTML link' }).click(),
+  ]);
+  await expect(externalPage.locator('body')).toHaveText('External page');
+  await externalPage.close();
+  await frame.getByRole('link', { name: 'Notes' }).click();
+  await expect(modal.getByRole('heading', { name: 'Notes' })).toBeVisible();
+  await expect(modal.locator('img')).toHaveCount(1);
+  await expect(modal.getByAltText('Diagram')).toHaveAttribute('src', '/localfile?path=%2Ftmp%2Fassets%2Fdiagram.png');
+  await expect(modal.getByRole('link', { name: 'External' })).toHaveAttribute('target', '_blank');
+  await modal.getByRole('button', { name: 'Back', exact: true }).click();
+  await expect(frame.getByRole('heading', { name: 'Next' })).toBeVisible();
+  await modal.getByRole('button', { name: 'Show source', exact: true }).click();
+  await expect(modal.locator('#file-modal-body')).toContainText('<h1>Next</h1>');
+  await modal.getByRole('button', { name: 'Preview', exact: true }).click();
+  await expect(frame.getByRole('heading', { name: 'Next' })).toBeVisible();
+  await close.click();
+  await expect(modal).toHaveCount(0);
+  await expect(page.getByRole('link', { name: 'Walkthrough' })).toBeFocused();
+  await expect.poll(() => page.evaluate(() => history.state?.squidFileViewer)).toBeUndefined();
+
+  await page.getByRole('link', { name: 'Read notes' }).click();
+  await expect(modal.getByRole('heading', { name: 'Notes' })).toBeVisible();
+  await modal.getByRole('link', { name: 'Start' }).click();
+  await expect(frame.getByRole('heading', { name: 'Start' })).toBeVisible();
+  await page.evaluate(() => history.back());
+  await expect(modal).toHaveCount(0);
+
+  await page.getByRole('link', { name: 'Notes line 3' }).click();
+  await expect(modal.locator('#file-modal-body')).toContainText('# Notes');
+  await close.click();
+  await expect(modal).toHaveCount(0);
 });

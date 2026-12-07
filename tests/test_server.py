@@ -2392,6 +2392,24 @@ def test_localfile_html_is_sandboxed_on_direct_navigation(tmp_path, suffix):
     assert response.text == html
 
 
+def test_localfile_adds_document_link_handler_only_to_viewer_iframe(tmp_path):
+    requested = tmp_path / "preview.html"
+    html = "<!doctype html><title>Preview</title>"
+    requested.write_text(html)
+    client = PairedBrowserClient(server.app)
+    params = {"path": str(requested), "document_preview": "true"}
+
+    preview = client.get("/localfile", params=params, headers={"Sec-Fetch-Dest": "iframe"})
+    assert preview.status_code == 200
+    assert preview.headers["content-security-policy"] == "sandbox allow-scripts allow-popups"
+    bridge = (server.UI_DIR / "document-preview.js").read_text(encoding="utf-8")
+    assert preview.text == html + f"<script>{bridge}</script>"
+
+    source = client.get("/localfile", params=params)
+    assert source.headers["content-security-policy"] == "sandbox allow-scripts"
+    assert source.text == html
+
+
 @pytest.mark.parametrize("suffix, mime, document", [
     (".svg", "image/svg+xml", '<svg xmlns="http://www.w3.org/2000/svg"/>'),
     (".xhtml", "application/xhtml+xml", '<html xmlns="http://www.w3.org/1999/xhtml"/>'),
