@@ -3848,7 +3848,7 @@ function promptHistoryAutocompleteItems(entries) {
       labelClass: 'ac-prompt-label',
       rowClass: 'ac-prompt-row',
       promptText,
-      insert: parseLoopRoute(route) ? ph : promptText,
+      insert: promptText,
       trail: false,
       deletePromptEntry: ph,
       favorite: favoriteKeys.has(promptHistoryDedupKey(ph)),
@@ -6456,7 +6456,7 @@ async function sendMessage(text, opts = {}) {
   thinkingHeader.className = 'response-header';
   const thinkingHeaderText = document.createElement('span');
   thinkingHeaderText.className = 'response-header-text';
-  let thinkingHeaderTag = makeTopicTag(topic, agent, { adhoc, lookback });
+  let thinkingHeaderTag = makeTopicTag(topic, agent, { clickable: true, adhoc, lookback });
   thinkingHeaderText.appendChild(thinkingHeaderTag);
   thinkingHeaderText.appendChild(document.createTextNode('  '));
   const { promptToggle: thinkingPromptToggle, promptFullDiv: thinkingPromptFullDiv } = makeHistoryPromptToggle(message);
@@ -6672,7 +6672,7 @@ async function sendMessage(text, opts = {}) {
   if (agent) bubble.dataset.agent = agent;
   const responseHeader = document.createElement('div');
   responseHeader.className = 'response-header';
-  let responseHeaderTag = makeTopicTag(topic, agent, { adhoc, lookback });
+  let responseHeaderTag = makeTopicTag(topic, agent, { clickable: true, adhoc, lookback });
   const headerText = document.createElement('span');
   headerText.className = 'response-header-text';
   headerText.appendChild(responseHeaderTag);

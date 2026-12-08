@@ -677,6 +677,30 @@ test('clicking a different-route item body inserts prompt only without changing 
   await expect(page.locator('#topic-chip')).toContainText('#squid@codex');
 });
 
+test('loop prompt completion changes the route only when its route badge is clicked', async ({ page }) => {
+  await mockBackend(page);
+  await page.route('**/prompts/recent**', route => route.fulfill({ json: { items: [
+    '#other@codex!2*3 review the changes',
+  ] } }));
+  await page.addInitScript(() => localStorage.setItem('squid_sticky_chip', JSON.stringify({
+    topic: 'squid', agent: 'codex', adhoc: false, lookback: 0,
+  })));
+  await page.goto('/');
+
+  const composer = page.locator('#input');
+  const chip = page.locator('#topic-chip');
+  const suggestion = page.locator('#autocomplete .ac-item');
+  await composer.fill('review');
+  await suggestion.locator('.ac-history-prompt').click();
+  await expect(composer).toHaveValue('review the changes');
+  await expect(chip).toContainText('#squid@codex');
+
+  await composer.fill('review');
+  await suggestion.getByRole('button', { name: 'Use prompt and switch to #other@codex!2*3' }).click();
+  await expect(composer).toHaveValue('review the changes');
+  await expect(chip).toContainText('#other@codex!2*3');
+});
+
 test('Tab completion inserts the prompt and preserves the current route', async ({ page }) => {
   await mockBackend(page);
   await page.addInitScript(() => localStorage.setItem('squid_sticky_chip', JSON.stringify({
