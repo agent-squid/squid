@@ -3058,6 +3058,7 @@ body {
 .fv-roots-hint a { color: var(--text-mid); text-decoration: none; }
 .fv-roots-hint a:hover { color: var(--accent-light); }
 .fv-roots-hint-pick { color: var(--accent-light); }
+.fv-pick-tmp-row { padding-top: 0; }
 .fv-dir-entry {
   display: flex;
   align-items: baseline;

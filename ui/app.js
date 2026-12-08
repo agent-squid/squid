@@ -20965,21 +20965,33 @@ function openFileViewer(initialPath, initialLine, initialEndLine, inlineContaine
   header.append(navBtns, breadcrumb, actions);
 
   const pickHint = document.createElement('p');
-  pickHint.className = pickOpts ? 'fv-roots-hint fv-roots-hint-pick' : 'fv-roots-hint';
-  pickHint.appendChild(document.createTextNode('Select a file to attach it as context, or upload a new one. '));
-  const pickHintTmpLink = document.createElement('a');
-  pickHintTmpLink.href = '#';
-  pickHintTmpLink.textContent = 'Go to /tmp for temporary uploads →';
-  pickHintTmpLink.hidden = true;
-  pickHintTmpLink.addEventListener('click', e => {
+  pickHint.className = 'fv-roots-hint fv-roots-hint-pick';
+  pickHint.textContent = 'Select a file to attach it as context, or upload a new one.';
+  pickHint.hidden = !pickOpts;
+
+  const pickTmpRow = document.createElement('p');
+  pickTmpRow.className = 'fv-roots-hint fv-pick-tmp-row';
+  pickTmpRow.hidden = true;
+  const pickTmpLink = document.createElement('a');
+  pickTmpLink.href = '#';
+  pickTmpLink.textContent = 'Go to /tmp →';
+  pickTmpLink.addEventListener('click', e => {
     e.preventDefault();
     navigate('/tmp');
   });
-  pickHint.appendChild(pickHintTmpLink);
-  pickHint.hidden = !pickOpts;
+  pickTmpRow.appendChild(pickTmpLink);
+  let tmpDirectoryPath = null;
+  function updatePickTmpShortcut() {
+    pickTmpRow.hidden = !tmpDirectoryPath || path === '/tmp' || path === tmpDirectoryPath;
+  }
   if (pickOpts) {
     fetch('/localfile?' + new URLSearchParams({ path: '/tmp' }))
-      .then(res => { if (res.ok) pickHintTmpLink.hidden = false; })
+      .then(res => res.ok ? res.json() : null)
+      .then(data => {
+        if (data?.type !== 'directory') return;
+        tmpDirectoryPath = data.path;
+        updatePickTmpShortcut();
+      })
       .catch(() => {});
   }
 
@@ -21026,7 +21038,7 @@ function openFileViewer(initialPath, initialLine, initialEndLine, inlineContaine
   pathModalBox.append(pathModalHeader, pathModalBody, pathModalFooter);
   pathModal.appendChild(pathModalBox);
 
-  box.append(header, pickHint, editToolbar, body, uploadInput, pathModal);
+  box.append(header, pickHint, pickTmpRow, editToolbar, body, uploadInput, pathModal);
   if (!isInline) {
     modal.appendChild(box);
     document.body.appendChild(modal);
@@ -21068,6 +21080,7 @@ function openFileViewer(initialPath, initialLine, initialEndLine, inlineContaine
   }
 
   function updateNav() {
+    updatePickTmpShortcut();
     const wasAtPathEnd = breadcrumb.scrollWidth - breadcrumb.clientWidth - breadcrumb.scrollLeft <= 1;
     backBtn.disabled = navigation.index === 0;
     fwdBtn.disabled = navigation.index === navHistory.length - 1;
