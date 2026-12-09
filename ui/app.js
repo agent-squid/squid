@@ -4359,6 +4359,7 @@ const SQUID_COMMANDS = [
   { name: 'bad',        desc: 'toggle marked bad responses only',                     args: false },
   { name: 'prompts',     desc: 'toggle user prompts only',                            args: false },
   { name: 'status',       desc: 'show active processes panel',                        args: false },
+  { name: 'flows',        desc: 'show the Flows tab in the status popup',            args: false },
   { name: 'login', desc: 'sign in to the selected agent', args: true },
   { name: 'help',         desc: 'show help panel',                                    args: false },
   { name: 'remote',       desc: 'show QR code for mobile / tablet access',            args: false },
@@ -4378,6 +4379,7 @@ function parseCommand(message) {
   if (/^bad$/i.test(t))          return { command: 'bad' };
   if (/^prompts$/i.test(t))      return { command: 'prompts' };
   if (/^status$/i.test(t))       return { command: 'status' };
+  if (/^flows$/i.test(t))        return { command: 'flows' };
   if (/^help$/i.test(t))         return { command: 'help' };
   if (/^remote$/i.test(t))       return { command: 'remote' };
   if (shoreEnabled && /^pair$/i.test(t))         return { command: 'pair' };
@@ -4402,8 +4404,8 @@ function parseCommand(message) {
 }
 
 async function handleCommand(cmd, topic, agent, adhoc = false, lookback = 0, opts = {}) {
-  if (cmd.command === 'status') {
-    toggleProcPopup();
+  if (cmd.command === 'status' || cmd.command === 'flows') {
+    toggleProcPopup(cmd.command === 'flows' ? 'flows' : 'activity');
     return;
   }
   if (cmd.command === 'help') {
@@ -14271,12 +14273,7 @@ function procStopButton(row) {
   return `<button class="proc-stop-btn" data-msgid="${row.msg_id || ''}" data-topic="${row.topic || ''}" data-agent="${row.agent || ''}">Stop</button>`;
 }
 
-function renderProcPopup(processes, queued) {
-  const header = `<div class="proc-popup-header">
-    <span class="settings-label">Status</span>
-    <button id="proc-popup-close" type="button"><span class="close-desktop">Esc</span><span class="close-mobile">✕</span></button>
-  </div>`;
-
+function renderProcActivity(processes, queued) {
   let body = renderQuotaStatus();
   const running = processes.filter(r => !isIdleProc(r));
   const idle = processes.filter(isIdleProc);
@@ -14340,7 +14337,71 @@ function renderProcPopup(processes, queued) {
     }).join('');
     body += `<div class="proc-section-label">Monitoring (${cachedWatchRows.length})</div><table><thead><tr><th>Route</th><th>Target / prompt</th><th>Status</th><th>Last job</th><th></th></tr></thead><tbody>${rows}</tbody></table>`;
   }
+  return body;
+}
+
+const procFlowGroups = [
+  ['flows', 'Squid Flows'],
+  ['routes', 'Agent routes'],
+  ['schedules', 'Scheduled tasks'],
+  ['continuations', 'Continuations'],
+];
+
+function renderProcFlows() {
+  if (!cachedFlowStatus) {
+    return `<div class="proc-status-empty">${flowStatusLoading ? 'Loading flows…' : 'Flow status unavailable.'}</div>`;
+  }
+  const sections = procFlowGroups.map(([key, label]) => {
+    const items = cachedFlowStatus[key];
+    if (!items.length) return '';
+    const rows = items.map(item => {
+      const route = item.route || `#${item.topic}@${item.agent}`;
+      const when = item.run_at == null ? null : new Date(item.run_at * 1000);
+      const status = item.state === 'running' ? 'Running'
+        : item.state === 'waiting' ? 'Waiting for parent'
+        : item.state === 'eligible' && when > Date.now() ? 'Scheduled' : 'Waiting to start';
+      const progress = item.current_step == null
+        ? `${item.completed_steps} of ${item.total_steps} finished`
+        : `Step ${item.current_step} of ${item.total_steps}`;
+      const parent = Number(item.parent_id);
+      return `<tr>
+        <td>${parent > 0 ? `<button type="button" class="proc-flow-link" data-msgid="${parent}" title="Open originating turn">${escapeHtml(route)}</button>` : escapeHtml(route)}
+          ${item.prompt_preview ? `<div class="proc-queue-preview">${escapeHtml(item.prompt_preview)}</div>` : ''}</td>
+        ${when ? `<td>${escapeHtml(when.toLocaleString())}</td>` : ''}
+        <td>${status}</td><td>${escapeHtml(progress)}</td></tr>`;
+    }).join('');
+    return `<div class="proc-section-label">${label}</div>
+      <table><thead><tr><th>Route</th>${key === 'schedules' ? '<th>Run at</th>' : ''}<th>Status</th><th>Progress</th></tr></thead>
+      <tbody>${rows}</tbody></table>`;
+  }).join('');
+  return sections || '<div class="proc-status-empty">No waiting or running flows.</div>';
+}
+
+function renderProcPopup(processes, queued) {
+  const focused = document.activeElement;
+  const focusSelector = procStatusPopup.contains(focused)
+    ? focused.dataset.procView ? `[data-proc-view="${focused.dataset.procView}"]`
+      : focused.matches('.proc-flow-link') ? `.proc-flow-link[data-msgid="${focused.dataset.msgid}"]` : null
+    : null;
+  const header = `<div class="proc-popup-header">
+    <div class="proc-popup-views" role="group" aria-label="Status views">
+      <button type="button" data-proc-view="activity" aria-pressed="${procPopupView === 'activity'}">Status</button>
+      <button type="button" data-proc-view="flows" aria-pressed="${procPopupView === 'flows'}">Flows</button>
+    </div>
+    <button id="proc-popup-close" type="button"><span class="close-desktop">Esc</span><span class="close-mobile">✕</span></button>
+  </div>`;
+  const body = procPopupView === 'flows' ? renderProcFlows() : renderProcActivity(processes, queued);
   procStatusPopup.innerHTML = header + body;
+  if (focusSelector) procStatusPopup.querySelector(focusSelector)?.focus({ preventScroll: true });
+  procStatusPopup.querySelectorAll('[data-proc-view]').forEach(btn => {
+    btn.addEventListener('click', e => {
+      e.stopPropagation();
+      if (procPopupView === btn.dataset.procView) return;
+      procPopupView = btn.dataset.procView;
+      if (procPopupView === 'flows') refreshFlowStatus();
+      renderProcPopup(cachedProcRows, cachedQueueRows);
+    });
+  });
   procStatusPopup.querySelectorAll('.quota-setup-btn[data-popup]').forEach(btn => {
     btn.addEventListener('click', e => {
       e.stopPropagation();
@@ -14406,7 +14467,7 @@ function renderProcPopup(processes, queued) {
     });
   });
 
-  procStatusPopup.querySelectorAll('.proc-watch-job').forEach(btn => {
+  procStatusPopup.querySelectorAll('.proc-watch-job, .proc-flow-link').forEach(btn => {
     btn.addEventListener('click', e => {
       e.stopPropagation();
       procStatusPopup.classList.remove('open');
@@ -14480,16 +14541,19 @@ function renderProcPopup(processes, queued) {
 }
 
 let procPopupOpenedAt = 0;
+let procPopupView = 'activity';
 const procClaudeAccounts = new Map();
 
-function toggleProcPopup() {
+function toggleProcPopup(view = null) {
   document.querySelectorAll('#quota-creds-popup, #codex-creds-popup, #cursor-creds-popup, #balance-max-popup').forEach(popup => popup.classList.remove('open'));
-  const open = procStatusPopup.classList.toggle('open');
+  const show = view != null && view !== procPopupView;
+  const open = procStatusPopup.classList.toggle('open', show || !procStatusPopup.classList.contains('open'));
   if (open) {
     procPopupOpenedAt = Date.now();
+    procPopupView = view || 'activity';
     procClaudeAccounts.clear();
-    renderProcPopup(cachedProcRows, cachedQueueRows);
     startProcPoll();
+    renderProcPopup(cachedProcRows, cachedQueueRows);
     for (const backend of Object.keys(_providerMetadata)) {
       if (quotaConfigFor(backend)) fetchQuotaForBackend(backend);
     }
@@ -14499,6 +14563,8 @@ function toggleProcPopup() {
 let cachedProcRows  = [];
 let cachedQueueRows = [];
 let cachedWatchRows = [];
+let cachedFlowStatus = null;
+let flowStatusLoading = false;
 let watchStatusLoading = false;
 let watchStatusRefreshPending = false;
 let watchStatusFresh = false;
@@ -14576,7 +14642,30 @@ async function refreshWatchStatus() {
 // watch while this tab has no jobs and the status popup is closed.
 setInterval(refreshWatchStatus, 15000);
 
+async function refreshFlowStatus() {
+  if (procPopupView !== 'flows' || !procStatusPopup.classList.contains('open') || flowStatusLoading) return;
+  flowStatusLoading = true;
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), 8000);
+  try {
+    const response = await fetch('/flow-status', { signal: controller.signal });
+    if (!response.ok) throw new Error('Flow status unavailable');
+    const data = await response.json();
+    if (!procFlowGroups.every(([key]) => Array.isArray(data?.[key]))) throw new Error('Invalid flow status');
+    cachedFlowStatus = data;
+  } catch {
+    cachedFlowStatus = null;
+  } finally {
+    clearTimeout(timeout);
+    flowStatusLoading = false;
+  }
+  if (procPopupView === 'flows' && procStatusPopup.classList.contains('open')) {
+    renderProcPopup(cachedProcRows, cachedQueueRows);
+  }
+}
+
 async function pollProcs() {
+  refreshFlowStatus();
   await refreshWatchStatus();
   if (realtimeProcessStateReceived) {
     if (procStatusPopup.classList.contains('open')) renderProcPopup(cachedProcRows, cachedQueueRows);

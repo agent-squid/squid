@@ -44,7 +44,10 @@ OPERATIONS = {
     'continuation_list': ('GET', '/continuations', obj()),
     'continuation_show': ('GET', '/continuations/{identifier}', IDENTIFIER),
     'continuation_cancel': ('POST', '/continuations/{identifier}/cancel', IDENTIFIER),
-    'continuation_result': ('POST', '/continuations/result', obj(dict(success=dict(type='boolean')), ['success'])),
+    'continuation_result': ('POST', '/continuations/result', obj({
+        'success': dict(type='boolean'),
+        'continue': dict(type='boolean', description='Set false to end the sequence after this step succeeds and syncs. Defaults to true.'),
+    }, ['success'])),
 }
 
 

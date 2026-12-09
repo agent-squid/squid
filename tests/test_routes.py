@@ -63,6 +63,11 @@ def test_route_gate_single_successor_and_idempotency(setup):
     row = r.launch(setup[1], BODY)
     assert r.launch(setup[1], BODY) == row
     assert row['state'] == 'waiting'
+    expected = dict(route=BODY['route'], parent_id=setup[0], state='waiting',
+                    completed_steps=0, total_steps=3)
+    status = db.active_flow_status()
+    assert status['routes'] == [expected]
+    assert status['flows'] == []
     assert db.claim_flow_step(row['id'], 'origin:0', db._utc_now_iso()) is None
     with pytest.raises(ValueError, match='route_conflict'):
         r.launch(setup[1], BODY | {'request_key': 'different'})
@@ -72,6 +77,7 @@ def test_route_gate_single_successor_and_idempotency(setup):
     r.reconcile()
     assert r.inspect(setup[1], row['id'])[0]['state'] == 'active'
     step, child, token = prepare(row)
+    assert db.active_flow_status()['routes'] == [expected | {'state': 'running'}]
     assert token
     assert flow.execution_allowed(child)
     assert c.check_execution_scope(child, [], db.get_agent('codex')['cwd'])

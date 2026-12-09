@@ -630,3 +630,80 @@ test('clicking a running row in the status popup jumps to its thinking bubble', 
   await expect(thinking).toHaveClass(/msg-jump-highlight/);
   await expect(thinking).toBeInViewport();
 });
+
+test('Flows shows active sequences while Status keeps their live turns', async ({ page }) => {
+  await mockBackend(page);
+  await page.route('**/processes', r => r.fulfill({ json: runningProcess() }));
+  const schedule = {
+    parent_id: 42, topic: 'squid', agent: 'claude', run_at: Date.now() / 1000 - 60,
+    state: 'running', current_step: 1, total_steps: 2, prompt_preview: 'First check',
+  };
+  await page.route('**/flow-status', r => r.fulfill({ json: {
+    flows: [{ route: '#squid@claude>@review', state: 'running', completed_steps: 1, total_steps: 2 }],
+    routes: [{ route: '#squid@review>@test', state: 'waiting', completed_steps: 0, total_steps: 2 }],
+    schedules: [schedule],
+    continuations: [{
+      parent_id: 43, topic: 'squid', agent: 'test', state: 'eligible', current_step: 1, total_steps: 1,
+    }],
+  } }));
+  await page.route('**/history/around?**', r => r.fulfill({ json: { found: false } }));
+  await page.goto('/');
+  const tracker = page.locator('#proc-status');
+  const popup = page.locator('#proc-status-popup');
+  await tracker.click();
+  await expect(popup.getByRole('button', { name: 'Status', exact: true })).toHaveAttribute('aria-pressed', 'true');
+  await expect(popup).toContainText('working');
+  await popup.getByRole('button', { name: 'Flows', exact: true }).click();
+  await expect(popup).toContainText('Squid Flows');
+  await expect(popup).toContainText('Agent routes');
+  await expect(popup).toContainText('Waiting for parent');
+  await expect(popup).toContainText('Continuations');
+  await expect(tracker).toHaveClass(/has-procs/);
+  const scheduled = popup.getByRole('row').filter({ hasText: 'First check' });
+  await expect(scheduled).toContainText('Step 1 of 2');
+  await expect(scheduled).toContainText('Running');
+  await expect(scheduled).toContainText(await page.evaluate(at => new Date(at * 1000).toLocaleString(), schedule.run_at));
+  Object.assign(schedule, { state: 'eligible', current_step: 2, prompt_preview: 'Second check' });
+  const successor = popup.getByRole('row').filter({ hasText: 'Second check' });
+  await expect(successor).toContainText('Step 2 of 2');
+  await expect(successor).toContainText('Waiting to start');
+  await expect(successor.getByRole('button')).toHaveAttribute('data-msgid', '42');
+  await expect(popup.getByText('Scheduled tasks', { exact: true })).toHaveCount(1);
+  await expect(scheduled).toHaveCount(0);
+  await popup.getByRole('button', { name: 'Status', exact: true }).click();
+  await expect(popup).toContainText('working');
+  await popup.getByRole('button', { name: 'Flows', exact: true }).click();
+  const jump = page.waitForRequest(request => {
+    const url = new URL(request.url());
+    return url.pathname === '/history/around' && url.searchParams.get('msg_id') === '42';
+  });
+  await successor.getByRole('button').click();
+  await jump;
+  await expect(popup).toBeHidden();
+});
+
+test('/flows opens and toggles the Flows tab', async ({ page }) => {
+  await mockBackend(page);
+  await page.route('**/flow-status', r => r.fulfill({ json: {
+    flows: [], routes: [], schedules: [], continuations: [],
+  } }));
+  await page.goto('/');
+  const popup = page.locator('#proc-status-popup');
+  const submit = async command => {
+    await page.fill('#input', command);
+    await page.keyboard.press('Enter');
+  };
+
+  await submit('/flows');
+  await expect(popup.getByRole('button', { name: 'Flows' })).toHaveAttribute('aria-pressed', 'true');
+  await expect(popup).toContainText('No waiting or running flows.');
+  await submit('/flows');
+  await expect(popup).toBeHidden();
+
+  await submit('/status');
+  await expect(popup.getByRole('button', { name: 'Status' })).toHaveAttribute('aria-pressed', 'true');
+  await submit('/flows');
+  await expect(popup.getByRole('button', { name: 'Flows' })).toHaveAttribute('aria-pressed', 'true');
+  await submit('/status');
+  await expect(popup.getByRole('button', { name: 'Status' })).toHaveAttribute('aria-pressed', 'true');
+});

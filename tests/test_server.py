@@ -48,6 +48,14 @@ providers:
 '''
 
 
+def test_validate_config_content_checks_route_depth_before_save(tmp_path):
+    content = _config_yaml(tmp_path) + "routes:\n  max_depth: 8\n"
+    assert server._validate_config_content(content)["routes"]["max_depth"] == 8
+
+    with pytest.raises(ValueError, match=r"routes\.max_depth must be an integer from 1 to 8"):
+        server._validate_config_content(content.replace("max_depth: 8", "max_depth: 9"))
+
+
 def test_validate_config_content_accepts_missing_shell_timeout(tmp_path):
     parsed = server._validate_config_content(_config_yaml(tmp_path))
     assert "shell_timeout" not in parsed["agent"]

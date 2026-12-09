@@ -865,6 +865,8 @@ def _validate_config_content(content: str) -> dict:
             raise ValueError("agent.shell_timeout must be a positive integer")
 
     realtime_transport(parsed)
+    from .route_policy import configuration as validate_routes
+    validate_routes(parsed)
     from .config import shore_enabled as validate_shore_enabled
     validate_shore_enabled(parsed)
     shore_identity_dir(parsed)

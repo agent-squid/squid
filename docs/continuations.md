@@ -110,10 +110,14 @@ agentsquid continue result --input - <<'JSON'
 JSON
 ```
 
-Use `false` for failed commands/checks or incomplete work. Reporting success is
-required but insufficient: persisted successful completion and all sync results
-must also succeed. Missing or false results stop the sequence. Outcome retries
-are idempotent; a different outcome conflicts. The single-successor input remains
+Use `"success":false` for failed commands, failed checks, or incomplete work.
+Use `{"success":true,"continue":false}` to finish early after the step succeeds
+and syncs. Omit `continue` or set it to `true` to advance if a step remains.
+Prompt loops use the same result format and may omit the result on a successful
+pass that should advance. The host also checks persisted completion and all sync
+results. An ordered step with a missing result or `"success":false` stops the
+sequence. Identical result retries are idempotent. Changing a recorded
+`success` or explicit `continue` value conflicts. The single-successor input remains
 compatible and does not require this acknowledgement.
 
 The next step is persisted atomically with its predecessor's completion gate,

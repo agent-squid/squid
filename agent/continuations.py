@@ -80,9 +80,15 @@ def initialize(conn=None):
                        ('result_success', 'INTEGER'), ('deadline_at', 'REAL'), ('run_at', 'REAL'),
                        ('cancel_requested', 'INTEGER NOT NULL DEFAULT 0'),
                        ('loop_passes', 'INTEGER NOT NULL DEFAULT 0'), ('loop_history_json', 'TEXT'),
-                       ('loop_complete', 'INTEGER NOT NULL DEFAULT 0'), ('loop_route', 'TEXT')):
+                       ('loop_route', 'TEXT')):
         if name not in db._table_columns(conn, 'continuations'):
             conn.execute(f'ALTER TABLE continuations ADD COLUMN {name} {kind}')
+
+    columns = db._table_columns(conn, 'continuations')
+    if 'result_continue' not in columns:
+        conn.execute('ALTER TABLE continuations ADD COLUMN result_continue INTEGER')
+        if 'loop_complete' in columns:
+            conn.execute('UPDATE continuations SET result_continue=0 WHERE loop_complete=1')
 
     # Triggers cover every writer, including host publication reconciliation.
     # Payloads deliberately exclude prompts, credentials, and repository scope.
@@ -260,8 +266,8 @@ def sequence_outcome(conn, parent_id):
         visited.add(cursor)
         final = by_parent[cursor]
         cursor = final['child_id']
-    if final and len(visited) == len(rows) and final['state'] == 'successful' and final['reason'] in ('loop_complete', 'loop_limit_reached'):
-        # Keep recognizing terminal gates recorded by older loop versions.
+    if (final and len(visited) == len(rows) and final['state'] == 'successful'
+            and final['reason'] in ('loop_complete', 'loop_limit_reached', 'sequence_stopped')):
         return 'succeeded', final['reason']
     if (len(visited) != len(rows) or cursor in visited or final is None
             or final['child_id'] is None or final['state'] != 'successful'
@@ -530,7 +536,10 @@ LOOP_INSTRUCTIONS = (
     'The host runs the requested number of passes after successful execution and sync. '
     'If this pass encounters an error that should stop the loop, report it with '
     '`agentsquid continue result --input -` using {"success":false}. '
-    'A successful pass needs no result report, whether or not the task is finished.'
+    'If the prompt asks you to stop early and its condition is met, report '
+    '{"success":true,"continue":false} with the same command. '
+    'The host skips the remaining passes after this pass succeeds and syncs. '
+    'A successful pass that should continue needs no result report.'
 )
 
 
@@ -559,10 +568,9 @@ def _result_step(conn, msg_id):
 
 def result(token, body):
     """A step can acknowledge its own outcome, never authorize additional work."""
-    if (not isinstance(body, dict) or set(body) not in ({'success'}, {'success', 'complete'})
+    if (not isinstance(body, dict) or set(body) not in ({'success'}, {'success', 'continue'})
             or type(body['success']) is not bool
-            or ('complete' in body and (type(body['complete']) is not bool
-                                        or (body['complete'] and not body['success'])))):
+            or ('continue' in body and type(body['continue']) is not bool)):
         raise ValueError('invalid_continuation_request')
     with _connection() as conn:
         conn.execute('BEGIN IMMEDIATE')
@@ -571,12 +579,14 @@ def result(token, body):
         message = conn.execute('SELECT status FROM chat_messages WHERE id=?', (child_id,)).fetchone()
         if not row or not message or message['status'] != 'pending':
             raise ValueError('step_not_running')
-        if 'complete' in body and not row['loop_passes']:
-            raise ValueError('invalid_continuation_request')
-        success = int(body['success'])
-        if row['result_success'] is not None and row['result_success'] != success:
+        success = body['success']
+        should_continue = body.get('continue')
+        if ((row['result_success'] is not None and row['result_success'] != success)
+                or (should_continue is not None and row['result_continue'] is not None
+                    and row['result_continue'] != should_continue)):
             raise ValueError('continuation_conflict')
-        conn.execute('UPDATE continuations SET result_success=? WHERE id=?', (success, row['id']))
+        conn.execute('UPDATE continuations SET result_success=?,result_continue=COALESCE(?,result_continue) WHERE id=?',
+                     (success, should_continue, row['id']))
         return {'id': row['id'], **body}
 
 
@@ -694,10 +704,14 @@ def complete(parent_id, success, reason):
             if result == 0:
                 success, reason = False, 'step_failed'
             elif result_step['loop_passes']:
-                if (root_loop and root_loop['loop_passes'] == 1) or (not root_loop and not json.loads(step['remaining_json'])):
+                if result_step['result_continue'] == 0:
+                    reason = 'loop_complete'
+                elif (root_loop and root_loop['loop_passes'] == 1) or (not root_loop and not json.loads(step['remaining_json'])):
                     reason = 'loop_limit_reached'
             elif result != 1:
                 success, reason = False, 'step_result_missing'
+            elif result_step['result_continue'] == 0:
+                reason = 'sequence_stopped'
         if success and step and step['mode'] == 'task_review':
             from .task_publication import finish_review
             if not finish_review(conn, step):
@@ -713,14 +727,15 @@ def complete(parent_id, success, reason):
                          (reason, root_loop['id']))
         else:
             conn.execute("""UPDATE continuations SET state=?,reason=?,
-                result_success=CASE WHEN loop_passes>0 AND ? THEN NULL ELSE result_success END
+                result_success=CASE WHEN loop_passes>0 AND ? THEN NULL ELSE result_success END,
+                result_continue=CASE WHEN loop_passes>0 AND ? THEN NULL ELSE result_continue END
                 WHERE parent_id=? AND state='waiting'""",
-                ('eligible' if success else 'blocked', reason, success, parent_id))
+                ('eligible' if success else 'blocked', reason, success, success, parent_id))
         row = conn.execute("SELECT * FROM continuations WHERE child_id=? AND state='running'", (parent_id,)).fetchone()
         if row:
             conn.execute("UPDATE continuations SET state=?,reason=? WHERE id=?",
                          ('successful' if success else 'failed', reason, row['id']))
-            if success and reason != 'loop_complete':
+            if success and reason not in ('loop_complete', 'sequence_stopped'):
                 _advance(conn, row)
 
 
@@ -737,9 +752,10 @@ def _reconcile_gates(conn):
         else:
             state = 'successful' if row['gate_success'] else 'failed'
         conn.execute('''UPDATE continuations SET state=?,reason=?,
-            result_success=CASE WHEN loop_passes>0 AND ? THEN NULL ELSE result_success END
-            WHERE id=?''', (state, row['gate_reason'], state == 'eligible', row['id']))
-        if state == 'successful' and row['gate_reason'] != 'loop_complete':
+            result_success=CASE WHEN loop_passes>0 AND ? THEN NULL ELSE result_success END,
+            result_continue=CASE WHEN loop_passes>0 AND ? THEN NULL ELSE result_continue END
+            WHERE id=?''', (state, row['gate_reason'], state == 'eligible', state == 'eligible', row['id']))
+        if state == 'successful' and row['gate_reason'] not in ('loop_complete', 'sequence_stopped'):
             _advance(conn, row)
     return len(rows)
 
@@ -942,7 +958,9 @@ async def dispatch(row, dispatcher):
         prompt += (
             '\nBefore responding, use `agentsquid continue result --input -` with JSON '
             '{"success":true} after all required actions and checks succeed, '
-            'or {"success":false} on failure or incomplete work.'
+            'or {"success":false} on failure or incomplete work. '
+            'If the prompt asks you to stop early and its condition is met, report '
+            '{"success":true,"continue":false}. Remaining steps are skipped after this step succeeds and syncs.'
         )
     prompt += '\nReport completed actions and any failures.'
     if row['mode'] == 'backing_git':

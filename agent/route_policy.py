@@ -16,7 +16,7 @@ def configuration(config):
     for key, default in DEFAULTS.items():
         number = value.get(key, default)
         if type(number) is not int or not 1 <= number <= CAPS[key]:
-            raise ValueError('routes.' + key + ' must be a positive bounded integer')
+            raise ValueError(f'routes.{key} must be an integer from 1 to {CAPS[key]}')
         result[key] = number
     return result
 

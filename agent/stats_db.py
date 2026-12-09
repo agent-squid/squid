@@ -1072,6 +1072,50 @@ def get_active_durable_flow_run_ids() -> list[str]:
     return [row["flow_run_id"] for row in rows]
 
 
+def active_flow_status() -> dict[str, list[dict]]:
+    with _connection() as conn:
+        conn.execute("BEGIN")
+        runs = conn.execute("""SELECT f.route,
+                COALESCE(q.parent_id, f.original_prompt_msg_id, m.msg_id, w.assistant_msg_id) AS parent_id,
+                CASE WHEN q.id IS NULL THEN 'flows' ELSE 'routes' END AS kind,
+                CASE WHEN q.state='waiting' THEN 'waiting'
+                     WHEN COUNT(CASE WHEN s.status='running' THEN 1 END)>0 THEN 'running'
+                     ELSE 'eligible' END AS state,
+                COUNT(CASE WHEN s.status IN ('done','error','cancelled') THEN 1 END) AS completed_steps,
+                COUNT(s.step_id) AS total_steps
+            FROM flow_runs f
+            JOIN flow_steps s ON s.flow_run_id=f.flow_run_id
+            LEFT JOIN route_requests q ON q.id=f.flow_run_id
+            LEFT JOIN watch_runs w ON w.flow_run_id=f.flow_run_id
+            LEFT JOIN watch_messages m ON m.watch_id=w.watch_id
+            WHERE f.execution_mode='durable' AND f.status IN ('scheduled','running')
+                AND (q.id IS NULL OR q.state IN ('waiting','active'))
+            GROUP BY f.flow_run_id ORDER BY f.created_at, f.flow_run_id""")
+        status = {"flows": [], "routes": [], "schedules": [], "continuations": []}
+        for row in runs:
+            item = dict(row)
+            status[item.pop("kind")].append(item)
+
+        # Only the origin stores run_at. A successor becomes eligible in the
+        # same transaction that completes its predecessor.
+        sequences = conn.execute("""SELECT COALESCE(c.origin_parent_id,c.parent_id) AS parent_id,
+                c.topic, c.agent, c.state, origin.run_at,
+                substr(c.prompt,1,200) AS prompt_preview,
+                CASE WHEN origin.loop_passes>0 THEN origin.loop_passes
+                     ELSE 1+json_array_length(origin.remaining_json) END AS total_steps,
+                CASE WHEN c.loop_passes>0 AND c.state='waiting' THEN 1
+                     WHEN c.loop_passes>0 THEN c.loop_passes-json_array_length(c.remaining_json)
+                     ELSE 1+json_array_length(origin.remaining_json)-json_array_length(c.remaining_json)
+                     END AS current_step
+            FROM continuations c
+            JOIN continuations origin ON origin.parent_id=COALESCE(c.origin_parent_id,c.parent_id)
+            WHERE c.state IN ('waiting','eligible','claimed','running') AND c.cancel_requested=0
+            ORDER BY origin.run_at, origin.created, c.id""")
+        for row in sequences:
+            status["schedules" if row["run_at"] is not None else "continuations"].append(dict(row))
+        return status
+
+
 def init_db() -> None:
     conn = _connect()
     try:

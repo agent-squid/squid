@@ -5,7 +5,7 @@ import json
 from fastapi import APIRouter, Request
 from fastapi.responses import JSONResponse
 
-from . import continuations as store
+from . import continuations as store, stats_db
 from .watch_api import bearer
 from .watch_service import WatchDenied
 
@@ -52,6 +52,15 @@ async def schedule(request: Request):
 @router.post('/continuations/result')
 async def result(request: Request):
     return await invoke(request, 'result')
+
+
+@router.get('/flow-status')
+async def flow_status(request: Request):
+    from .server import _same_origin
+    if not _same_origin(request):
+        return JSONResponse({'error': 'forbidden'}, status_code=403)
+    return JSONResponse(await asyncio.to_thread(stats_db.active_flow_status),
+                        headers={'Cache-Control': 'no-store'})
 
 
 @router.get('/continuations')

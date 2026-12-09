@@ -49,13 +49,13 @@ updates:
 # See docs/routes.md for supported inputs, accounting and recovery semantics.
 routes:
   enabled: false
-  max_turns: 16
-  max_depth: 4
-  max_seconds: 1800
-  turn_seconds: 300
-  concurrency: 4
-  topic_concurrency: 8
-  global_concurrency: 32
+  max_turns: 16  # Allowed range 1–64
+  max_depth: 4  # Allowed range 1–8
+  max_seconds: 1800  # Allowed range 1–86400
+  turn_seconds: 300  # Allowed range 1–3600
+  concurrency: 4  # Allowed range 1–16
+  topic_concurrency: 8  # Allowed range 1–32
+  global_concurrency: 32  # Allowed range 1–128
 
 worktree:
   # Per-turn code-root isolation. Set enabled: false to write directly to code roots.

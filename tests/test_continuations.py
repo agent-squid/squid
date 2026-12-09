@@ -82,6 +82,10 @@ def test_schedule_requires_due_time_and_successful_sync(setup, monkeypatch, sequ
     row = store.create(token, body)
     assert store.create(token, body) == row
     assert row['run_at'] == due
+    assert db.active_flow_status()['schedules'] == [dict(
+        parent_id=parent, topic='test', agent='codex', run_at=due,
+        state='waiting', prompt_preview=step['prompt'], current_step=1, total_steps=2 if sequence else 1,
+    )]
 
     if sequence:
         now = due
@@ -92,8 +96,12 @@ def test_schedule_requires_due_time_and_successful_sync(setup, monkeypatch, sequ
     if not sequence:
         assert store.claim(set()) is None
         now = due
+    assert db.active_flow_status()['schedules'][0]['state'] == 'eligible'
     assert store.claim(set())['id'] == row['id']
+    assert db.active_flow_status()['schedules'][0]['state'] == 'claimed'
     assert store.claim(set()) is None
+    store.fail(row['id'], 'dispatch_failed')
+    assert db.active_flow_status()['schedules'] == []
 
 
 def test_schedule_requires_timezone_and_isolated_steps(setup):
@@ -1098,13 +1106,20 @@ async def test_real_edit_commit_edit_commit_push_sequence(setup, monkeypatch, tm
 
 
 @pytest.mark.asyncio
-async def test_sequence_launch_provides_outcome_credential_only(setup):
+@pytest.mark.parametrize('routes_enabled', [False, True])
+async def test_sequence_launch_provides_outcome_credential_only(setup, monkeypatch, routes_enabled):
+    from agent.routes import DEFAULTS
+
+    monkeypatch.setattr('agent.config.ROUTES', dict(enabled=routes_enabled, **DEFAULTS))
     parent, token = setup
     store.create(token, SEQUENCE)
     _, child, _ = _start_step(parent, token)
     watch_launch.configure(None, 'http://127.0.0.1:1234')
     observed = []
     async def runner(prompt, **kwargs):
+        if routes_enabled:
+            notice, prompt = prompt.split('\n\n', 1)
+            assert '`agentsquid route capabilities`' in notice
         assert prompt == 'Execute predeclared step'
         credential = kwargs['backend_env']['SQUID_CONTINUE_TOKEN']
         observed.append(credential)
@@ -2133,24 +2148,26 @@ async def test_dedicated_continuation_only_reuses_context_under_its_original_acc
 
 
 @pytest.mark.parametrize(('limit', 'outcomes', 'expected_state', 'expected_reason'), [
-    (1, [False], 'successful', 'loop_limit_reached'),
-    (2, [True, None], 'successful', 'loop_limit_reached'),
-    (2, [None, True], 'successful', 'loop_limit_reached'),
-    (3, [False, False, False], 'successful', 'loop_limit_reached'),
-    (31, [False] * 31, 'successful', 'loop_limit_reached'),
+    (1, [True], 'successful', 'loop_limit_reached'),
+    (2, [False], 'successful', 'loop_complete'),
+    (2, [None, None], 'successful', 'loop_limit_reached'),
+    (3, [True, False], 'successful', 'loop_complete'),
+    (3, [True, True, True], 'successful', 'loop_limit_reached'),
+    (31, [True] * 31, 'successful', 'loop_limit_reached'),
 ])
 def test_prompt_loop_completion_gate(setup, limit, outcomes, expected_state, expected_reason):
     origin, token = setup
     scope = store.capture_scope([], None)
-    store.register_loop(origin, 'Fix the bug', limit, scope, [])
+    store.register_loop(origin, 'Review before publish and address the issues. If no files were edited, stop.',
+                        limit, scope, [])
     with pytest.raises(ValueError, match='continuation_conflict'):
         store.create(token, BODY)
 
     current = origin
     for index, outcome in enumerate(outcomes):
         if outcome is not None:
-            result = {'success': True, 'complete': outcome}
-            assert store.result(token, result)['complete'] == outcome
+            result = {'success': True, 'continue': outcome}
+            assert store.result(token, result)['continue'] == outcome
             assert store.result(token, {'success': True})['success'] is True
             assert store.claim(set()) is None
         db.update_assistant_message(current, 'Pass output', None, 'done')
@@ -2188,7 +2205,7 @@ def test_prompt_loop_recovers_from_saved_pass_gate(setup, reason):
     assert store.link(row['id'], child)
     db.update_assistant_message(child, 'Pass two', None, 'done')
     with db._connection() as conn:
-        conn.execute('UPDATE continuations SET loop_complete=1 WHERE id=?', (row['id'],))
+        conn.execute('UPDATE continuations SET result_continue=0 WHERE id=?', (row['id'],))
         conn.execute('INSERT INTO turn_completion_gates VALUES(?,1,?)', (child, reason))
 
     store.recover()
@@ -2217,7 +2234,7 @@ def test_prompt_loop_stops_on_reported_failure(setup):
 def test_prompt_loop_sync_failure_overrides_completion(setup):
     origin, token = setup
     store.register_loop(origin, 'Fix the bug', 5, store.capture_scope([], None), [])
-    store.result(token, {'success': True, 'complete': True})
+    store.result(token, {'success': True, 'continue': False})
     db.update_assistant_message(origin, 'Pass output', None, 'done')
     store.complete(origin, False, 'sync_failed')
     assert store.claim(set()) is None
@@ -2284,7 +2301,7 @@ async def test_adhoc_prompt_loop_replays_frozen_context_on_fallback(setup, monke
 def test_stop_prompt_loop_between_passes(setup):
     origin, token = setup
     store.register_loop(origin, 'Fix the bug', 5, store.capture_scope([], None), [])
-    store.result(token, {'success': True, 'complete': False})
+    store.result(token, {'success': True, 'continue': True})
     db.update_assistant_message(origin, 'Pass output', None, 'done')
     store.complete(origin, True, 'completed_and_synced')
     assert store.cancel_loop_for_message(origin)[0]['state'] == 'cancelled'
@@ -2315,7 +2332,7 @@ def test_cancel_running_prompt_loop_before_successful_sync(setup):
 def test_stopall_freezes_only_matching_prompt_loops(setup):
     origin, token = setup
     store.register_loop(origin, 'Fix the bug', 5, store.capture_scope([], None), [])
-    store.result(token, {'success': True, 'complete': False})
+    store.result(token, {'success': True, 'continue': True})
     db.update_assistant_message(origin, 'Pass output', None, 'done')
     store.complete(origin, True, 'completed_and_synced')
 
@@ -2349,7 +2366,7 @@ def test_recent_prompt_history_preserves_implicit_agent_selector(setup):
 def test_prompt_loop_blocks_interactive_launch_after_runtime_change(setup):
     origin, token = setup
     store.register_loop(origin, 'Fix the bug', 2, store.capture_scope([], None), [])
-    store.result(token, {'success': True, 'complete': False})
+    store.result(token, {'success': True, 'continue': True})
     db.update_assistant_message(origin, 'Pass one', None, 'done')
     store.complete(origin, True, 'completed_and_synced')
 
@@ -2395,3 +2412,89 @@ async def test_cancelling_message_freezes_prompt_loop(setup, monkeypatch, stage)
     assert stopped == [child, child]
     assert db.get_message(child)['status'] == 'cancelled'
     assert db.get_message(origin)['status'] == 'done'
+
+
+@pytest.mark.parametrize('scheduled', [False, True])
+def test_flow_status_keeps_sequence_origin_and_progress(setup, monkeypatch, scheduled):
+    parent, token = setup
+    now = int(store.time.time())
+    body = dict(request_key='check', steps=[
+        dict(mode='isolated', prompt='First check'),
+        dict(mode='isolated', prompt='Second check'),
+    ])
+    due = now + 60 if scheduled else None
+    if scheduled:
+        body['run_at'] = datetime.fromtimestamp(due, timezone.utc).isoformat()
+    monkeypatch.setattr(store, 'time', SimpleNamespace(time=lambda: now))
+    store.create(token, body)
+    group = 'schedules' if scheduled else 'continuations'
+    expected = dict(parent_id=parent, topic='test', agent='codex', run_at=due,
+                    state='waiting', prompt_preview='First check', current_step=1, total_steps=2)
+    assert db.active_flow_status()[group] == [expected]
+    now += 60
+
+    _, child, child_token = _start_step(parent, token)
+    assert db.active_flow_status()[group] == [expected | {'state': 'running'}]
+    store.result(child_token, {'success': True})
+    db.update_assistant_message(child, 'Checked', None, 'done')
+    store.complete(child, True, 'completed_and_synced')
+
+    assert db.active_flow_status()[group] == [expected | dict(
+        state='eligible', prompt_preview='Second check', current_step=2,
+    )]
+    assert db.active_flow_status()['continuations' if scheduled else 'schedules'] == []
+    _, last, last_token = _start_step(child, child_token)
+    store.result(last_token, {'success': True})
+    db.update_assistant_message(last, 'Checked again', None, 'done')
+    store.complete(last, True, 'completed_and_synced')
+    assert db.active_flow_status()[group] == []
+
+
+@pytest.mark.parametrize(('prior_results', 'synced'), [
+    ([], True),
+    ([{}], True),
+    ([{'continue': True}], True),
+    ([], False),
+])
+def test_ordered_sequence_continue_false(setup, prior_results, synced):
+    origin, token = setup
+    store.create(token, dict(request_key='check', steps=[
+        dict(mode='isolated', prompt=f'Check {index}') for index in range(3)
+    ]))
+    parent = origin
+    for flags in prior_results:
+        _, parent, token = _start_step(parent, token)
+        store.result(token, {'success': True, **flags})
+
+    row, child, token = _start_step(parent, token)
+    with pytest.raises(ValueError, match='invalid_continuation_request'):
+        store.result(token, {'success': True, 'continue': 0})
+    result = {'success': True, 'continue': False}
+    assert store.result(token, result) == {'id': row['id'], **result}
+    assert store.result(token, result) == {'id': row['id'], **result}
+    with pytest.raises(ValueError, match='continuation_conflict'):
+        store.result(token, {'success': True, 'continue': True})
+    assert store.claim(set()) is None
+    db.update_assistant_message(child, 'Checked', None, 'done')
+    store.complete(child, synced, 'completed_and_synced' if synced else 'sync_failed')
+    store.reconcile()
+    assert store.claim(set()) is None
+    with db._connection() as conn:
+        outcome = ('succeeded', 'sequence_stopped') if synced else ('failed', 'descendant_failed')
+        assert store.sequence_outcome(conn, origin) == outcome
+        assert not store.inspect_result(conn, child)
+
+
+def test_migration_preserves_pending_loop_stop(setup):
+    origin, _ = setup
+    store.register_loop(origin, 'Fix the bug', 2, store.capture_scope([], None), [])
+    with db._connection() as conn:
+        conn.execute('ALTER TABLE continuations DROP COLUMN result_continue')
+        conn.execute('ALTER TABLE continuations ADD COLUMN loop_complete INTEGER NOT NULL DEFAULT 0')
+        conn.execute('UPDATE continuations SET result_success=1,loop_complete=1 WHERE parent_id=?', (origin,))
+    store.initialize()
+
+    db.update_assistant_message(origin, 'Pass output', None, 'done')
+    store.complete(origin, True, 'completed_and_synced')
+    assert store.claim(set()) is None
+    assert store.loop_status(origin) == dict(state='successful', reason='loop_complete', limit=2)
