@@ -2588,11 +2588,12 @@ async def search(q: str, limit: int = 100, topic: Optional[str] = None,
 
 
 class ComposerHistoryRequest(BaseModel):
-    kind: Literal["route", "prompt"]
+    kind: Literal["route", "prompt", "favorite"]
     key: str = Field(min_length=1)
     value: str = ""
     hidden: bool
     updated_at: int = Field(ge=0, le=2**53 - 1)
+    import_favorite: bool = False
     submission_id: Optional[str] = Field(default=None, min_length=1, max_length=80)
 
 
@@ -2614,6 +2615,7 @@ async def prompts_recent(limit: int = 50):
 async def composer_history_update(req: ComposerHistoryRequest):
     await asyncio.to_thread(
         update_composer_history, req.kind, req.key, req.value, req.hidden, req.updated_at, req.submission_id,
+        import_favorite=req.import_favorite and req.kind == "favorite" and not req.hidden,
     )
     return {"ok": True}
 

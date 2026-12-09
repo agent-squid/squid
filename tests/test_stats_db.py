@@ -3072,3 +3072,20 @@ def test_search_keyword_operators(tmp_path, monkeypatch):
         assert {i["id"] for i in search("alpha beta")["items"]} == {ids[2]}
         assert {i["id"] for i in search("alpha beta", operator="or")["items"]} == set(ids[:3])
         assert search('"', operator="or")["items"] == []
+
+
+def test_legacy_favorite_import_preserves_newer_device_removal(tmp_path, monkeypatch):
+    monkeypatch.setattr(stats_db, "_DB_PATH", tmp_path / "stats.db")
+    stats_db.init_db()
+
+    stats_db.update_composer_history("favorite", "draft", "Draft", False, 1, import_favorite=True)
+    assert stats_db.get_composer_history()[0]["value"] == "Draft"
+    stats_db.update_composer_history("favorite", "draft", "", True, 2)
+    cursor = stats_db.get_realtime_cursor()
+
+    stats_db.update_composer_history("favorite", "draft", "Draft", False, 3, import_favorite=True)
+    assert stats_db.get_composer_history()[0]["hidden"] == 1
+    assert stats_db.get_realtime_cursor() == cursor
+
+    stats_db.update_composer_history("favorite", "draft", "Draft", False, 4)
+    assert stats_db.get_composer_history()[0]["hidden"] == 0

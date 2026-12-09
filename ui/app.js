@@ -1463,6 +1463,7 @@ const chipClearBtn = document.getElementById('chip-clear-btn');
 const chipStashBtn = document.getElementById('chip-stash-btn');
 let stickyChip = null; // { topic, agent, adhoc, chainTarget?, chainTargetFresh?, route? } | null
 let editingExpandedSlug = false;
+let originalExpandedRoute = null;
 let expandedSlugEditToken = 0;
 let composerActionTitleSeq = 0;
 let lastCommittedComposerScope = null;
@@ -1922,6 +1923,7 @@ function expandTopicChip() {
   }
   clearTopicChip();
   editingExpandedSlug = true;
+  originalExpandedRoute = { tag, lookback };
   expandedSlugEditToken++;
   input.value = prompt ? `${tag} ${prompt}` : tag;
   input.setSelectionRange(tag.length, tag.length);
@@ -3811,7 +3813,14 @@ function matchingPromptHistory(value, limit = 8) {
 
 const FAVORITE_PROMPTS_KEY = 'squid_favorite_prompts';
 
+let favoritePrompts = getLegacyFavoritePrompts();
+let openStashQuery = null;
+
 function getFavoritePrompts() {
+  return favoritePrompts;
+}
+
+function getLegacyFavoritePrompts() {
   const favorites = readHistoryStorage(FAVORITE_PROMPTS_KEY, []);
   return Array.isArray(favorites) ? favorites.filter(entry => typeof entry === 'string' && entry.trim()) : [];
 }
@@ -4089,7 +4098,7 @@ function forgetLocalHistoryHide(storageKey, key) {
   localStorage.setItem(storageKey, JSON.stringify(keys.filter(item => item !== key)));
 }
 
-function queueComposerHistory(kind, key, value, hidden, { submitted = false } = {}) {
+function queueComposerHistory(kind, key, value, hidden, { submitted = false, importFavorite = false } = {}) {
   const id = JSON.stringify([kind, key]);
   const outbox = readHistoryStorage(COMPOSER_HISTORY_OUTBOX_KEY, {});
   const known = serverComposerHistory.find(item => item.kind === kind && item.key === key);
@@ -4098,6 +4107,7 @@ function queueComposerHistory(kind, key, value, hidden, { submitted = false } = 
   const pending = outbox[id];
   const queuedValue = !hidden && !value && pending && !pending.hidden ? pending.value : value;
   outbox[id] = { kind, key, value: queuedValue, hidden, updated_at };
+  if (importFavorite) outbox[id].import_favorite = true;
   if (submitted) {
     outbox[id].submission_id = globalThis.crypto?.randomUUID?.()
       || `${updated_at}-${Math.random().toString(36).slice(2)}`;
@@ -4118,7 +4128,8 @@ function recordHistoryRoute(route) {
 function applyComposerHistory() {
   const states = new Map(serverComposerHistory.map(item => [JSON.stringify([item.kind, item.key]), item]));
   for (const [id, item] of Object.entries(readHistoryStorage(COMPOSER_HISTORY_OUTBOX_KEY, {}))) {
-    if (item.submission_id || !states.has(id) || item.updated_at >= states.get(id).updated_at) states.set(id, item);
+    const stored = states.get(id);
+    if (!stored || item.submission_id || (!item.import_favorite && item.updated_at >= stored.updated_at)) states.set(id, item);
   }
   hiddenRouteKeys.clear();
   for (const key of readHistoryStorage(HIDDEN_ROUTES_KEY, [])) hiddenRouteKeys.add(key);
@@ -4128,7 +4139,13 @@ function applyComposerHistory() {
   const entries = Array.from(localPrompts, ([key, text]) => ({ text, time: times[key] || 0 }))
     .concat(serverPromptEntries);
   const routes = [];
+  const favorites = new Map(getLegacyFavoritePrompts().map(text => [promptHistoryDedupKey(text), { value: text, updated_at: 0 }]));
   for (const item of states.values()) {
+    if (item.kind === 'favorite') {
+      if (item.hidden) favorites.delete(item.key);
+      else if (item.value) favorites.set(item.key, item);
+      continue;
+    }
     const hides = item.kind === 'route' ? hiddenRouteKeys : hiddenPromptKeys;
     if (item.hidden) hides.add(item.key);
     else {
@@ -4137,6 +4154,9 @@ function applyComposerHistory() {
       if (item.value && item.kind === 'prompt') entries.push({ text: item.value, time: item.updated_at });
     }
   }
+  favoritePrompts = [...favorites.values()]
+    .sort((a, b) => b.updated_at - a.updated_at)
+    .map(item => item.value);
   recentRoutes = routes.sort((a, b) => b.updated_at - a.updated_at);
   entries.sort((a, b) => b.time - a.time);
   promptHistoryTimes = new Map(entries.map(({ text, time }) => [promptHistoryDedupKey(text), time]).reverse());
@@ -4173,6 +4193,23 @@ async function initPromptHistory(draft) {
   if (draft) { input.value = draft; resizeComposer(); }
   restoreComposerHistorySnapshot();
   await loadPromptHistory();
+}
+
+function migrateLegacyFavoritePrompts() {
+  const legacy = getLegacyFavoritePrompts();
+  if (!legacy.length) return;
+  const knownKeys = new Set(
+    [...serverComposerHistory, ...Object.values(readHistoryStorage(COMPOSER_HISTORY_OUTBOX_KEY, {}))]
+      .filter(item => item.kind === 'favorite')
+      .map(item => item.key),
+  );
+  for (const text of legacy.slice().reverse()) {
+    const key = promptHistoryDedupKey(text);
+    if (knownKeys.has(key)) continue;
+    queueComposerHistory('favorite', key, text, false, { importFavorite: true });
+    knownKeys.add(key);
+  }
+  localStorage.removeItem(FAVORITE_PROMPTS_KEY);
 }
 
 async function loadPromptHistory() {
@@ -4215,10 +4252,20 @@ async function loadPromptHistory() {
         localStorage.setItem(COMPOSER_HISTORY_OUTBOX_KEY, JSON.stringify(outbox));
       }
     }
+    const previousFavorites = JSON.stringify(getFavoritePrompts());
+    if (Array.isArray(data.history)) migrateLegacyFavoritePrompts();
     applyComposerHistory();
     const firstLoad = !promptHistoryLoaded;
     promptHistoryLoaded = true;
-    if (acItems[0]?.routeHistory) refreshOpenRouteHistory();
+    const stashTab = acEl.querySelector('[data-stash-tab][aria-pressed="true"]')?.dataset.stashTab;
+    if (acOpen && stashTab && previousFavorites !== JSON.stringify(getFavoritePrompts())) {
+      const hadStashFocus = acEl.contains(document.activeElement);
+      renderPromptStash(stashTab, { query: openStashQuery, scrollTop: acEl.querySelector('.ac-list').scrollTop });
+      if (hadStashFocus) {
+        const activeTab = acOpen ? acEl.querySelector('[data-stash-tab][aria-pressed="true"]') : null;
+        (activeTab || input).focus();
+      }
+    } else if (acItems[0]?.routeHistory) refreshOpenRouteHistory();
     else if (firstLoad && input.value.trim() && acSel < 0) updateAutocomplete();
   } catch { /* Keep local entries and queued writes until the next refresh. */ }
   finally {
@@ -16644,6 +16691,7 @@ function _acRender(items, title = 'Suggestions', selectedIndex = 0, stashTab = n
   acPreviewObserver?.disconnect();
   acPreviewObserver = null;
   acItems = items; acSel = selectedIndex;
+  openStashQuery = stashQuery;
   const rows = items.map((item, i) => {
     const routeSwitchLabel = item.routeSwitchLabel ? escapeHtml(item.routeSwitchLabel) : '';
     const routeButton = item.routeHtml ? `<button class="ac-route-btn" type="button" data-i="${i}" title="${routeSwitchLabel || 'Switch to this route'}"${routeSwitchLabel ? ` aria-label="${routeSwitchLabel}"` : ''}>${item.routeHtml}${item.routeSwitchIcon === false ? '' : '<span class="ac-route-switch-icon" aria-hidden="true"></span>'}</button>` : '';
@@ -16679,11 +16727,8 @@ function _acRender(items, title = 'Suggestions', selectedIndex = 0, stashTab = n
       } else {
         const item = acItems[Number(btn.dataset.i)];
         const key = promptHistoryDedupKey(item.deletePromptEntry);
-        const saved = getFavoritePrompts();
-        const favorites = saved.filter(entry => promptHistoryDedupKey(entry) !== key);
-        const favorite = favorites.length === saved.length;
-        if (favorite) favorites.unshift(item.deletePromptEntry);
-        localStorage.setItem(FAVORITE_PROMPTS_KEY, JSON.stringify(favorites));
+        const favorite = !item.favorite;
+        queueComposerHistory('favorite', key, favorite ? item.deletePromptEntry : '', !favorite);
         if (stashTab === 'favorites') {
           renderPromptStash(stashQuery?.trim() && acItems.length === 1 ? null : stashTab, {
             query: stashQuery, scrollTop: acEl.querySelector('.ac-list').scrollTop,
@@ -17067,7 +17112,13 @@ async function updateAutocomplete() {
   const promptSeparator = editingExpandedSlug ? val.indexOf(' ') : -1;
   const slugVal = promptSeparator >= 0 ? val.slice(0, promptSeparator) : val;
   const replacingSlug = editingExpandedSlug && promptSeparator >= 0;
-  if (editingExpandedSlug && slugVal === '#' && openRouteHistoryAutocomplete(null, '')) return;
+  if (editingExpandedSlug) {
+    if (slugVal === originalExpandedRoute?.tag) {
+      openRouteHistoryAutocomplete(null, slugVal, originalExpandedRoute.lookback);
+      return;
+    }
+    if (slugVal === '#' && openRouteHistoryAutocomplete(null, '')) return;
+  }
   if (editingExpandedSlug && acItems[0]?.routeHistory) hideAutocomplete();
 
   const loop = parseLoopRoute(slugVal);

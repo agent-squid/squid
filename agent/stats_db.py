@@ -3189,6 +3189,7 @@ def get_composer_history() -> list[dict]:
 
 def update_composer_history(
     kind: str, key: str, value: str, hidden: bool, updated_at: int, submission_id: Optional[str] = None,
+    *, import_favorite: bool = False,
 ) -> None:
     with _connection() as conn:
         if kind == "prompt" and not hidden and submission_id:
@@ -3212,8 +3213,8 @@ def update_composer_history(
                        THEN composer_history.value ELSE excluded.value
                    END,
                    hidden = excluded.hidden, updated_at = excluded.updated_at
-               WHERE excluded.updated_at > composer_history.updated_at""",
-            (kind, key, value, hidden, updated_at),
+               WHERE NOT ? AND excluded.updated_at > composer_history.updated_at""",
+            (kind, key, value, hidden, updated_at, import_favorite),
         )
         if not changed.rowcount:
             return

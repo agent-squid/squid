@@ -68,7 +68,7 @@ test('manual stash preserves a saved loop route in both tabs', () => {
     escapeHtml: value => value,
     truncate: value => value,
     parseLoopRoute: route => route.endsWith('*3'),
-    _acRender: items => rendered.push(Array.from(items, item => item.insert)),
+    _acRender: items => rendered.push(Array.from(items, item => [item.insert, item.routeSwitchEntry])),
   });
   const start = source.indexOf('const FAVORITE_PROMPTS_KEY');
   const end = source.indexOf('function parseHistoryRouteTarget', start);
@@ -77,5 +77,6 @@ test('manual stash preserves a saved loop route in both tabs', () => {
   context.renderPromptStash();
   context.renderPromptStash('favorites');
 
-  assert.deepEqual(rendered, [[loopEntry, 'Draft notes'], [loopEntry, 'Draft notes']]);
+  const expected = [['Review changes', loopEntry], ['Draft notes', ordinaryEntry]];
+  assert.deepEqual(rendered, [expected, expected]);
 });

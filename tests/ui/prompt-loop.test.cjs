@@ -39,6 +39,7 @@ test('a loop route can be completed before entering the prompt', async () => {
   Object.assign(context, {
     input,
     editingExpandedSlug: true,
+    originalExpandedRoute: null,
     recordHistoryRoute() {},
     hideAutocomplete() {},
     resizeComposer() {},

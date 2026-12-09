@@ -1,5 +1,8 @@
 const { test, expect } = require('@playwright/test');
 
+// Keep first-install service worker reloads out of composer tests.
+test.use({ serviceWorkers: 'block' });
+
 async function mockBackend(page) {
   await page.route('**/health', r => r.fulfill({ json: { status: 'ok', backends: {} } }));
   await page.route('**/quota**', r => r.fulfill({ json: {} }));
@@ -1376,11 +1379,22 @@ test('Backspace and chip click show the same scrollable route history and preser
   await composer.fill('keep this draft');
   await chip.click();
   await expect(routes).toHaveText([longRoute, '#squid@codex']);
+  await composer.evaluate(input => input.setSelectionRange(0, 0));
+  await composer.press('Space');
+  await expect(composer).toHaveValue(' #squid@codex keep this draft');
+  await composer.press('Backspace');
+  await expect(composer).toHaveValue('#squid@codex keep this draft');
+  await expect(routes).toHaveText([longRoute, '#squid@codex']);
+  await expect(picker.locator('.selected .ac-route-btn')).toHaveText('#squid@codex');
   await composer.press('Escape');
+  await composer.evaluate(input => {
+    const routeEnd = input.value.indexOf(' ');
+    input.setSelectionRange(routeEnd, routeEnd);
+  });
   await composer.press('ArrowRight');
   await expect(composer).toHaveValue('keep this draft');
 
-  await composer.press('Home');
+  await composer.evaluate(input => input.setSelectionRange(0, 0));
   await composer.press('Backspace');
   await expect(routes).toHaveText([longRoute, '#squid@codex']);
   await expect.poll(() => routes.first().evaluate(el => el.scrollWidth > el.clientWidth)).toBe(true);
@@ -1767,4 +1781,49 @@ test('an invalid edited slug remains expanded on blur', async ({ page }) => {
 
   await expect(composer).toHaveValue('#squid@ fix the bug');
   await expect(page.locator('#topic-chip')).not.toHaveClass(/visible/);
+});
+
+test('legacy favorites sync to another browser session and can be removed there', async ({ page, browser }) => {
+  const history = new Map();
+  const prompt = '#other@codex draft a response';
+  async function mockSharedHistory(target) {
+    await mockBackend(target);
+    await target.route('**/prompts/recent**', route => route.fulfill({
+      json: { items: [], history: [...history.values()] },
+    }));
+    await target.route('**/prompts/history', route => {
+      const item = route.request().postDataJSON();
+      history.set(item.key, item);
+      return route.fulfill({ json: { ok: true } });
+    });
+  }
+
+  await mockSharedHistory(page);
+  await page.addInitScript(value => localStorage.setItem('squid_favorite_prompts', JSON.stringify([value])), prompt);
+  await page.goto('/');
+  await expect.poll(() => [...history.values()]).toEqual([
+    expect.objectContaining({ kind: 'favorite', value: prompt, hidden: false }),
+  ]);
+  await page.locator('#chip-stash-btn').click();
+  const favoritesTab = page.getByRole('button', { name: 'Favorites', exact: true });
+  await favoritesTab.click();
+  await page.getByRole('button', { name: 'Favorite prompt', pressed: true }).focus();
+
+  const other = await browser.newPage({ serviceWorkers: 'block' });
+  try {
+    await mockSharedHistory(other);
+    await other.goto('/');
+    await other.locator('#chip-stash-btn').click();
+    await other.getByRole('button', { name: 'Favorites', exact: true }).click();
+    await other.getByRole('button', { name: 'Favorite prompt', pressed: true }).click();
+    await expect(other.getByText('No favorite prompts yet')).toBeVisible();
+    await expect.poll(() => [...history.values()]).toEqual([
+      expect.objectContaining({ kind: 'favorite', value: '', hidden: true }),
+    ]);
+    await page.evaluate(() => loadPromptHistory());
+    await expect(page.getByText('No favorite prompts yet')).toBeVisible();
+    await expect(favoritesTab).toBeFocused();
+  } finally {
+    await other.close();
+  }
 });
