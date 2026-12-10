@@ -166,9 +166,9 @@ providers:
 
   # Optional second AGY login. Choose this provider on an Antigravity agent
   # and use Open AGY setup in the Providers view to select an auth method.
-  # google_personal:
+  # google_pers:
   #   label: Google Personal
-  #   color: "#34A853"
+  #   color: "#4285A4"
   #   auth: {type: subscription, dedicated_login: true}
   #   gauge: antigravity
   #   supported_apis: [/native/antigravity]
@@ -187,6 +187,15 @@ providers:
       - claude-sonnet-4-6
       - claude-haiku-4-5
 
+  # Optional second Claude subscription. Choose this provider and User Home
+  # on a Claude Code agent, then select the agent in chat and run /login.
+  # anthropic_pers:
+  #   label: Anthropic Personal
+  #   color: "#AE5372"
+  #   auth: {type: subscription, dedicated_login: true}
+  #   gauge: claude
+  #   supported_apis: [/v1/messages]
+
   # Native Codex. Uses the local `codex` CLI subscription/login.
   openai:
     label: OpenAI
@@ -194,6 +203,15 @@ providers:
     auth: {type: subscription}
     gauge: codex
     supported_apis: [/v1/responses]
+
+  # Optional second Codex subscription. Choose this provider and User Home
+  # on a Codex agent, then select the agent in chat and run /login.
+  # openai_pers:
+  #   label: OpenAI Personal
+  #   color: "#7070D0"
+  #   auth: {type: subscription, dedicated_login: true}
+  #   gauge: codex
+  #   supported_apis: [/v1/responses]
 
   cursor:
     label: Cursor
