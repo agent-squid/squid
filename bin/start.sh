@@ -55,10 +55,12 @@ LOG_FILE="$SQUID_HOME/logs/server.log"
 # (e.g. import errors) — truncated on every start, never accumulates.
 BOOT_LOG="$SQUID_HOME/logs/boot.log"
 
-print_pairing_help() {
-  echo "If your browser asks to pair, run this on the Squid host:"
+print_pairing_link() {
+  echo "Browser pairing link (single use, expires in 5 minutes):"
+  (cd "$ROOT" && "$VENV/bin/python" -c 'from agent.instance_auth import pair_browser_cli; pair_browser_cli([])')
+  echo "If it expires, run the pairing command again on the Squid host:"
   printf '  (cd %q && %q -m agent.server pair-browser)\n' "$ROOT" "$VENV/bin/python"
-  echo "Open the printed link within 5 minutes. Use /remote in the paired browser to add a Tailscale device."
+  echo "Use /remote in the paired browser to add a Tailscale device."
 }
 
 active_process_count() (
@@ -132,7 +134,7 @@ if [[ "$FORCE" == "1" ]]; then
   fi
 elif [[ -f "$PID_FILE" ]] && kill -0 "$(cat "$PID_FILE")" 2>/dev/null; then
   echo "squid is already running (PID $(cat "$PID_FILE")). Use --restart to restart."
-  print_pairing_help
+  print_pairing_link
   exit 0
 fi
 
@@ -140,7 +142,7 @@ RELOAD=""
 [[ "${DEV:-}" == "1" ]] && RELOAD="--reload"
 
 cd "$ROOT"
-PATH="$VENV/bin:$PATH" nohup "$VENV/bin/python" -m agent.server $RELOAD > "$BOOT_LOG" 2>&1 &
+PATH="$VENV/bin:$PATH" nohup "$VENV/bin/python" -m agent.server --no-pairing-link $RELOAD > "$BOOT_LOG" 2>&1 &
 echo $! > "$PID_FILE"
 
 # ── health check ─────────────────────────────────────────────────────────────
@@ -150,7 +152,7 @@ for i in {1..20}; do
   if curl -sf "http://127.0.0.1:${PORT}/health" >/dev/null 2>&1; then
     echo ""
     echo "squid is up → http://127.0.0.1:${PORT}  (log: $LOG_FILE)"
-    print_pairing_help
+    print_pairing_link
     exit 0
   fi
   echo -n "."

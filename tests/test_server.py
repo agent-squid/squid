@@ -1615,7 +1615,7 @@ def test_pipx_upgrade_runs_agentsquid_upgrade():
     )
 
 
-def test_lifecycle_start_backgrounds_server(tmp_path):
+def test_lifecycle_start_backgrounds_server(tmp_path, capsys):
     pid_file = tmp_path / "agentsquid.pid"
     boot_log = tmp_path / "boot.log"
     proc = SimpleNamespace(pid=1234, poll=lambda: None)
@@ -1625,13 +1625,17 @@ def test_lifecycle_start_backgrounds_server(tmp_path):
          patch("agent.server._read_lifecycle_pid", return_value=None), \
          patch("agent.server._health_ok", side_effect=lambda host, port: health_checks.pop(0)), \
          patch("agent.server._print_tailscale_access"), \
+         patch("agent.instance_auth.instance_credentials", return_value=SimpleNamespace(issue=lambda: "test-code")), \
          patch("agent.server.subprocess.Popen", return_value=proc) as popen, \
          patch("agent.server.time.sleep"):
         assert server._lifecycle_start("127.0.0.1", 8000) == 0
 
     assert pid_file.read_text() == "1234\n"
     args, kwargs = popen.call_args
-    assert args[0] == [sys.executable, "-m", "agent.server", "--fg"]
+    assert args[0] == [sys.executable, "-m", "agent.server", "--fg", "--no-pairing-link"]
+    output = capsys.readouterr().out
+    assert "expires in 5 minutes" in output
+    assert "http://127.0.0.1:8000/instance/pair#code=test-code" in output
     assert kwargs["stdin"] is subprocess.DEVNULL
     assert kwargs["stderr"] is subprocess.STDOUT
     assert kwargs["start_new_session"] is True
@@ -1689,12 +1693,14 @@ def test_lifecycle_restart_stops_then_starts():
 def test_lifecycle_restart_prefers_running_server_restart():
     with patch("agent.server._request_http_restart", return_value=0) as http_restart, \
          patch("agent.server._lifecycle_stop") as stop, \
+         patch("agent.server._print_browser_pairing_link") as pairing_link, \
          patch("agent.server._lifecycle_start") as start:
         assert server._lifecycle_restart("127.0.0.1", 8000) == 0
 
     http_restart.assert_called_once_with("127.0.0.1", 8000)
     stop.assert_not_called()
     start.assert_not_called()
+    pairing_link.assert_called_once_with("127.0.0.1", 8000)
 
 
 def test_request_http_restart_uses_host_credential_and_waits_for_new_health():

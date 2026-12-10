@@ -2002,7 +2002,10 @@ async def run_cmd(req: CmdRequest):
                 from .watch_auth import restart_environment
                 environment = restart_environment(
                     os.environ, getattr(app.state, "watch_control_digest", None))
-                os.execve(sys.executable, [sys.executable, "-m", "agent.server"], environment)
+                argv = [sys.executable, "-m", "agent.server"]
+                if "--no-pairing-link" in sys.argv:
+                    argv.append("--no-pairing-link")
+                os.execve(sys.executable, argv, environment)
         asyncio.create_task(_restart())
         return JSONResponse({"ok": True})
     if req.command == "shutdown":
@@ -6599,9 +6602,10 @@ def _print_lifecycle_usage() -> None:
     )
 
 
-def _print_browser_pairing_help() -> None:
-    print("If your browser asks to pair, run agentsquid pair-browser on the host "
-          "and open the printed link within 5 minutes.", flush=True)
+def _print_browser_pairing_link(host: str, port: int) -> None:
+    print("Browser pairing link (single use, expires in 5 minutes):", flush=True)
+    print(f"  {instance_auth.issue_local_pairing_url(host, port)}", flush=True)
+    print("If it expires, run agentsquid pair-browser on the host.", flush=True)
     print("Use /remote in the paired browser to add a Tailscale device.", flush=True)
 
 
@@ -6644,17 +6648,19 @@ def _lifecycle_start(host: str, port: int) -> int:
     if pid and _pid_running(pid):
         print(f"agentsquid is already running (PID {pid}) -> http://{host}:{port}")
         _print_tailscale_access(port)
+        _print_browser_pairing_link(host, port)
         return 0
     if pid_file.exists():
         pid_file.unlink(missing_ok=True)
     if _health_ok(host, port):
         print(f"agentsquid is already running at http://{host}:{port} (no PID file)")
         _print_tailscale_access(port)
+        _print_browser_pairing_link(host, port)
         return 0
 
     with boot_log.open("w", encoding="utf-8") as log_file:
         proc = subprocess.Popen(
-            [sys.executable, "-m", "agent.server", "--fg"],
+            [sys.executable, "-m", "agent.server", "--fg", "--no-pairing-link"],
             stdin=subprocess.DEVNULL,
             stdout=log_file,
             stderr=subprocess.STDOUT,
@@ -6670,7 +6676,7 @@ def _lifecycle_start(host: str, port: int) -> int:
             print("")
             print(f"agentsquid is up -> http://{host}:{port}")
             _print_tailscale_access(port)
-            _print_browser_pairing_help()
+            _print_browser_pairing_link(host, port)
             return 0
         if proc.poll() is not None:
             pid_file.unlink(missing_ok=True)
@@ -6739,6 +6745,8 @@ def _lifecycle_stop(_host: str, _port: int) -> int:
 def _lifecycle_restart(host: str, port: int) -> int:
     restarted = _request_http_restart(host, port)
     if restarted is not None:
+        if restarted == 0:
+            _print_browser_pairing_link(host, port)
         return restarted
     stopped = _lifecycle_stop(host, port)
     if stopped != 0:
@@ -6766,7 +6774,7 @@ def main():
 
     host = _cfg["server"]["host"]
     port = _cfg["server"]["port"]
-    args = [arg for arg in sys.argv[1:] if arg != "--fg"]
+    args = [arg for arg in sys.argv[1:] if arg not in {"--fg", "--no-pairing-link"}]
     # Also support direct `python -m agent.server` invocations; the installed
     # console entry point dispatches clients lazily through agent.cli.
     if args and args[0] == "pair-browser":
@@ -6852,7 +6860,8 @@ def main():
     # equivalent, so it has to speak for itself here instead.
     print(f"squid is up → http://{host}:{port}  (running in the foreground — Ctrl+C to stop)", flush=True)
     _print_tailscale_access(port)
-    _print_browser_pairing_help()
+    if "--no-pairing-link" not in sys.argv:
+        _print_browser_pairing_link(host, port)
     uvicorn.run(
         "agent.server:app",
         host=host,

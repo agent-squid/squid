@@ -320,6 +320,11 @@ def pairing_page():
     })
 
 
+def issue_local_pairing_url(host: str, port: int) -> str:
+    code = instance_credentials().issue()
+    return f"http://{host}:{port}/instance/pair#code={code}"
+
+
 def pair_browser_cli(argv):
     import argparse
 
@@ -332,5 +337,4 @@ def pair_browser_cli(argv):
     if not host.is_loopback:
         parser.error("the configured server host must be an IPv4 loopback address")
     port = int(_cfg["server"]["port"])
-    code = instance_credentials().issue()
-    print(f"http://{host}:{port}/instance/pair#code={code}")
+    print(issue_local_pairing_url(str(host), port))
