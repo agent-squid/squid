@@ -155,13 +155,15 @@ harnesses:
 # identity for its gauge), base_url, auth (api_key or subscription), gauge,
 # and an optional `models:` suggestion list for the agent-creation dropdown
 # (freeform entry always works too — this list is never server-validated).
+# Use gauge: squid for local providers and enterprise accounts whose quota
+# cannot be fetched reliably. It shows seven days of tokens recorded by Squid.
 providers:
   # Native agy login; models come from `agy models` or its configured default.
   google:
     label: Google
     color: "#4285F4"
     auth: {type: subscription}
-    gauge: squid  # Seven days of tokens recorded by Squid. Works with any provider.
+    gauge: squid
     supported_apis: [/native/antigravity]
 
   # Optional second AGY login. Choose this provider on an Antigravity agent
@@ -344,10 +346,7 @@ providers:
   #     type: api_key
   #     api_key: {env: LOCAL_API_KEY}
   #   parallel: false
-  #   gauge:
-  #     type: static
-  #     text: Local
-  #     title: no reset
+  #   gauge: squid
   #   models: [qwen2.5-coder-7b-4bit]
 
   # Local Ollama daemon (ADR-0037) — no credential, hence auth.type: none.
@@ -368,10 +367,7 @@ providers:
   #   auth:
   #     type: none
   #   parallel: false
-  #   gauge:
-  #     type: static
-  #     text: Local
-  #     title: no reset
+  #   gauge: squid
   #   models: [gemma4:12b, gemma4:e4b, qwen3.5:9b, qwen3.5:4b]
   #   links:
   #     - {label: model library, url: "https://ollama.com/library"}
@@ -394,10 +390,7 @@ providers:
   #     api_key: {env: OMLX_API_KEY}
   #   env:
   #     API_TIMEOUT_MS: "3000000"
-  #   gauge:
-  #     type: static
-  #     text: Local
-  #     title: no reset
+  #   gauge: squid
   #   models: [qwen3-coder-30b-a3b-8bit]
   #   links:
   #     - {label: admin, url: /admin}
