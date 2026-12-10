@@ -44,7 +44,9 @@ disabled by default, and production Shore is not ready. The workflow skips
 `publish-shore-client` for `v0.1.6`; no production bootstrap deployment, browser
 client publication, or stable-pointer update is required for this release.
 Verify package publication and installation, and confirm the Shore job is skipped.
-Other version tags retain the coordinated release behavior described below.
+AgentSquid 0.1.7rc2 is also Python-package-only. Verify the PyPI package and
+confirm the Shore job is skipped for `v0.1.7rc2`. Other tags retain the
+coordinated release behavior described below.
 
 ## Preparation
 

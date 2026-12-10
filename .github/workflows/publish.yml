@@ -40,8 +40,8 @@ jobs:
 
   publish-shore-client:
     name: Publish matching Shore browser client
-    # 0.1.6 ships with Shore disabled; production Shore is not ready.
-    if: github.ref_name != 'v0.1.6'
+    # 0.1.6 and 0.1.7rc2 are Python-package-only releases.
+    if: github.ref_name != 'v0.1.6' && github.ref_name != 'v0.1.7rc2'
     needs: publish
     runs-on: ubuntu-latest
     permissions:
