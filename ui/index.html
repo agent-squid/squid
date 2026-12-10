@@ -28,7 +28,7 @@
   <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:opsz,wght,FILL,GRAD@20,100..700,0..1,0" />
   <link rel="stylesheet" href="/vendor/atom-one-dark.min.css" />
   <link rel="stylesheet" href="/vendor/xterm.css" />
-  <link rel="stylesheet" href="style.css?v=20261209-341" />
+  <link rel="stylesheet" href="style.css?v=20261209-346" />
   <script src="/vendor/highlight.min.js"></script>
   <script src="/vendor/marked.min.js"></script>
   <script src="/vendor/qrcode.min.js"></script>
@@ -152,6 +152,13 @@
         <div id="deepseek-quota-display" title="DeepSeek cost"></div>
 
         <div id="kimi-quota-display" title="Kimi cost"></div>
+
+        <button type="button" id="squid-usage-display" class="quota-hidden" aria-expanded="false"
+                aria-controls="squid-usage-details" title="Squid usage">
+          <span id="squid-usage-bars" aria-hidden="true"></span>
+          <span id="squid-usage-label">—</span>
+        </button>
+        <div id="squid-usage-details" hidden></div>
 
         <div id="static-quota-display" title=""><span id="static-quota-label"></span></div>
 
@@ -974,7 +981,7 @@
   </div>
   <div id="app-tooltip"></div>
   <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.4/dist/chart.umd.min.js"></script>
-  <script src="flow-lang.js?v=20261209-341"></script>
-  <script src="app.js?v=20261209-341"></script>
+  <script src="flow-lang.js?v=20261209-346"></script>
+  <script src="app.js?v=20261209-346"></script>
 </body>
 </html>

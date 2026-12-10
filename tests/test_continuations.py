@@ -2266,6 +2266,8 @@ async def test_adhoc_prompt_loop_replays_frozen_context_on_fallback(setup, monke
     assert prepared['context_ids'] == [selected]
     assert store.LOOP_INSTRUCTIONS in prepared['effective_message']
     origin = prepared['asst_msg_id']
+    assert db.get_message(origin)['loop_passes'] == 2
+    assert db.get_history_items_by_ids([origin])[0]['loop_passes'] == 2
     token = store.mint(origin)
     db.update_assistant_message(origin, 'Pass one', None, 'done')
     store.complete(origin, True, 'completed_and_synced')
@@ -2280,6 +2282,7 @@ async def test_adhoc_prompt_loop_replays_frozen_context_on_fallback(setup, monke
             ]
             assert store.LOOP_INSTRUCTIONS in kwargs['prompt']
             child = kwargs['msg_id']
+            assert db.get_message(child)['loop_passes'] is None
             out = asyncio.Queue()
             if runner_error:
                 out.put_nowait({'_error': runner_error})

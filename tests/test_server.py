@@ -3108,6 +3108,28 @@ def test_credential_capabilities_use_server_connection(monkeypatch, platform, ho
     }
 
 
+def test_squid_gauge_returns_seven_days_from_recorded_usage(monkeypatch):
+    provider = Provider(id="work", gauge=Gauge("squid"))
+    monkeypatch.setattr(server, "get_provider", lambda _: provider)
+    fixed = server.datetime.fromisoformat("2026-12-10T02:00:00+00:00")
+    monkeypatch.setattr(server, "datetime", SimpleNamespace(now=lambda _: fixed))
+
+    def aggregate(**kwargs):
+        assert kwargs["provider"] == "work"
+        assert kwargs["tz_offset_minutes"] == 480
+        return [
+            {"period": "2026-12-02", "chart_tokens_in_sum": 99},
+            {"period": "2026-12-09", "chart_tokens_in_sum": 20, "output_tokens": 3},
+        ]
+
+    monkeypatch.setattr(server, "get_aggregated_stats", aggregate)
+    response = asyncio.run(server.quota_provider("work", tz_offset_minutes=480))
+    days = json.loads(response.body)["daily"]
+    assert len(days) == 7
+    assert days[0] == {"date": "2026-12-03", "input_tokens": 0, "output_tokens": 0}
+    assert days[-1] == {"date": "2026-12-09", "input_tokens": 20, "output_tokens": 3}
+
+
 @pytest.mark.parametrize("remaining, expected", [(0.25, 75), (1, 0), (0, 100)])
 def test_antigravity_quota_native_command(monkeypatch, remaining, expected):
     payload = {"status": "SUCCESS", "command": {"data": {"groups": [

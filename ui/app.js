@@ -2261,7 +2261,7 @@ function parseInput(text) {
 
 // ── topic tag helper (colored, clickable) ──────────────────────────────────────
 
-function makeTopicTag(topic, agent, { clickable = false, adhoc = false, lookback = 0, backend = null } = {}) {
+function makeTopicTag(topic, agent, { clickable = false, adhoc = false, lookback = 0, backend = null, loopPasses = null } = {}) {
   const wrap = document.createElement('span');
   wrap.className = 'topic-tag' + (clickable ? ' clickable' : '');
 
@@ -2284,6 +2284,14 @@ function makeTopicTag(topic, agent, { clickable = false, adhoc = false, lookback
     adSpan.textContent = '!' + (lookback > 0 ? lookback : '');
     if (agent) setAgentSlugColor(adSpan, agent, backend);
     wrap.appendChild(adSpan);
+  }
+
+  if (loopPasses) {
+    const suffix = document.createElement('span');
+    suffix.className = 'tag-adhoc';
+    suffix.textContent = `*${loopPasses}`;
+    suffix.title = `Prompt loop · ${loopPasses} requested passes`;
+    wrap.appendChild(suffix);
   }
 
   if (clickable) {
@@ -6470,7 +6478,7 @@ async function sendMessage(text, opts = {}) {
   // Origin Broadcast: the same literal prompt goes to every target, so only
   // the first target's call renders the shared user bubble — the rest reuse
   // it via opts.suppressUserBubble instead of duplicating it per agent.
-  const userBubble = opts.suppressUserBubble ? null : makeUserBubble(message, topic, agent, null, adhoc, lookback, source, broadcastAgents, displayFlowRoute);
+  const userBubble = opts.suppressUserBubble ? null : makeUserBubble(message, topic, agent, null, adhoc, lookback, source, broadcastAgents, displayFlowRoute, parsed.loopPasses);
   const userTopicTag = userBubble ? userBubble.querySelector('.topic-tag') : null;
   // A route marker is the leading annotation for its prompt group. Keep it
   // immediately before the user bubble so filtering and later completion do
@@ -6752,7 +6760,7 @@ async function sendMessage(text, opts = {}) {
 
   let quotaBackend = nativeShell ? null : await resolveQuotaProvider(topic, agent);
   let dedicatedQuota = !!_providerMetadata[quotaBackend]?.dedicated_login;
-  let quotaBeforeSnapshot = nativeShell || dedicatedQuota || gaugeTypeFor(quotaBackend) === 'antigravity'
+  let quotaBeforeSnapshot = nativeShell || dedicatedQuota || ['antigravity', 'squid'].includes(gaugeTypeFor(quotaBackend))
     ? null : await fetchQuotaForBackend(quotaBackend, true);
   // fetchQuotaForBackend's null return conflates "this backend has no quota
   // concept at all" with "the read failed". Provider resolution above
@@ -6821,8 +6829,14 @@ async function sendMessage(text, opts = {}) {
     }
     if (quotaFinalized) return;
     quotaFinalized = true;
-    const afterOnly = gaugeTypeFor(quotaBackend) === 'antigravity';
+    const gaugeType = gaugeTypeFor(quotaBackend);
+    const afterOnly = gaugeType === 'antigravity';
     if (nativeShell) return;
+    if (gaugeType === 'squid') {
+      quotaTrackEnd(quotaBackend);
+      void fetchSquidUsage(quotaBackend, true);
+      return;
+    }
     if (afterOnly ? turnStatus !== 'done' || !msgId : dedicatedQuota) {
       quotaTrackEnd(quotaBackend);
       return;
@@ -7650,7 +7664,9 @@ async function sendMessage(text, opts = {}) {
               // Flow/broadcast user bubbles show the full live route, not
               // whichever single agent reported meta first.
               if (userBubble && !broadcastAgents && !displayFlowRoute) {
-                const newUserTag = makeTopicTag(topic, resolvedAgent, { adhoc: resolvedAdhoc, clickable: true, lookback, backend: metaRuntime || null });
+                const newUserTag = makeTopicTag(topic, resolvedAgent, {
+                  adhoc: resolvedAdhoc, clickable: true, lookback, backend: metaRuntime || null, loopPasses: parsed.loopPasses,
+                });
                 if (userTopicTag) {
                   userTopicTag.replaceWith(newUserTag);
                 } else if (resolvedAgent || topic !== 'default') {
@@ -9539,7 +9555,7 @@ function appendHistoryItem(item, container) {
   const asstHeader = document.createElement('div');
   asstHeader.className = 'response-header';
   const asstLabel = item.agent || item.backend;
-  const asstTag = makeTopicTag(item.topic || 'default', asstLabel, { clickable: true, adhoc: !!item.adhoc, lookback: lb, backend: item.backend || null });
+  const asstTag = makeTopicTag(item.topic || 'default', asstLabel, { clickable: true, adhoc: !!item.adhoc, lookback: lb, backend: item.backend || null, loopPasses: item.loop_passes });
   const asstHeaderText = document.createElement('span');
   asstHeaderText.className = 'response-header-text';
   asstHeaderText.appendChild(asstTag);
@@ -9697,6 +9713,7 @@ function makeWipBubble(item) {
     adhoc: !!item.adhoc,
     lookback: item.stats?.lookback ?? 0,
     backend: item.backend || null,
+    loopPasses: item.loop_passes,
   }));
   headerText.appendChild(document.createTextNode('  '));
   const { promptToggle, promptFullDiv } = makeHistoryPromptToggle(item.prompt);
@@ -9790,7 +9807,9 @@ async function replacePendingWithStoredItem(item, wipBubble, onStored = null, on
     if (refreshDiscovered) {
       try {
         const backend = splitAgentRef(data.stats?.backend).provider;
-        if (gaugeTypeFor(backend) === 'antigravity') await fetchQuotaForBackend(backend, true, Number(item.id));
+        if (['antigravity', 'squid'].includes(gaugeTypeFor(backend))) {
+          await fetchQuotaForBackend(backend, true, Number(item.id));
+        }
       } catch { /* quota lookup must not fail completed-turn rendering */ }
     }
   }
@@ -10887,7 +10906,7 @@ async function pollMessageStatus(msgId, contentEl, bubbleEl, stopBtn = null) {
   }, 2000);
 }
 
-function makeUserBubble(text, topic, agent, backendFallback = null, adhoc = false, lookback = 0, source = 'human', broadcastAgents = null, flowRoute = null) {
+function makeUserBubble(text, topic, agent, backendFallback = null, adhoc = false, lookback = 0, source = 'human', broadcastAgents = null, flowRoute = null, loopPasses = null) {
   const div = document.createElement('div');
   div.className = 'msg user';
   if (['workflow', 'diff_viewer', 'continuation'].includes(source)) {
@@ -10899,13 +10918,13 @@ function makeUserBubble(text, topic, agent, backendFallback = null, adhoc = fals
     div.appendChild(label);
   }
   const content = document.createElement('div');
-  const showTag = flowRoute || broadcastAgents || (topic && (topic !== 'default' || agent || adhoc));
+  const showTag = flowRoute || broadcastAgents || loopPasses || (topic && (topic !== 'default' || agent || adhoc));
   if (showTag) {
     const tag = flowRoute
       ? makeFlowRouteTag(flowRoute)
       : broadcastAgents
       ? makeBroadcastRouteTag(broadcastAgents)
-      : makeTopicTag(topic, agent || backendFallback, { clickable: true, adhoc, lookback });
+      : makeTopicTag(topic, agent || backendFallback, { clickable: true, adhoc, lookback, loopPasses });
     content.appendChild(tag);
     content.appendChild(document.createTextNode(' '));
   }
@@ -11179,6 +11198,7 @@ function appendPromptOnlyHistoryItem(item, container) {
     !!item.adhoc,
     item.stats?.lookback ?? 0,
     item.prompt_source || 'human',
+    null, null, item.loop_passes,
   );
   bubble.classList.add('history-item', 'prompt-only-history-item');
   bubble._historySnapshot = historySnapshot(item);
@@ -11591,6 +11611,10 @@ const QUOTA_CONFIG = {
     errorTitle:   'Kimi balance unavailable',
     formatLabel:  (state) => state.displayText || '—',
   },
+  squid: {
+    displayId: 'squid-usage-display',
+    labelId: 'squid-usage-label',
+  },
   static: {
     displayId:    'static-quota-display',
     pieArcId:     'static-pie-arc',
@@ -11756,10 +11780,15 @@ function setVisibleQuotaBackend(backend) {
   activeQuotaBackend = QUOTA_CONFIG[gaugeType] ? backend : null;
   const displayIds = new Set(Object.values(QUOTA_CONFIG).map(cfg => cfg.displayId));
   for (const id of displayIds) document.getElementById(id)?.classList.add('quota-hidden');
+  if (gaugeType !== 'squid') closeSquidUsageDetails();
   if (activeQuotaBackend) {
     const cfg = QUOTA_CONFIG[gaugeType];
     const displayEl = document.getElementById(cfg.displayId);
     displayEl?.classList.remove('quota-hidden', 'loaded', 'error');
+    if (gaugeType === 'squid') {
+      renderSquidUsage(quotaStateFor(backend).dailyUsage);
+      return;
+    }
     const snapshot = quotaSnapshots[activeQuotaBackend];
     const dedicatedClaude = gaugeType === 'claude' && _providerMetadata[backend]?.dedicated_login;
     const meterIssue = dedicatedClaude && snapshot?.status === 'error';
@@ -11823,7 +11852,14 @@ async function updateActiveQuotaGauge() {
   const previousBackend = activeQuotaBackend;
   setVisibleQuotaBackend(backend);
   if (activeQuotaBackend && activeQuotaBackend !== previousBackend) {
-    fetchQuotaForBackend(activeQuotaBackend);
+    if (gaugeTypeFor(activeQuotaBackend) === 'antigravity') {
+      const state = quotaStateFor(activeQuotaBackend);
+      if (state.raw == null && !state.inFlight) {
+        void fetchQuotaForBackend(activeQuotaBackend, true);
+      }
+    } else {
+      void fetchQuotaForBackend(activeQuotaBackend);
+    }
   }
 }
 
@@ -11985,6 +12021,66 @@ function showRecoverableQuotaError(backend, text, options = {}) {
   }, QUOTA_ERROR_BACKGROUND_RETRY_DELAY);
 }
 
+async function fetchSquidUsage(provider, refresh) {
+  const state = quotaStateFor(provider);
+  if (state.inFlight || (!refresh && Date.now() - state.usageFetchedAt < 30000)) return;
+  state.inFlight = true;
+  try {
+    const offset = new Date().getTimezoneOffset();
+    const response = await fetch(`/quota/provider/${encodeURIComponent(provider)}?tz_offset_minutes=${offset}`);
+    if (!response.ok) throw new Error('Squid usage unavailable');
+    const data = await response.json();
+    if (!Array.isArray(data.daily)) throw new Error('Invalid Squid usage');
+    state.dailyUsage = data.daily;
+    state.usageFetchedAt = Date.now();
+    if (provider === activeQuotaBackend) renderSquidUsage(state.dailyUsage);
+  } catch {
+    if (provider === activeQuotaBackend && !state.dailyUsage) renderSquidUsage(null);
+  } finally {
+    state.inFlight = false;
+  }
+}
+
+function closeSquidUsageDetails() {
+  document.getElementById('squid-usage-details').hidden = true;
+  document.getElementById('squid-usage-display').setAttribute('aria-expanded', 'false');
+}
+
+function renderSquidUsage(days) {
+  const button = document.getElementById('squid-usage-display');
+  const bars = document.getElementById('squid-usage-bars');
+  const label = document.getElementById('squid-usage-label');
+  const details = document.getElementById('squid-usage-details');
+  const scope = document.createElement('p');
+  scope.textContent = 'Only runs through Squid count here. Usage outside Squid is excluded.';
+  bars.replaceChildren();
+  if (!days) {
+    button.title = 'Squid usage unavailable';
+    label.textContent = '—';
+    details.replaceChildren(button.title, scope);
+    return;
+  }
+  const totals = days.map(day => day.input_tokens + day.output_tokens);
+  const total = totals.reduce((sum, tokens) => sum + tokens, 0);
+  const peak = Math.max(1, ...totals);
+  label.textContent = `${fmtNum(total)} tokens · 7d`;
+  button.title = `Squid usage · ${total.toLocaleString()} tokens`;
+  for (const tokens of totals) {
+    const bar = document.createElement('span');
+    bar.style.height = `max(1px, ${tokens / peak * 100}%)`;
+    bars.append(bar);
+  }
+  const heading = document.createElement('strong');
+  heading.textContent = button.title;
+  const list = document.createElement('ul');
+  days.forEach((day, index) => {
+    const item = document.createElement('li');
+    item.textContent = `${day.date} · ${totals[index].toLocaleString()} tokens (${day.input_tokens.toLocaleString()} in, ${day.output_tokens.toLocaleString()} out)`;
+    list.append(item);
+  });
+  details.replaceChildren(heading, scope, list);
+}
+
 async function fetchQuotaForBackend(backend, explicitRefresh = false, turnId = null) {
   const provider = quotaStatusProviderKey(backend);
   let cfg = quotaConfigFor(provider);
@@ -11993,6 +12089,10 @@ async function fetchQuotaForBackend(backend, explicitRefresh = false, turnId = n
     cfg = quotaConfigFor(provider);
   }
   if (!cfg) return null;
+  if (gaugeTypeFor(provider) === 'squid') {
+    await fetchSquidUsage(provider, explicitRefresh);
+    return null;
+  }
   const state = quotaStateFor(provider);
   const nativeQuota = gaugeTypeFor(provider) === 'antigravity';
   if (nativeQuota && !explicitRefresh) return null;
@@ -12539,6 +12639,24 @@ function initCursorQuota() {
 }
 
 function initAntigravityQuota() {
+  const usageButton = document.getElementById('squid-usage-display');
+  const usageDetails = document.getElementById('squid-usage-details');
+  usageButton.addEventListener('click', () => {
+    if (!usageDetails.hidden) {
+      closeSquidUsageDetails();
+      return;
+    }
+    usageDetails.hidden = false;
+    usageButton.setAttribute('aria-expanded', 'true');
+    void fetchQuotaForBackend(activeQuotaBackend, true);
+  });
+  document.addEventListener('click', event => {
+    if (!usageButton.contains(event.target) && !usageDetails.contains(event.target)) closeSquidUsageDetails();
+  });
+  usageButton.addEventListener('keydown', event => {
+    if (event.key === 'Escape') closeSquidUsageDetails();
+  });
+
   const cfg = QUOTA_CONFIG.antigravity;
   const display = document.getElementById('antigravity-quota-display');
   display.style.setProperty('--quota-accent', agentThemeColor('antigravity'));
@@ -14210,6 +14328,7 @@ function shouldShowQuotaStatusProvider(provider) {
   const snapshot = quotaSnapshotForProvider(provider);
   const snapshotGaugeType = snapshot ? gaugeTypeFor(snapshot.backend) : 'none';
   const gaugeType = info?.gauge?.type || 'none';
+  if (gaugeType === 'squid') return false;
   if (gaugeType === 'none' && snapshotGaugeType === 'none') return false;
   return true;
 }
@@ -15671,6 +15790,7 @@ async function confirmTopicDelete() {
 // ── runtime catalogs ──────────────────────────────────────────────────────────
 
 const GAUGE_CATALOG = Object.freeze({
+  squid: 'seven days of tokens recorded by Squid',
   antigravity: 'native agy quota · sign in with /login agy',
   claude: 'click gauge in header -> Detect',
   codex: 'uses codex CLI auth',

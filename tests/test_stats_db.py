@@ -3089,3 +3089,29 @@ def test_legacy_favorite_import_preserves_newer_device_removal(tmp_path, monkeyp
 
     stats_db.update_composer_history("favorite", "draft", "Draft", False, 4)
     assert stats_db.get_composer_history()[0]["hidden"] == 0
+
+
+def test_aggregated_stats_filters_recorded_provider(tmp_path, monkeypatch):
+    monkeypatch.setattr(stats_db, "_DB_PATH", tmp_path / "squid.db")
+    stats_db.init_db()
+
+    for provider, tokens in [("work", 40), ("personal", 90)]:
+        user = stats_db.insert_user_message("topic", "shared-agent", "prompt")
+        turn = stats_db.insert_assistant_message("topic", "shared-agent", user, adhoc=False)
+        stats_db.update_assistant_message(turn, "response", provider, "done")
+        stats_db.insert_run_event(turn, 0, "stats", json.dumps({
+            "provider": provider, "input_tokens": tokens, "output_tokens": 5,
+        }))
+        stats_db.save_stats(provider, {"input_tokens": tokens}, provider=provider)
+
+    user = stats_db.insert_user_message("topic", "shared-agent", "older prompt")
+    turn = stats_db.insert_assistant_message("topic", "shared-agent", user, adhoc=False)
+    stats_db.update_assistant_message(turn, "response", None, "done")
+    stats_db.insert_run_event(turn, 0, "stats", "{malformed")
+
+    stats_db.save_stats("legacy", {"input_tokens": 12}, provider="work")
+    rows = stats_db.get_aggregated_stats(
+        days=7, provider="work", chart_series=[{"metric": "tokens_in", "agg": "sum"}],
+    )
+    assert sum(row["chart_tokens_in_sum"] for row in rows) == 52
+    assert sum(row["output_tokens"] for row in rows) == 5

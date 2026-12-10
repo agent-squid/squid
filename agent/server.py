@@ -41,7 +41,7 @@ import urllib.parse
 import urllib.request
 from collections import OrderedDict
 from contextlib import asynccontextmanager, suppress
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from importlib.metadata import PackageNotFoundError, version as _pkg_version
 from pathlib import Path
 from typing import Any, AsyncGenerator, Callable, Literal, Optional, Union
@@ -2196,7 +2196,7 @@ def _gauge_authed(gauge_type: str, provider: Provider) -> Optional[bool]:
             return bool(provider.resolved_api_key())
         except ValueError:
             return False
-    if gauge_type == "static":
+    if gauge_type in {"static", "squid"}:
         return True
     return None
 
@@ -2212,7 +2212,7 @@ def _provider_health(provider: Provider) -> dict:
     info = provider.public_dict()
     dedicated_gauge = _uses_dedicated_gauge(provider)
     if provider.dedicated_login:
-        if not dedicated_gauge:
+        if not dedicated_gauge and provider.gauge.type != "squid":
             info["gauge"] = {"type": "none"}
         try:
             harness = info["subscription_harness"]
@@ -4721,10 +4721,32 @@ async def _shared_quota_snapshot(key: str, fetch: Callable[[], Any], *,
         return JSONResponse(entry["error"], status_code=502)
 
 
-async def _quota_snapshot_for_provider(provider: Provider, ref: str, *, fresh: bool = False) -> JSONResponse:
+async def _quota_snapshot_for_provider(
+    provider: Provider, ref: str, *, fresh: bool = False, tz_offset_minutes: int = 0,
+) -> JSONResponse:
     """Return a normalized gauge snapshot for one provider. Quota is a provider
     attribute (ADR-0028) — this never needs to know which harness is using it."""
     gauge = provider.gauge
+    if gauge.type == "squid":
+        offset = max(-840, min(840, tz_offset_minutes))
+        now = datetime.now(timezone.utc)
+        today = (now - timedelta(minutes=offset)).date()
+        rows = await asyncio.to_thread(
+            get_aggregated_stats, days=7, tz_offset_minutes=offset, provider=provider.id,
+            anchor=now.isoformat(),
+            chart_series=[{"metric": "tokens_in", "agg": "sum"}],
+        )
+        by_date = {row["period"]: row for row in rows}
+        daily = []
+        for age in range(6, -1, -1):
+            date = (today - timedelta(days=age)).isoformat()
+            row = by_date.get(date, {})
+            daily.append({
+                "date": date,
+                "input_tokens": row.get("chart_tokens_in_sum") or 0,
+                "output_tokens": row.get("output_tokens") or 0,
+            })
+        return JSONResponse({"status": "ok", "daily": daily})
     dedicated_gauge = _uses_dedicated_gauge(provider)
     if gauge.type == "none" or (provider.dedicated_login and not dedicated_gauge):
         return JSONResponse({"status": "none"})
@@ -4856,13 +4878,13 @@ async def claude_quota_account(request: Request, provider_id: str):
 
 
 @app.get("/quota/provider/{provider_id}")
-async def quota_provider(provider_id: str, fresh: bool = False):
+async def quota_provider(provider_id: str, fresh: bool = False, tz_offset_minutes: int = 0):
     """Return a normalized gauge snapshot for one configured provider, with no
     harness involved — quota is an account fact, not tied to any particular CLI."""
     provider = get_provider(provider_id)
     if provider is None:
         return JSONResponse({"error": f"Unknown provider {provider_id!r}"}, status_code=404)
-    return await _quota_snapshot_for_provider(provider, provider_id, fresh=fresh)
+    return await _quota_snapshot_for_provider(provider, provider_id, fresh=fresh, tz_offset_minutes=tz_offset_minutes)
 
 
 class NativeQuotaRefreshRequest(BaseModel):

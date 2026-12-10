@@ -533,6 +533,51 @@ body {
 #kimi-quota-display.loaded { color: var(--text-lo); }
 
 /* static text gauge (free tier, local model) */
+#squid-usage-display {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 4px;
+  border: 0;
+  background: transparent;
+  color: var(--text-lo);
+  white-space: nowrap;
+  cursor: pointer;
+  font-size: 11px;
+}
+#squid-usage-bars {
+  display: inline-flex;
+  align-items: end;
+  gap: 1px;
+  height: 14px;
+}
+#squid-usage-bars span {
+  width: 2px;
+  background: currentColor;
+}
+#squid-usage-details {
+  position: absolute;
+  top: 100%;
+  right: 8px;
+  z-index: 20;
+  width: max-content;
+  max-width: calc(100vw - 16px);
+  padding: 12px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--bg);
+  font-size: 12px;
+}
+#squid-usage-details ul {
+  margin: 8px 0 0;
+  padding: 0;
+  list-style: none;
+}
+#right-rail.quota-chat-hidden #squid-usage-display,
+#right-rail.quota-chat-hidden #squid-usage-details {
+  display: none;
+}
+
 #static-quota-display {
   display: flex;
   align-items: center;

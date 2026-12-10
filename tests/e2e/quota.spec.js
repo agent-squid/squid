@@ -1108,7 +1108,6 @@ test('Antigravity refresh uses the selected provider and waits for fresh quota',
   await page.evaluate(() => {
     _providerMetadata['custom-agy'] = { label: 'Custom AGY', gauge: { type: 'antigravity' } };
     resolveActiveQuotaBackend = async () => 'custom-agy';
-    setVisibleQuotaBackend('custom-agy');
   });
   let requests = 0;
   await page.route('**/quota/provider/custom-agy', async route => {
@@ -1117,8 +1116,18 @@ test('Antigravity refresh uses the selected provider and waits for fresh quota',
     await new Promise(resolve => setTimeout(resolve, 150));
     await route.fulfill({ json: { status: 'ok', raw: used, used_percent: used, title: 'Live AGY' } });
   });
+  await page.evaluate(() => updateActiveQuotaGauge());
+  await expect(page.locator('#antigravity-pct')).toHaveText('10');
+  await page.evaluate(async () => {
+    resolveActiveQuotaBackend = async () => 'anthropic';
+    await updateActiveQuotaGauge();
+    resolveActiveQuotaBackend = async () => 'custom-agy';
+    await updateActiveQuotaGauge();
+  });
+  await expect(page.locator('#antigravity-pct')).toHaveText('10');
+  expect(requests).toBe(1);
   await page.locator('#antigravity-quota-display').click();
-  await expect(page.locator('#antigravity-pct')).toHaveText(/[1-9]0/);
+  await expect(page.locator('#antigravity-pct')).toHaveText('20');
   await expect(page.locator('#antigravity-quota-display')).toHaveAttribute('title', 'Live AGY');
   const results = await page.evaluate(async () => {
     const first = fetchQuotaForBackend('custom-agy', true);
@@ -1382,4 +1391,31 @@ test('inactive Codex providers cannot repaint the visible quota gauge', async ({
 
   await page.evaluate(() => setVisibleQuotaBackend('openai_pers'));
   await expect(sevenDay).toHaveText('—');
+});
+
+test('Squid usage gauge shows daily tokens for the selected provider', async ({ page }) => {
+  await mockShell(page);
+  await page.route('**/quota/provider/work?*', route => route.fulfill({
+    json: {
+      status: 'ok',
+      daily: Array.from({ length: 7 }, (_, index) => ({
+        date: `2026-12-0${index + 1}`, input_tokens: index * 10, output_tokens: index,
+      })),
+    },
+  }));
+  await page.goto('/');
+  await page.evaluate(async () => {
+    await bootBannerSettled;
+    _providerMetadata.work = { label: 'Work', gauge: { type: 'squid' } };
+    resolveActiveQuotaBackend = async () => 'work';
+    await updateActiveQuotaGauge();
+  });
+  await expect(page.locator('#squid-usage-label')).toHaveText('231 tokens · 7d');
+  await expect(page.locator('#squid-usage-bars span')).toHaveCount(7);
+  expect(await page.evaluate(() => renderQuotaStatus())).not.toContain('>Work<');
+  await page.locator('#squid-usage-display').click();
+  await expect(page.locator('#squid-usage-details')).toContainText('66 tokens (60 in, 6 out)');
+  await expect(page.getByText('Only runs through Squid count here. Usage outside Squid is excluded.')).toBeVisible();
+  await page.locator('#squid-usage-display').press('Escape');
+  await expect(page.locator('#squid-usage-details')).toBeHidden();
 });

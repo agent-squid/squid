@@ -23,7 +23,7 @@ from .config import OLLAMA_PATH, TEST_HARNESS_ENABLED, _cfg
 # secret to check for, and it's what agent/topic_queue.py keys its
 # provider-scoped serial-queueing behavior off of.
 SUPPORTED_AUTH_TYPES = frozenset({"api_key", "subscription", "none"})
-SUPPORTED_GAUGES = frozenset({"claude", "codex", "cursor", "antigravity", "deepseek", "kimi", "static", "none"})
+SUPPORTED_GAUGES = frozenset({"claude", "codex", "cursor", "antigravity", "deepseek", "kimi", "static", "squid", "none"})
 _ID_RE = re.compile(r"^[a-z][a-z0-9_-]*$")
 _COLOR_RE = re.compile(r"^#[0-9A-Fa-f]{6}$")
 _ENV_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")

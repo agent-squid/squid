@@ -161,7 +161,7 @@ providers:
     label: Google
     color: "#4285F4"
     auth: {type: subscription}
-    gauge: antigravity
+    gauge: squid  # Seven days of tokens recorded by Squid. Works with any provider.
     supported_apis: [/native/antigravity]
 
   # Optional second AGY login. Choose this provider on an Antigravity agent

@@ -5222,3 +5222,26 @@ test('broadcast code-root lookups overlap while setup forms stay in route order'
   await second.getByRole('button', { name: 'Cancel' }).click();
   await expect(page.locator('#input')).toHaveValue('Review these');
 });
+
+test('the original loop prompt keeps its pass count in live chat and history', async ({ page }) => {
+  await mockBackend(page);
+  const chat = holdChat(page);
+  await page.goto('/');
+  await sendMsg(page, '#squid@claude*3 review this');
+  await chat.intercepted;
+  const original = page.locator('.msg.user .topic-tag');
+  await expect(original).toContainText('#squid@claude*3');
+  await chat.fulfill(sse(META, { data: 'Reviewed.' }, STATS, DONE));
+  await expect(page.getByText('Reviewed.', { exact: true })).toBeVisible();
+  await expect(original).toContainText('#squid@claude*3');
+
+  await page.route('**/history**', route => route.fulfill({ json: {
+    items: [{
+      id: 1, topic: 'squid', agent: 'claude', prompt: 'review this', content: 'Reviewed.',
+      status: 'done', timestamp: '2026-12-10T12:00:00Z', loop_passes: 3,
+    }],
+    has_more: false,
+  } }));
+  await page.reload();
+  await expect(page.locator('.history-item .response-header-text .topic-tag')).toContainText('#squid@claude*3');
+});

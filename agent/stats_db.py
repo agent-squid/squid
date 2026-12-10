@@ -2625,6 +2625,14 @@ def mark_orphaned_pending(before_created_at: Optional[str] = None) -> int:
         return count
 
 
+# Only the originating prompt carries the requested pass count. Continuation
+# passes have their own rows and must not look like new loops in history.
+_PROMPT_LOOP_PASSES = """(
+    SELECT c.loop_passes FROM continuations c
+    WHERE c.parent_id = m.id AND c.origin_parent_id = m.id AND c.loop_passes > 0
+) AS loop_passes"""
+
+
 def get_message(msg_id: int) -> Optional[dict]:
     with _connection() as conn:
         row = conn.execute(
@@ -2636,6 +2644,7 @@ def get_message(msg_id: int) -> Optional[dict]:
                       m.quota_delta, m.quota_before AS msg_quota_before, m.quota_after AS msg_quota_after,
                       u.content AS prompt, u.context AS prompt_context, u.source AS prompt_source, u.lookback AS prompt_lookback,
                       m.session_turn_index AS session_turn_count,
+                      {_PROMPT_LOOP_PASSES},
                       re.payload AS stats_payload,
                       {_marked_bad_expr("m")} AS marked_bad,
                       EXISTS (
@@ -2706,6 +2715,7 @@ def get_messages_flat(topic: Optional[str] = None, agent: Optional[str] = None,
                        m.quota_delta, m.quota_before AS msg_quota_before, m.quota_after AS msg_quota_after,
                        u.content AS prompt, u.context AS prompt_context, u.source AS prompt_source, u.lookback AS prompt_lookback,
                        m.session_turn_index AS session_turn_count,
+                       {_PROMPT_LOOP_PASSES},
                        re.payload AS stats_payload,
                        {_marked_bad_expr("m")} AS marked_bad
                 FROM chat_messages m
@@ -2780,6 +2790,7 @@ def _history_rows(conn: sqlite3.Connection, where: str, params: list,
                    m.quota_delta, m.quota_before AS msg_quota_before, m.quota_after AS msg_quota_after,
                    u.content AS prompt, u.context AS prompt_context, u.source AS prompt_source, u.lookback AS prompt_lookback,
                    m.session_turn_index AS session_turn_count,
+                   {_PROMPT_LOOP_PASSES},
                    re.payload AS stats_payload,
                    {_marked_bad_expr("m")} AS marked_bad
             FROM chat_messages m
@@ -2961,6 +2972,7 @@ def get_history_items_by_ids(ids: list[int], bookmarked: bool = False, marked_ba
                        m.quota_delta, m.quota_before AS msg_quota_before, m.quota_after AS msg_quota_after,
                        u.content AS prompt, u.context AS prompt_context, u.source AS prompt_source, u.lookback AS prompt_lookback,
                        m.session_turn_index AS session_turn_count,
+                       {_PROMPT_LOOP_PASSES},
                        re.payload AS stats_payload,
                        {_marked_bad_expr("m")} AS marked_bad
                 FROM chat_messages m
@@ -3037,6 +3049,7 @@ def search_messages(q: str, topic: Optional[str] = None, agent: Optional[str] = 
                        m.quota_delta, m.quota_before AS msg_quota_before, m.quota_after AS msg_quota_after,
                        u.content AS prompt, u.context AS prompt_context, u.source AS prompt_source, u.lookback AS prompt_lookback,
                        m.session_turn_index AS session_turn_count,
+                       {_PROMPT_LOOP_PASSES},
                        re.payload AS stats_payload,
                        {_marked_bad_expr("m")} AS marked_bad
                 FROM chat_messages m
@@ -3108,6 +3121,7 @@ def search_prompts(q: str, topic: Optional[str] = None, agent: Optional[str] = N
                        m.quota_delta, m.quota_before AS msg_quota_before, m.quota_after AS msg_quota_after,
                        u.content AS prompt, u.context AS prompt_context, u.source AS prompt_source, u.lookback AS prompt_lookback,
                        m.session_turn_index AS session_turn_count,
+                       {_PROMPT_LOOP_PASSES},
                        re.payload AS stats_payload,
                        {_marked_bad_expr("m")} AS marked_bad
                 FROM chat_messages m
@@ -3980,6 +3994,7 @@ def get_aggregated_stats(
     chart_series: Optional[list[dict]] = None,
     anchor: Optional[str] = None,
     flow: str = "all",
+    provider: str = "",
 ) -> list:
     # Shift UTC timestamps to local time before bucketing so day boundaries
     # reflect the user's clock, not UTC midnight.
@@ -4018,6 +4033,11 @@ def get_aggregated_stats(
     elif adhoc == "adhoc":
         cm_clauses.append("COALESCE(cm.adhoc, 0) = 1")
     _append_stats_flow_filter(cm_clauses, flow)
+    if provider:
+        cm_clauses.append(
+            "CASE WHEN json_valid(re.payload) THEN json_extract(re.payload, '$.provider') END = ?"
+        )
+        cm_params.append(provider)
     cm_where = " AND ".join(cm_clauses)
 
     count_clauses: list[str] = ["cm.role = 'assistant'", "cm.status IN ('done', 'error', 'cancelled')"]
@@ -4034,6 +4054,8 @@ def get_aggregated_stats(
     elif adhoc == "adhoc":
         count_clauses.append("COALESCE(cm.adhoc, 0) = 1")
     _append_stats_flow_filter(count_clauses, flow)
+    if provider:
+        count_clauses.append("1 = 0")  # Turns without stats have no recorded provider.
     count_where = " AND ".join(count_clauses)
 
     ss_clauses: list[str] = ["ss.created_at IS NOT NULL"]
@@ -4051,6 +4073,9 @@ def get_aggregated_stats(
     elif adhoc == "adhoc":
         ss_clauses.append("COALESCE(ss.adhoc, 0) = 1")
     _append_legacy_stats_flow_filter(ss_clauses, flow)
+    if provider:
+        ss_clauses.append("ss.provider = ?")
+        ss_params.append(provider)
     ss_where = " AND ".join(ss_clauses)
 
     try:
