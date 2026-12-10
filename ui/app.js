@@ -10324,13 +10324,15 @@ async function cancelRealtimeMessage(msgId, topic = 'default', agent = null, sou
 let renderedHistoryCheckBusy = false;
 let renderedHistoryCheckAgain = false;
 let renderedHistoryCheckFailed = false;
-async function reconcileRenderedHistory() {
+async function reconcileRenderedHistory({ retry = true } = {}) {
   if (renderedHistoryCheckBusy) { renderedHistoryCheckAgain = true; return; }
   if (document.hidden || currentView !== 'chat' || searchActive) return;
   const rows = [...messages.querySelectorAll(':scope > .assistant.history-item[data-msg-id]:not(.msg-thinking), :scope > .prompt-only-history-item[data-msg-id]')];
   if (!rows.length || !realtimeV1?.isActive()) return;
   renderedHistoryCheckBusy = true;
   const generation = historyGeneration;
+  const socketGeneration = realtimeV1.generation();
+  let retryAfterFailure = false;
   try {
     const batches = [];
     for (let offset = 0; offset < rows.length; offset += 100) batches.push(rows.slice(offset, offset + 100));
@@ -10394,15 +10396,24 @@ async function reconcileRenderedHistory() {
     }
   } catch {
     if (generation !== historyGeneration || searchActive || currentView !== 'chat' || document.hidden) return;
+    if (socketGeneration !== realtimeV1.generation() || !realtimeV1.isActive()) return;
+    if (retry && !renderedHistoryCheckFailed) {
+      // Give a transient failure time to clear before asking the reader to act.
+      await new Promise(resolve => setTimeout(resolve, 1000));
+      if (generation === historyGeneration && socketGeneration === realtimeV1.generation()) {
+        retryAfterFailure = true;
+      }
+      return;
+    }
     // Leave loaded content intact and provide an explicit recovery action.
     renderedHistoryCheckFailed = true;
     connectionLatest.hidden = false;
     connectionMessage('waiting', 'History recovery unavailable · jump to latest to refresh');
   } finally {
     renderedHistoryCheckBusy = false;
-    if (renderedHistoryCheckAgain) {
+    if (retryAfterFailure || renderedHistoryCheckAgain) {
       renderedHistoryCheckAgain = false;
-      void reconcileRenderedHistory();
+      void reconcileRenderedHistory({ retry: !retryAfterFailure });
     }
   }
 }
