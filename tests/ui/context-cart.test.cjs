@@ -505,7 +505,7 @@ test('late success consumes the override and shows reported context even after c
   const helperStart = source.indexOf('  let reportedContextIds;');
   const helperEnd = source.indexOf('  function markSessionContextDelivered(', helperStart);
   const callbackStart = source.indexOf('        const startChat = () => realtimeV1.start(');
-  const callbackEnd = source.indexOf('        let result = await startChat();', callbackStart);
+  const callbackEnd = source.indexOf('        let result = await awaitChatStart();', callbackStart);
   assert.ok(helperStart >= 0 && helperEnd > helperStart && callbackStart >= 0 && callbackEnd > callbackStart);
   const liveCtxSpan = { dataset: {} };
   let consumed = 0;
@@ -543,7 +543,7 @@ test('a late acknowledgment restores attachment tracking after local timeout cle
   const trackingStart = source.indexOf('  let settleAttachments = null;');
   const trackingEnd = source.indexOf('  function attachMsgId(', trackingStart);
   const callbackStart = source.indexOf('        const startChat = () => realtimeV1.start(');
-  const callbackEnd = source.indexOf('        let result = await startChat();', callbackStart);
+  const callbackEnd = source.indexOf('        let result = await awaitChatStart();', callbackStart);
   vm.runInContext(source.slice(trackingStart, trackingEnd) + source.slice(callbackStart, callbackEnd)
     + 'trackCartAttachments(); startChat();', cart);
   await vm.runInContext('finalizeQuotaTracking()', cart);

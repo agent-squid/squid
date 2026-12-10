@@ -256,8 +256,6 @@ def sequence_outcome(conn, parent_id):
         return 'failed', 'descendant_failed'
     if any(r['state'] in {'waiting', 'eligible'} for r in rows):
         return 'pending', 'descendants_pending'
-    # A successful final row must exhaust the declared plan. Missing an
-    # advance after a crash cannot manufacture completion evidence.
     # Wall clocks can move backwards or give several records the same time.
     # Only the saved parent/child links establish the order of execution.
     by_parent = {r['parent_id']: r for r in rows}
@@ -266,12 +264,17 @@ def sequence_outcome(conn, parent_id):
         visited.add(cursor)
         final = by_parent[cursor]
         cursor = final['child_id']
-    if (final and len(visited) == len(rows) and final['state'] == 'successful'
-            and final['reason'] in ('loop_complete', 'loop_limit_reached', 'sequence_stopped')):
-        return 'succeeded', final['reason']
     if (len(visited) != len(rows) or cursor in visited or final is None
-            or final['child_id'] is None or final['state'] != 'successful'
-            or json.loads(final['remaining_json'])):
+            or final['state'] != 'successful'):
+        return 'ambiguous', 'descendant_completion_unverified'
+    if final['reason'] in ('loop_complete', 'loop_limit_reached') and final['loop_passes']:
+        return 'succeeded', final['reason']
+    if final['child_id'] is None:
+        return 'ambiguous', 'descendant_completion_unverified'
+    if final['reason'] == 'sequence_stopped':
+        return 'succeeded', final['reason']
+    # A missing advance after a crash cannot manufacture completion evidence.
+    if json.loads(final['remaining_json']):
         return 'ambiguous', 'descendant_completion_unverified'
     return 'succeeded', 'descendants_done'
 

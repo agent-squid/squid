@@ -2455,6 +2455,7 @@ def test_flow_status_keeps_sequence_origin_and_progress(setup, monkeypatch, sche
     ([{}], True),
     ([{'continue': True}], True),
     ([], False),
+    ([{}], False),
 ])
 def test_ordered_sequence_continue_false(setup, prior_results, synced):
     origin, token = setup
@@ -2483,6 +2484,46 @@ def test_ordered_sequence_continue_false(setup, prior_results, synced):
         outcome = ('succeeded', 'sequence_stopped') if synced else ('failed', 'descendant_failed')
         assert store.sequence_outcome(conn, origin) == outcome
         assert not store.inspect_result(conn, child)
+
+
+def test_ordered_sequence_recovers_early_stop_gate(setup):
+    origin, token = setup
+    store.create(token, SEQUENCE)
+    row, child, child_token = _start_step(origin, token)
+    store.result(child_token, {'success': True, 'continue': False})
+    db.update_assistant_message(child, 'Checked', None, 'done')
+    with db._connection() as conn:
+        conn.execute('INSERT INTO turn_completion_gates VALUES(?,1,?)',
+                     (child, 'sequence_stopped'))
+
+    store.recover()
+    assert store.claim(set()) is None
+    with db._connection() as conn:
+        assert store.sequence_outcome(conn, origin) == ('succeeded', 'sequence_stopped')
+        assert not store.inspect_result(conn, child)
+        assert conn.execute('SELECT state FROM continuations WHERE id=?',
+                            (row['id'],)).fetchone()['state'] == 'successful'
+
+
+def test_early_stop_requires_valid_sequence_links(setup):
+    origin, token = setup
+    store.create(token, dict(request_key='check', steps=[
+        dict(mode='isolated', prompt='Check'),
+        dict(mode='isolated', prompt='Check again'),
+    ]))
+    row, child, child_token = _start_step(origin, token)
+    store.result(child_token, {'success': True, 'continue': False})
+    db.update_assistant_message(child, 'Checked', None, 'done')
+    store.complete(child, True, 'completed_and_synced')
+
+    with db._connection() as conn:
+        assert store.sequence_outcome(conn, origin) == ('succeeded', 'sequence_stopped')
+        for invalid_child in (None, origin):
+            conn.execute('UPDATE continuations SET child_id=? WHERE id=?',
+                         (invalid_child, row['id']))
+            assert store.sequence_outcome(conn, origin) == (
+                'ambiguous', 'descendant_completion_unverified',
+            )
 
 
 def test_migration_preserves_pending_loop_stop(setup):

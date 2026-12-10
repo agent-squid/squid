@@ -7455,6 +7455,19 @@ async function sendMessage(text, opts = {}) {
     const transportMode = await realtimeTransportMode;
     if (transportMode !== 'sse' && realtimeV1) {
       try {
+        const awaitChatStart = async () => {
+          const notice = document.createElement('span');
+          notice.textContent = 'Waiting for Squid to confirm the turn…';
+          const noticeTimer = setTimeout(() => {
+            if (!msgId && !thinkingFrozen) thinkingContent.appendChild(notice);
+          }, 5000);
+          try {
+            return await startChat();
+          } finally {
+            clearTimeout(noticeTimer);
+            notice.remove();
+          }
+        };
         const startChat = () => realtimeV1.start(chatPayload, lateResult => {
           // The chat.start command timed out client-side (see the
           // "everSent" branch of rejectCommand) but actually reached the
@@ -7475,8 +7488,8 @@ async function sendMessage(text, opts = {}) {
             startStatusFallback(msgId);
           }
         });
-        let result = await startChat();
-        if (!result.ok && await approveProvider(result)) result = await startChat();
+        let result = await awaitChatStart();
+        if (!result.ok && await approveProvider(result)) result = await awaitChatStart();
         if (!result.ok) {
           if (result.msg_id) attachMsgId(result.msg_id);
           if (result.status === 409 && Array.isArray(result.worktrees) && result.worktrees.length) {
@@ -9825,11 +9838,18 @@ const realtimeV1 = (() => {
   const watches = new Map();
   const commands = new Map();
   const commandTimeoutMs = 5000;
-  // Server-side chat preparation includes isolated worktree setup and can
-  // legitimately outlast the ordinary command acknowledgement timeout by
-  // minutes. Keep the idempotent request correlation long enough to receive
-  // that authoritative result while still bounding abandoned entries.
+  // Isolated worktree preparation can take minutes before chat.start replies.
+  const chatStartTimeoutMs = 5 * 60 * 1000;
   const lateResultGraceMs = 5 * 60 * 1000;
+
+  const transmitCommand = (command) => {
+    if (!command.everSent && command.frame.type === 'chat.start') {
+      command.armTimeout(chatStartTimeoutMs);
+    }
+    command.sent = true;
+    command.everSent = true;
+    socket.send(JSON.stringify(command.frame));
+  };
 
   const rejectCommand = (requestId, message, authoritative = false, timedOut = false) => {
     const command = commands.get(requestId);
@@ -9968,11 +9988,7 @@ const realtimeV1 = (() => {
         void reconcileRenderedHistory();
         for (const watch of watches.values()) watch.onAvailable?.();
         for (const command of commands.values()) {
-          if (!command.sent) {
-            command.sent = true;
-            command.everSent = true;
-            socket.send(JSON.stringify(command.frame));
-          }
+          if (!command.sent) transmitCommand(command);
         }
       }
       else if (frame.type === 'history.chunk') {
@@ -10091,7 +10107,7 @@ const realtimeV1 = (() => {
         reject,
         timeout: null,
       };
-      command.armTimeout = () => {
+      command.armTimeout = (timeoutMs = commandTimeoutMs) => {
         clearTimeout(command.timeout);
         command.timeout = setTimeout(() => {
           rejectCommand(
@@ -10100,7 +10116,7 @@ const realtimeV1 = (() => {
             command.everSent,
             command.everSent,
           );
-        }, commandTimeoutMs);
+        }, timeoutMs);
       };
       command.armTimeout();
       commands.set(requestId, command);
@@ -10109,10 +10125,7 @@ const realtimeV1 = (() => {
     connect();
     if (socket?.readyState === WebSocket.OPEN) {
       if (reuseSubscription && subscribed) {
-        const command = commands.get(requestId);
-        command.sent = true;
-        command.everSent = true;
-        socket.send(JSON.stringify(command.frame));
+        transmitCommand(commands.get(requestId));
       } else subscribe(freshScope);
     }
     return promise;
