@@ -4017,6 +4017,7 @@ def get_aggregated_stats(
     agents = _stats_filter_values(agent)
     topics = _stats_filter_values(topic)
     statuses = _stats_status_values(status)
+    providers = _stats_filter_values(provider)
 
     cm_clauses: list[str] = ["cm.role = 'assistant'", "cm.status IN ('done', 'error', 'cancelled')"]
     cm_params: list = []
@@ -4033,11 +4034,11 @@ def get_aggregated_stats(
     elif adhoc == "adhoc":
         cm_clauses.append("COALESCE(cm.adhoc, 0) = 1")
     _append_stats_flow_filter(cm_clauses, flow)
-    if provider:
-        cm_clauses.append(
-            "CASE WHEN json_valid(re.payload) THEN json_extract(re.payload, '$.provider') END = ?"
-        )
-        cm_params.append(provider)
+    _append_stats_in_filter(
+        cm_clauses, cm_params,
+        "CASE WHEN json_valid(re.payload) THEN json_extract(re.payload, '$.provider') END",
+        providers,
+    )
     cm_where = " AND ".join(cm_clauses)
 
     count_clauses: list[str] = ["cm.role = 'assistant'", "cm.status IN ('done', 'error', 'cancelled')"]
@@ -4054,7 +4055,7 @@ def get_aggregated_stats(
     elif adhoc == "adhoc":
         count_clauses.append("COALESCE(cm.adhoc, 0) = 1")
     _append_stats_flow_filter(count_clauses, flow)
-    if provider:
+    if providers:
         count_clauses.append("1 = 0")  # Turns without stats have no recorded provider.
     count_where = " AND ".join(count_clauses)
 
@@ -4073,9 +4074,7 @@ def get_aggregated_stats(
     elif adhoc == "adhoc":
         ss_clauses.append("COALESCE(ss.adhoc, 0) = 1")
     _append_legacy_stats_flow_filter(ss_clauses, flow)
-    if provider:
-        ss_clauses.append("ss.provider = ?")
-        ss_params.append(provider)
+    _append_stats_in_filter(ss_clauses, ss_params, "ss.provider", providers)
     ss_where = " AND ".join(ss_clauses)
 
     try:
@@ -4169,6 +4168,7 @@ def get_aggregated_stats(
 def get_stats_by_turn(
     days: int = 30, hours: int = 0, agent: str = "", topic: str = "", adhoc: str = "all",
     status: str = "", limit: int = 2000, anchor: Optional[str] = None, flow: str = "all",
+    provider: str = "",
 ) -> list:
     # One row per completed turn, sourced from run_events rather than session_stats:
     # session_stats is keyed by session_id and gets overwritten on every resumed
@@ -4179,6 +4179,7 @@ def get_stats_by_turn(
     agents = _stats_filter_values(agent)
     topics = _stats_filter_values(topic)
     statuses = _stats_status_values(status)
+    providers = _stats_filter_values(provider)
 
     turn_time_expr = "COALESCE(re.created_at, cm.completed_at, cm.created_at)"
     clauses: list[str] = ["cm.role = 'assistant'", "cm.status IN ('done', 'error', 'cancelled')"]
@@ -4195,6 +4196,11 @@ def get_stats_by_turn(
     elif adhoc == "adhoc":
         clauses.append("COALESCE(cm.adhoc, 0) = 1")
     _append_stats_flow_filter(clauses, flow)
+    _append_stats_in_filter(
+        clauses, params,
+        "CASE WHEN json_valid(re.payload) THEN json_extract(re.payload, '$.provider') END",
+        providers,
+    )
     where = " AND ".join(clauses)
 
     try:
@@ -4408,6 +4414,7 @@ def get_stats_by_breakdown(
     chart_series: Optional[list[dict]] = None,
     anchor: Optional[str] = None,
     flow: str = "all",
+    provider: str = "",
 ) -> list:
     tz_shift = f"{-tz_offset_minutes} minutes"
     re_bucket = _stats_bucket_expr("re.created_at", period, tz_shift)
@@ -4429,6 +4436,7 @@ def get_stats_by_breakdown(
     agents = _stats_filter_values(agent)
     topics = _stats_filter_values(topic)
     statuses = _stats_status_values(status)
+    providers = _stats_filter_values(provider)
 
     cm_clauses: list[str] = ["cm.role = 'assistant'", "cm.status IN ('done', 'error', 'cancelled')", "cm.created_at IS NOT NULL"]
     cm_params: list = []
@@ -4462,6 +4470,12 @@ def get_stats_by_breakdown(
         ss_clauses.append("COALESCE(ss.adhoc, 0) = 1")
     _append_legacy_stats_flow_filter(ss_clauses, flow)
 
+    _append_stats_in_filter(
+        cm_clauses, cm_params,
+        "CASE WHEN json_valid(re.payload) THEN json_extract(re.payload, '$.provider') END",
+        providers,
+    )
+    _append_stats_in_filter(ss_clauses, ss_params, "ss.provider", providers)
     cm_where = " AND ".join(cm_clauses)
 
     count_clauses: list[str] = ["cm.role = 'assistant'", "cm.status IN ('done', 'error', 'cancelled')", "cm.created_at IS NOT NULL"]
@@ -4478,6 +4492,8 @@ def get_stats_by_breakdown(
     elif adhoc == "adhoc":
         count_clauses.append("COALESCE(cm.adhoc, 0) = 1")
     _append_stats_flow_filter(count_clauses, flow)
+    if providers:
+        count_clauses.append("1 = 0")  # Turns without stats have no recorded provider.
     count_where = " AND ".join(count_clauses)
     ss_where = " AND ".join(ss_clauses)
 
@@ -4676,9 +4692,10 @@ def delete_stats_filter_preset(preset_id: int) -> bool:
 
 def get_stats_by_agent(
     days: int = 30, agent: str = "", topic: str = "", adhoc: str = "all",
-    anchor: Optional[str] = None, flow: str = "all",
+    anchor: Optional[str] = None, flow: str = "all", provider: str = "",
 ) -> list:
     cutoff = _stats_cutoff(days, anchor=anchor)
+    providers = _stats_filter_values(provider)
     agents = _stats_filter_values(agent)
     topics = _stats_filter_values(topic)
 
@@ -4710,6 +4727,15 @@ def get_stats_by_agent(
     elif adhoc == "adhoc":
         ss_clauses.append("COALESCE(ss.adhoc, 0) = 1")
     _append_legacy_stats_flow_filter(ss_clauses, flow)
+    count_where = " AND ".join(cm_clauses).replace(
+        "re.created_at", "COALESCE(cm.completed_at, cm.created_at)"
+    )
+    _append_stats_in_filter(
+        cm_clauses, cm_params,
+        "CASE WHEN json_valid(re.payload) THEN json_extract(re.payload, '$.provider') END",
+        providers,
+    )
+    _append_stats_in_filter(ss_clauses, ss_params, "ss.provider", providers)
     cm_where = " AND ".join(cm_clauses)
     ss_where = " AND ".join(ss_clauses)
 
@@ -4739,12 +4765,12 @@ def get_stats_by_agent(
                       )""",
                 ss_params,
             ).fetchall()
-            count_rows = conn.execute(
+            count_rows = [] if providers else conn.execute(
                 f"""SELECT COALESCE(cm.agent, 'unknown') AS agent,
                           cm.id AS msg_id, COALESCE(cm.adhoc, 0) AS adhoc, cm.status,
                           {_marked_bad_expr("cm")} AS marked_bad
                     FROM chat_messages cm
-                    WHERE {cm_where}
+                    WHERE {count_where}
                       AND NOT EXISTS (
                         SELECT 1 FROM run_events re
                         WHERE re.msg_id = cm.id AND re.event_type = 'stats'
@@ -4794,9 +4820,10 @@ def get_stats_by_agent(
 
 def get_stats_by_topic(
     days: int = 30, agent: str = "", topic: str = "", adhoc: str = "all",
-    anchor: Optional[str] = None, flow: str = "all",
+    anchor: Optional[str] = None, flow: str = "all", provider: str = "",
 ) -> list:
     cutoff = _stats_cutoff(days, anchor=anchor)
+    providers = _stats_filter_values(provider)
     agents = _stats_filter_values(agent)
     topics = _stats_filter_values(topic)
 
@@ -4828,6 +4855,15 @@ def get_stats_by_topic(
     elif adhoc == "adhoc":
         ss_clauses.append("COALESCE(ss.adhoc, 0) = 1")
     _append_legacy_stats_flow_filter(ss_clauses, flow)
+    count_where = " AND ".join(cm_clauses).replace(
+        "re.created_at", "COALESCE(cm.completed_at, cm.created_at)"
+    )
+    _append_stats_in_filter(
+        cm_clauses, cm_params,
+        "CASE WHEN json_valid(re.payload) THEN json_extract(re.payload, '$.provider') END",
+        providers,
+    )
+    _append_stats_in_filter(ss_clauses, ss_params, "ss.provider", providers)
     cm_where = " AND ".join(cm_clauses)
     ss_where = " AND ".join(ss_clauses)
 
@@ -4857,12 +4893,12 @@ def get_stats_by_topic(
                       )""",
                 ss_params,
             ).fetchall()
-            count_rows = conn.execute(
+            count_rows = [] if providers else conn.execute(
                 f"""SELECT COALESCE(cm.topic, 'unknown') AS topic,
                           cm.id AS msg_id, COALESCE(cm.adhoc, 0) AS adhoc, cm.status,
                           {_marked_bad_expr("cm")} AS marked_bad
                     FROM chat_messages cm
-                    WHERE {cm_where}
+                    WHERE {count_where}
                       AND NOT EXISTS (
                         SELECT 1 FROM run_events re
                         WHERE re.msg_id = cm.id AND re.event_type = 'stats'

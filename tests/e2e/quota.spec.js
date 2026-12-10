@@ -1399,23 +1399,67 @@ test('Squid usage gauge shows daily tokens for the selected provider', async ({ 
     json: {
       status: 'ok',
       daily: Array.from({ length: 7 }, (_, index) => ({
-        date: `2026-12-0${index + 1}`, input_tokens: index * 10, output_tokens: index,
+        date: `2026-12-0${index + 1}`, input_tokens: index === 0 ? 1_500 : index * 10, output_tokens: index,
       })),
     },
   }));
+  let releasePresets;
+  const pendingPresets = new Promise(resolve => { releasePresets = resolve; });
+  await page.route('**/stats/filter-presets', async route => {
+    await pendingPresets;
+    await route.fulfill({
+      json: [{ id: 41, name: 'Saved default', is_default: true, state: { time: { period: 'hourly', days: 1 } } }],
+    });
+  });
+  await page.route('**/stats/filters', route => route.fulfill({ json: { agents: [], topics: [] } }));
+  await page.route('**/stats?*', route => route.fulfill({ json: [] }));
   await page.goto('/');
   await page.evaluate(async () => {
     await bootBannerSettled;
-    _providerMetadata.work = { label: 'Work', gauge: { type: 'squid' } };
+    _providerMetadata.work = { label: 'Work', color: '#336699', gauge: { type: 'squid' } };
     resolveActiveQuotaBackend = async () => 'work';
     await updateActiveQuotaGauge();
   });
-  await expect(page.locator('#squid-usage-label')).toHaveText('231 tokens · 7d');
-  await expect(page.locator('#squid-usage-bars span')).toHaveCount(7);
+  await expect(page.locator('#squid-usage-label')).toHaveText('2K · 7d');
+  const bars = page.locator('#squid-usage-bars span');
+  await expect(bars).toHaveCount(7);
+  await expect(bars.first()).toHaveCSS('background-color', 'rgb(51, 102, 153)');
   expect(await page.evaluate(() => renderQuotaStatus())).not.toContain('>Work<');
   await page.locator('#squid-usage-display').click();
-  await expect(page.locator('#squid-usage-details')).toContainText('66 tokens (60 in, 6 out)');
-  await expect(page.getByText('Only runs through Squid count here. Usage outside Squid is excluded.')).toBeVisible();
+  await expect(page.locator('#squid-usage-details')).toContainText('1,731 tokens');
+  await expect(page.getByText('Only Squid runs using this provider setup count here. Each setup has its own total, even when setups use the same vendor.')).toBeVisible();
   await page.locator('#squid-usage-display').press('Escape');
   await expect(page.locator('#squid-usage-details')).toBeHidden();
+  const presetsRequest = page.waitForRequest(req => new URL(req.url()).pathname === '/stats/filter-presets');
+  await page.locator('.nav-tab[data-view="stats"]').click();
+  await presetsRequest;
+  await page.locator('.nav-tab[data-view="chat"]').click();
+  await page.locator('#squid-usage-display').click();
+  const request = page.waitForRequest(req => new URL(req.url()).pathname === '/stats');
+  await page.getByRole('button', { name: 'View provider token stats' }).click();
+  const query = new URL((await request).url()).searchParams;
+  expect(query.get('provider')).toBe('work');
+  expect(query.get('period')).toBe('daily');
+  expect(query.get('days')).toBe('7');
+  expect(query.get('chart_metrics')).toBe('tokens_total');
+  releasePresets();
+  await expect(page.locator('#stats-preset-select option[value="41"]')).toHaveCount(1);
+  await expect(page.locator('#stats-preset-select')).toHaveValue('__overall');
+  const providerFilter = page.locator('#sf-provider-toggle');
+  await expect(providerFilter).toHaveText('Work');
+  await providerFilter.click();
+  await expect(page.getByRole('checkbox', { name: 'Work (work)' })).toBeChecked();
+  const combinedRequest = page.waitForRequest(req => new URL(req.url()).pathname === '/stats');
+  const claude = page.getByRole('checkbox', { name: 'Claude (anthropic)' });
+  await claude.check();
+  expect(new URL((await combinedRequest).url()).searchParams.get('provider')).toBe('anthropic,work');
+  await expect(providerFilter).toHaveText('2 Providers');
+  const singleRequest = page.waitForRequest(req => new URL(req.url()).pathname === '/stats');
+  await claude.uncheck();
+  expect(new URL((await singleRequest).url()).searchParams.get('provider')).toBe('work');
+  await expect(providerFilter).toHaveText('Work');
+  const clearedRequest = page.waitForRequest(req => new URL(req.url()).pathname === '/stats');
+  await page.getByRole('checkbox', { name: 'Work (work)' }).uncheck();
+  expect(new URL((await clearedRequest).url()).searchParams.has('provider')).toBe(false);
+  await expect(providerFilter).toHaveText('All Providers');
 });

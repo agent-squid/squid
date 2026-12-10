@@ -934,7 +934,7 @@ test('plain text file has no preview button', async ({ page }) => {
 test('file editor keeps controls at top, highlights generic suffix files, discards edits, and shows history diffs', async ({ page }) => {
   await mockApp(page);
   await page.route('https://esm.sh/**', route => route.abort());
-  let savedContent = 'server:\n  port: 8000\n';
+  let savedContent = 'server:\r\n  port: 8000\r\n';
   await page.route('**/config/localfile-roots**', r => r.fulfill({
     json: { roots: ['/tmp/work'] },
   }));
@@ -1030,7 +1030,7 @@ test('file editor keeps controls at top, highlights generic suffix files, discar
       EditorView: FakeEditorView,
       EditorState: {
         create: ({ doc, extensions }) => ({
-          doc: makeDoc(doc),
+          doc: makeDoc(doc.replace(/\r\n/g, '\n')),
           extensions,
         }),
       },
@@ -1086,6 +1086,7 @@ test('file editor keeps controls at top, highlights generic suffix files, discar
   })).toEqual(['Discard changes', 'Save', 'Copy path']);
   expect(await page.evaluate(() => window.__yamlRequested())).toBe(true);
 
+  await page.locator('.cm-editor textarea').dispatchEvent('input');
   await expect(page.getByRole('button', { name: 'Save' })).toBeDisabled();
   await page.locator('.cm-editor textarea').fill('server:\n  port: 9000\n');
   await expect(page.getByRole('button', { name: 'Save' })).toBeEnabled();
@@ -1098,6 +1099,11 @@ test('file editor keeps controls at top, highlights generic suffix files, discar
   await expect(page.locator('.fv-edit-toolbar > .fv-edit-tools')).toBeVisible();
   await expect(page.locator('.fv-edit-find-popover')).toBeHidden();
   await page.getByRole('button', { name: 'Discard changes' }).click();
+  const discardDialog = page.locator('#restart-modal');
+  await discardDialog.getByRole('button', { name: 'Keep editing' }).click();
+  await expect(page.getByRole('button', { name: 'Save' })).toBeEnabled();
+  await page.getByRole('button', { name: 'Discard changes' }).click();
+  await discardDialog.getByRole('button', { name: 'Discard changes' }).click();
   await expect(page.locator('#file-modal-body')).toContainText('port: 8000');
 
   await page.getByRole('button', { name: 'Edit history' }).click();
@@ -1115,6 +1121,7 @@ test('file editor keeps controls at top, highlights generic suffix files, discar
   await modal.locator('.cm-editor textarea').fill('Unsaved notes');
   await expect(modal.getByRole('button', { name: 'Show Markdown source' })).toBeHidden();
   await modal.getByRole('button', { name: 'Discard changes' }).click();
+  await discardDialog.getByRole('button', { name: 'Discard changes' }).click();
   await expect(modal.getByRole('button', { name: 'Show Markdown source' })).toBeVisible();
 
   let releaseEditFetch;

@@ -3109,9 +3109,26 @@ def test_aggregated_stats_filters_recorded_provider(tmp_path, monkeypatch):
     stats_db.update_assistant_message(turn, "response", None, "done")
     stats_db.insert_run_event(turn, 0, "stats", "{malformed")
 
-    stats_db.save_stats("legacy", {"input_tokens": 12}, provider="work")
+    stats_db.save_stats("legacy", {"input_tokens": 12}, topic="topic", provider="work")
     rows = stats_db.get_aggregated_stats(
         days=7, provider="work", chart_series=[{"metric": "tokens_in", "agg": "sum"}],
     )
     assert sum(row["chart_tokens_in_sum"] for row in rows) == 52
     assert sum(row["output_tokens"] for row in rows) == 5
+
+    breakdown = stats_db.get_stats_by_breakdown(
+        days=7, provider="work", chart_series=[{"metric": "tokens_total", "agg": "sum"}],
+    )
+    assert sum(row["chart_tokens_total_sum"] for row in breakdown) == 57
+
+    turns = stats_db.get_stats_by_turn(days=7, provider="work")
+    assert [(row["input_tokens"], row["output_tokens"]) for row in turns] == [(40, 5)]
+
+    combined = stats_db.get_aggregated_stats(days=7, provider="work,personal")
+    assert sum(row["output_tokens"] for row in combined) == 10
+
+    for grouped_stats in (stats_db.get_stats_by_agent, stats_db.get_stats_by_topic):
+        grouped = grouped_stats(days=7, provider="work")
+        assert sum(row["input_tokens"] for row in grouped) == 52
+        assert sum(row["output_tokens"] for row in grouped) == 5
+        assert sum(row["output_tokens"] for row in grouped_stats(days=7)) == 10

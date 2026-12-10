@@ -671,8 +671,16 @@ function mobileViewDepthToChat() {
   return _mobileViewHistoryDepth + (inlinePreview ? 1 : 0);
 }
 
+function viewEditorBeingLeft(name) {
+  if (name === currentView || !MOBILE_VIEW_ORDER.includes(name)) return null;
+  if (currentView === 'settings') return configDraft;
+  if (currentView === 'files') return fileDrafts.get(document.querySelector('#view-files > #file-modal-box'));
+  return null;
+}
+
 function navigateView(name, { recordHistory = true } = {}) {
   if (name === currentView) return;
+  if (deferForUnsavedChanges(viewEditorBeingLeft(name), () => navigateView(name, { recordHistory }))) return;
   if (recordHistory && name === 'chat' && isMobileViewport() && _mobileViewHistoryDepth > 0 && history.go) {
     const depth = mobileViewDepthToChat();
     _mobileViewHistorySkip = depth;
@@ -690,6 +698,7 @@ function navigateView(name, { recordHistory = true } = {}) {
 
 function navigateViewFromHistoryAnchor(anchorName, name) {
   if (name === currentView) return;
+  if (deferForUnsavedChanges(viewEditorBeingLeft(name), () => navigateViewFromHistoryAnchor(anchorName, name))) return;
   if (name === 'chat' && isMobileViewport() && _mobileViewHistoryDepth > 0 && history.go) {
     const depth = mobileViewDepthToChat();
     _mobileViewHistorySkip = depth;
@@ -729,13 +738,24 @@ function initMobileViewNavigation() {
     }
     if (e.state?.squidMediaViewer) return;
     const name = e.state?.squidView || 'chat';
+    const fileModal = document.querySelector('#file-modal > #file-modal-box');
+    const draft = fileModal ? fileDrafts.get(fileModal) : viewEditorBeingLeft(name);
+    if (draft?.isDirty()) {
+      // The browser has already moved its history cursor. Restore the editor
+      // entry so the reader can stay here or replay Back after discarding.
+      const state = { squidView: currentView };
+      if (fileModal && isMobileViewport()) state.squidFileViewer = true;
+      history.pushState(state, '', location.href);
+      deferForUnsavedChanges(draft, () => history.back());
+      return;
+    }
     if (_mobileViewHistorySkip > 0) {
       _mobileViewHistorySkip = 0;
     } else {
       if (_fvHandlePopState?.(e)) return;
       _mobileViewHistoryDepth = Math.max(0, _mobileViewHistoryDepth - 1);
     }
-    switchView(name);
+    if (name !== currentView) switchView(name);
   });
 
   const app = document.getElementById('app');
@@ -4694,12 +4714,17 @@ function confirmRestartWithRunningPrompts(rows, {
   confirmResult = true,
   secondaryLabel = null,
   secondaryResult = false,
+  cancelLabel = 'Cancel',
+  discardChanges = false,
 } = {}) {
   return new Promise(resolve => {
     const modal = document.getElementById('restart-modal');
     const list = document.getElementById('restart-modal-processes');
     const confirmBtn = document.getElementById('restart-modal-confirm');
     const secondaryBtn = document.getElementById('restart-modal-secondary');
+    const cancelBtn = document.getElementById('restart-modal-cancel');
+    cancelBtn.textContent = cancelLabel;
+    modal.classList.toggle('discard-changes', discardChanges);
     document.querySelector('#restart-modal .settings-label').textContent = header;
     document.getElementById('restart-modal-title').textContent = title;
     document.getElementById('restart-modal-copy').textContent = copy;
@@ -4728,11 +4753,33 @@ function confirmRestartWithRunningPrompts(rows, {
     }).join('');
     confirmBtn.disabled = false;
     modal.classList.add('open');
-    confirmBtn.focus();
+    (discardChanges ? cancelBtn : confirmBtn).focus();
     modal._resolveRestart = close;
     modal._confirmRestartResult = confirmResult;
     modal._secondaryRestartResult = secondaryResult;
   });
+}
+
+function deferForUnsavedChanges(draft, proceed) {
+  if (!draft?.isDirty()) return false;
+  if (document.getElementById('restart-modal').classList.contains('open')) return true;
+  const previousFocus = document.activeElement;
+  void confirmRestartWithRunningPrompts([], {
+    header: 'Unsaved changes',
+    title: 'Discard changes?',
+    copy: 'Your unsaved changes will be lost.',
+    cancelLabel: 'Keep editing',
+    confirmLabel: 'Discard changes',
+    discardChanges: true,
+  }).then(discard => {
+    if (discard) {
+      draft.discard();
+      proceed();
+    } else {
+      previousFocus?.focus({ preventScroll: true });
+    }
+  });
+  return true;
 }
 
 function closeRestartModal(ok = false) {
@@ -11451,19 +11498,19 @@ function addStats(bubble, stats, timestamp) {
   return el;
 }
 
-function fmtNum(n) {
+function fmtNum(n, whole = false) {
   const value = Number(n) || 0;
   const abs = Math.abs(value);
   if (abs >= 1_000_000) {
     return (value / 1_000_000).toLocaleString(undefined, {
-      minimumFractionDigits: 2,
-      maximumFractionDigits: 2,
+      minimumFractionDigits: whole ? 0 : 2,
+      maximumFractionDigits: whole ? 0 : 2,
     }) + 'M';
   }
   if (abs >= 1000) {
     return (value / 1000).toLocaleString(undefined, {
-      minimumFractionDigits: 1,
-      maximumFractionDigits: 1,
+      minimumFractionDigits: whole ? 0 : 1,
+      maximumFractionDigits: whole ? 0 : 1,
     }) + 'K';
   }
   return Math.round(value).toLocaleString();
@@ -11797,6 +11844,7 @@ function setVisibleQuotaBackend(backend) {
     const displayEl = document.getElementById(cfg.displayId);
     displayEl?.classList.remove('quota-hidden', 'loaded', 'error');
     if (gaugeType === 'squid') {
+      displayEl.style.setProperty('--quota-accent', agentThemeColor(backend));
       renderSquidUsage(quotaStateFor(backend).dailyUsage);
       return;
     }
@@ -12063,7 +12111,7 @@ function renderSquidUsage(days) {
   const label = document.getElementById('squid-usage-label');
   const details = document.getElementById('squid-usage-details');
   const scope = document.createElement('p');
-  scope.textContent = 'Only runs through Squid count here. Usage outside Squid is excluded.';
+  scope.textContent = 'Only Squid runs using this provider setup count here. Each setup has its own total, even when setups use the same vendor.';
   bars.replaceChildren();
   if (!days) {
     button.title = 'Squid usage unavailable';
@@ -12074,7 +12122,7 @@ function renderSquidUsage(days) {
   const totals = days.map(day => day.input_tokens + day.output_tokens);
   const total = totals.reduce((sum, tokens) => sum + tokens, 0);
   const peak = Math.max(1, ...totals);
-  label.textContent = `${fmtNum(total)} tokens · 7d`;
+  label.textContent = `${fmtNum(total, true)} · 7d`;
   button.title = `Squid usage · ${total.toLocaleString()} tokens`;
   for (const tokens of totals) {
     const bar = document.createElement('span');
@@ -12083,13 +12131,21 @@ function renderSquidUsage(days) {
   }
   const heading = document.createElement('strong');
   heading.textContent = button.title;
-  const list = document.createElement('ul');
-  days.forEach((day, index) => {
-    const item = document.createElement('li');
-    item.textContent = `${day.date} · ${totals[index].toLocaleString()} tokens (${day.input_tokens.toLocaleString()} in, ${day.output_tokens.toLocaleString()} out)`;
-    list.append(item);
+  const statsButton = document.createElement('button');
+  statsButton.type = 'button';
+  statsButton.className = 'stats-preset-icon-btn';
+  statsButton.title = 'View provider token stats';
+  statsButton.setAttribute('aria-label', statsButton.title);
+  statsButton.innerHTML = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 19v-5m7 5V9m7 10V5"></path></svg>';
+  const provider = activeQuotaBackend;
+  statsButton.addEventListener('click', () => {
+    closeSquidUsageDetails();
+    void _navigateToProviderStats(provider);
   });
-  details.replaceChildren(heading, scope, list);
+  const header = document.createElement('div');
+  header.className = 'squid-usage-header';
+  header.append(heading, statsButton);
+  details.replaceChildren(header, scope);
 }
 
 async function fetchQuotaForBackend(backend, explicitRefresh = false, turnId = null) {
@@ -12698,7 +12754,7 @@ function initAntigravityQuota() {
 let statsPeriod = 'turn';
 let statsBreakdown = '';
 // anchor: null means "now"; otherwise an ISO timestamp the days/hours window ends at.
-let statsFilters = { days: -3, agents: [], topics: [], adhoc: 'all', status: [], flow: 'all', anchor: null };
+let statsFilters = { days: -3, provider: [], agents: [], topics: [], adhoc: 'all', status: [], flow: 'all', anchor: null };
 const STATS_STATUS_LABELS = { done: 'Complete', error: 'Error', cancelled: 'Cancelled', shell: 'Shell' };
 // statsFilters.days doubles as an hours flag: negative values mean
 // "-days" hours (e.g. -3 = 3h). Only the 'turn' grain offers sub-day ranges,
@@ -12787,6 +12843,7 @@ const _STATS_BREAKDOWN_VISIBLE_SERIES_LIMIT = 8;
 let _statsPresets = [];
 let _activeStatsPresetId = null;
 let _statsPresetsLoaded = false;
+let statsStateRevision = 0;
 let _statsBreakdownColumnSort = { mode: 'name', dir: 'asc' };
 const STATS_SERIES_COLORS = [
   'rgba(100,160,255,1)',
@@ -13741,7 +13798,39 @@ function _syncStatsStatusMenuSelection() {
   _updateStatsFilterLabels();
 }
 
+function _syncStatsProviderMenu() {
+  const toggle = document.getElementById('sf-provider-toggle');
+  const menu = document.getElementById('sf-provider-menu');
+  const selected = statsFilters.provider;
+  const providers = Object.keys(_providerMetadata);
+  for (const id of selected) {
+    if (!providers.includes(id)) providers.push(id);
+  }
+  const providerLabel = id => _providerMetadata[id]?.label || id;
+  providers.sort((a, b) => providerLabel(a).localeCompare(providerLabel(b)));
+  const labels = selected.map(providerLabel);
+  toggle.firstElementChild.textContent = _statsMultiLabel(labels, 'All Providers', 'Provider', '');
+  toggle.title = labels.join(', ') || 'All Providers';
+  toggle.classList.toggle('active', selected.length > 0);
+  if (menu.contains(document.activeElement)) {
+    menu.querySelectorAll('input').forEach(input => { input.checked = selected.includes(input.value); });
+    return;
+  }
+  menu.replaceChildren(...providers.map(id => {
+    const name = providerLabel(id);
+    const label = document.createElement('label');
+    const input = document.createElement('input');
+    input.type = 'checkbox';
+    input.value = id;
+    input.checked = selected.includes(id);
+    label.append(input, name !== id ? `${name} (${id})` : name);
+    return label;
+  }));
+}
+
 function _resetStatsDimensionFilters() {
+  statsFilters.provider = [];
+  _syncStatsProviderMenu();
   statsFilters.topics = [];
   statsFilters.agents = [];
   statsFilters.adhoc = 'all';
@@ -13843,6 +13932,7 @@ function _statsQueryParams({ includeTz = false } = {}) {
   }
   if (includeTz) params.set('tz_offset_minutes', new Date().getTimezoneOffset());
   if (statsFilters.anchor) params.set('anchor', statsFilters.anchor);
+  if (statsFilters.provider.length) params.set('provider', statsFilters.provider.join(','));
   if (statsFilters.agents.length) params.set('agent', statsFilters.agents.join(','));
   if (statsFilters.topics.length) params.set('topic', statsFilters.topics.join(','));
   if (statsFilters.adhoc !== 'all') params.set('adhoc', statsFilters.adhoc);
@@ -13859,6 +13949,7 @@ function _statsState() {
     version: 1,
     time: { period: statsPeriod, days: statsFilters.days, anchor: statsFilters.anchor || null },
     dimensions: {
+      provider: { mode: statsFilters.provider.length ? 'selected' : 'all', values: [...statsFilters.provider] },
       topic: { mode: statsFilters.topics.length ? 'selected' : 'auto_top', values: [...statsFilters.topics] },
       agent: { mode: statsFilters.agents.length ? 'selected' : 'auto_top', values: [...statsFilters.agents] },
       session_type: { mode: statsFilters.adhoc === 'all' ? 'all' : 'selected', values: statsFilters.adhoc === 'all' ? [] : [statsFilters.adhoc] },
@@ -13913,10 +14004,12 @@ function _deepDiveStatsState() {
 }
 
 function _markStatsPresetDirty() {
+  statsStateRevision += 1;
   _renderStatsPresetControls();
 }
 
 function _applyStatsState(state) {
+  statsStateRevision += 1;
   statsPeriod = state?.time?.period || 'hourly';
   statsFilters.days = Number(state?.time?.days ?? 1);
   statsFilters.anchor = state?.time?.anchor || null;
@@ -13924,6 +14017,8 @@ function _applyStatsState(state) {
   _statsDurationAutoAddedForTurn = false;
   _statsBreakdownColumnSort = _normalizeStatsBreakdownSort(state?.breakdown?.sort);
   const dims = state?.dimensions || {};
+  statsFilters.provider = dims.provider?.mode === 'selected' ? [...(dims.provider.values || [])] : [];
+  _syncStatsProviderMenu();
   statsFilters.topics = dims.topic?.mode === 'selected' ? [...(dims.topic.values || [])] : [];
   statsFilters.agents = dims.agent?.mode === 'selected' ? [...(dims.agent.values || [])] : [];
   const sessionValues = dims.session_type?.values || [];
@@ -14016,10 +14111,11 @@ function _defaultStatsPreset() {
 }
 
 async function _loadStatsPresets({ applyDefault = false } = {}) {
+  const revision = statsStateRevision;
   try {
     _statsPresets = await fetch('/stats/filter-presets').then(r => r.json());
     const def = _defaultStatsPreset();
-    if (applyDefault && def && !_activeStatsPresetId) {
+    if (applyDefault && def && !_activeStatsPresetId && revision === statsStateRevision) {
       _activeStatsPresetId = def.id;
       _applyStatsState(def.state);
     }
@@ -14853,7 +14949,10 @@ procStatusBtn.addEventListener('click', e => {
   toggleProcPopup();
 });
 
+let statsLoadSequence = 0;
+
 async function loadStats() {
+  const sequence = ++statsLoadSequence;
   clearLoadError('stats');
   statsContent.innerHTML = '<div class="empty">Loading…</div>';
   _updateStatsBreakdownUi();
@@ -14864,21 +14963,26 @@ async function loadStats() {
   }
 
   await fetch('/stats/filters').then(r => r.json()).then(data => {
+    if (sequence !== statsLoadSequence) return;
     _renderStatsMultiMenu(document.getElementById('sf-agent-menu'), data.agents, statsFilters.agents, '@');
     _renderStatsMultiMenu(document.getElementById('sf-topic-menu'), data.topics, statsFilters.topics, '#');
     _updateStatsFilterLabels();
   }).catch(() => {});
 
+  await ensureQuotaMetadata();
+  if (sequence !== statsLoadSequence) return;
+  _syncStatsProviderMenu();
   const params = _statsQueryParams({ includeTz: true });
 
   let rows;
   try {
     rows = await fetch(`/stats?${params}`).then(r => r.json());
   } catch {
-    showLoadError(statsContent, 'stats', () => loadStats());
+    if (sequence === statsLoadSequence) showLoadError(statsContent, 'stats', () => loadStats());
     return;
   }
 
+  if (sequence !== statsLoadSequence) return;
   const chartWrap = document.getElementById('stats-chart-wrap');
   if (!rows.length) {
     statsContent.innerHTML = '<div class="empty">No results for the current filters. Try widening the time range or clearing agent/topic/route filters if you have usage history.</div>';
@@ -15205,6 +15309,7 @@ function initStats() {
   });
 
   const filterMenus = [
+    { wrap: document.getElementById('sf-provider-filter'), toggle: document.getElementById('sf-provider-toggle'), menu: document.getElementById('sf-provider-menu'), key: 'provider' },
     { wrap: document.getElementById('sf-topic-filter'), toggle: document.getElementById('sf-topic-toggle'), menu: document.getElementById('sf-topic-menu'), key: 'topics' },
     { wrap: document.getElementById('sf-agent-filter'), toggle: document.getElementById('sf-agent-toggle'), menu: document.getElementById('sf-agent-menu'), key: 'agents' },
     { wrap: document.getElementById('sf-status-filter'), toggle: document.getElementById('sf-status-toggle'), menu: document.getElementById('sf-status-menu'), key: 'status' },
@@ -15219,6 +15324,7 @@ function initStats() {
     menu.addEventListener('change', e => {
       if (!e.target.matches('input[type="checkbox"]')) return;
       statsFilters[key] = [...menu.querySelectorAll('input[type="checkbox"]:checked')].map(input => input.value);
+      if (key === 'provider') _syncStatsProviderMenu();
       _updateStatsFilterLabels();
       _markStatsPresetDirty();
       loadStats();
@@ -16142,6 +16248,19 @@ function renderRuntimeCatalogs(health) {
 
 let _configRevision = null;
 let _configCmView = null;
+let configSavedContent = null;
+const configDraft = {
+  isDirty() {
+    const content = getConfigContent();
+    return content !== null && content !== configSavedContent;
+  },
+  discard() {
+    const view = _configCmView;
+    if (view && configSavedContent !== null) {
+      view.dispatch({ changes: { from: 0, to: view.state.doc.length, insert: configSavedContent } });
+    }
+  },
+};
 
 // Settings may have focus on a toolbar button rather than in the editor.
 document.addEventListener('keydown', event => {
@@ -16323,6 +16442,10 @@ async function loadConfigYaml() {
     const res = await fetch('/config/yaml');
     const data = await res.json();
     if (!res.ok) throw new Error(data.error || 'Failed to load configuration');
+    if (configDraft.isDirty()) {
+      setConfigStatus('Unsaved changes');
+      return;
+    }
     _configRevision = data.revision;
     document.getElementById('config-editor-path').textContent = data.path;
 
@@ -16342,6 +16465,7 @@ async function loadConfigYaml() {
         parent: container,
       });
       window._configCmView = _configCmView;
+      configSavedContent = _configCmView.state.doc.toString();
     } else {
       // Fallback: wait for CM to load
       const ok = await (window.loadCodeMirror?.() || Promise.resolve(false));
@@ -16384,6 +16508,7 @@ async function saveConfigYaml() {
     const data = await res.json();
     if (!res.ok) throw new Error(data.error || 'Failed to save configuration');
     _configRevision = data.revision;
+    configSavedContent = content;
     setConfigStatus(data.restart_required ? 'saved ✓ · restart required' : 'saved ✓', 'ok');
   } catch (err) {
     setConfigStatus(`Error: ${err.message || 'save failed'}`, 'error');
@@ -16614,7 +16739,9 @@ function initAliases() {
   document.getElementById('af-model').addEventListener('input', () => syncEffortControl('af'));
   const afHomeMode = document.getElementById('af-home-mode');
   afHomeMode.addEventListener('change', () => _updateHomeModeIcon(afHomeMode));
-  document.getElementById('config-editor-reload').addEventListener('click', loadConfigYaml);
+  document.getElementById('config-editor-reload').addEventListener('click', () => {
+    if (!deferForUnsavedChanges(configDraft, loadConfigYaml)) void loadConfigYaml();
+  });
   document.getElementById('config-editor-save').addEventListener('click', saveConfigYaml);
 
   document.getElementById('agent-form').addEventListener('submit', async (e) => {
@@ -20397,6 +20524,28 @@ async function replyToMessage(bubbleEl, topic, agent, adhoc) {
   setPinnedItems([...pinned, { id: msgId, topic: msgTopic, agent: msgAgent, session_id: sid, content: text, selectedTrees: [_memoryRootTopic(msgTopic)] }]);
 }
 
+async function _navigateToProviderStats(provider) {
+  const state = _overallStatsState();
+  state.time = { period: 'daily', days: 7 };
+  state.dimensions.provider = { mode: 'selected', values: [provider] };
+  state.measure = {
+    primary: { metric: 'tokens_total', agg: 'sum' },
+    series: [],
+    visible: ['tokens_in', 'tokens_out', 'tokens_total'],
+  };
+  _activeStatsPresetId = null;
+  _applyStatsState(state);
+
+  if (!_statsPresetsLoaded) {
+    _statsPresetsLoaded = true;
+    await _loadStatsPresets({ applyDefault: false });
+  }
+  _renderStatsPresetControls();
+
+  if (currentView !== 'stats') navigateView('stats');
+  else loadStats();
+}
+
 async function _navigateToDeepDive(topic, agent, adhoc, status = 'done') {
   const state = _deepDiveStatsState();
   if (topic) state.dimensions.topic = { mode: 'selected', values: [topic] };
@@ -20481,6 +20630,15 @@ function initPin() {
   });
   document.getElementById('restart-modal').addEventListener('mousedown', e => {
     if (e.target === document.getElementById('restart-modal')) closeRestartModal(false);
+  });
+  document.getElementById('restart-modal').addEventListener('keydown', e => {
+    if (e.key !== 'Tab' || !e.currentTarget.classList.contains('discard-changes')) return;
+    const first = document.getElementById('restart-modal-close');
+    const last = document.getElementById('restart-modal-confirm');
+    if (document.activeElement === (e.shiftKey ? first : last)) {
+      e.preventDefault();
+      (e.shiftKey ? last : first).focus();
+    }
   });
   document.getElementById('pairing-request-close').addEventListener('click', dismissPairingPrompt);
   document.getElementById('pairing-request-later').addEventListener('click', dismissPairingPrompt);
@@ -21050,10 +21208,15 @@ function openFilesTabView() {
 const FV_MAX_PREVIEW_BYTES = 2 * 1024 * 1024;
 const FV_MAX_DOCX_PREVIEW_BYTES = 16 * 1024 * 1024;
 const fileViewerLoads = new WeakMap();
+const fileDrafts = new WeakMap();
 
 function openFileViewer(initialPath, initialLine, initialEndLine, inlineContainer = null, initialChangedLines = null, pickOpts = null, viewerOpts = null) {
   const previousModal = document.getElementById('file-modal');
-  fileViewerLoads.get(previousModal?.querySelector('#file-modal-box'))?.abort();
+  const previousBox = previousModal?.querySelector('#file-modal-box');
+  if (deferForUnsavedChanges(fileDrafts.get(previousBox), () => {
+    openFileViewer(initialPath, initialLine, initialEndLine, inlineContainer, initialChangedLines, pickOpts, viewerOpts);
+  })) return;
+  fileViewerLoads.get(previousBox)?.abort();
   previousModal?.remove();
   fileViewerLoads.get(inlineContainer?.querySelector('#file-modal-box'))?.abort();
   _fvNavigate = null;
@@ -21330,6 +21493,7 @@ function openFileViewer(initialPath, initialLine, initialEndLine, inlineContaine
 
   // ── Navigation ───────────────────────────────────────────────────────────────
   function navigate(newPath, newLine = null, newEndLine = null, newFragment = '') {
+    if (deferForUnsavedChanges(fileDraft, () => navigate(newPath, newLine, newEndLine, newFragment))) return;
     exitEditMode();
     _historyOpen = false;
     historyBtn.style.opacity = '';
@@ -21460,6 +21624,7 @@ function openFileViewer(initialPath, initialLine, initialEndLine, inlineContaine
   function goFileHistory(delta) {
     const nextIdx = navigation.index + delta;
     if (nextIdx < 0 || nextIdx >= navHistory.length) return false;
+    if (deferForUnsavedChanges(fileDraft, () => goFileHistory(delta))) return true;
     exitEditMode();
     navigation.index = nextIdx;
     applyHistoryEntry(navHistory[navigation.index]);
@@ -21724,12 +21889,14 @@ function openFileViewer(initialPath, initialLine, initialEndLine, inlineContaine
   });
   let escHandler;
   const closeModal = ({ fromHistory = false } = {}) => {
+    if (deferForUnsavedChanges(fileDraft, () => closeModal({ fromHistory }))) return;
     const restoreHistory = !fromHistory && pushedFileViewerHistory && history.state?.squidFileViewer
       && (documentViewer || isMobileViewport());
     if (restoreHistory && !documentViewer) {
       history.back();
       return;
     }
+    exitEditMode();
     fileViewerLoads.get(box)?.abort();
     if (!isInline) modal.remove();
     viewerOpts?.trigger?.focus({ preventScroll: true });
@@ -21750,6 +21917,7 @@ function openFileViewer(initialPath, initialLine, initialEndLine, inlineContaine
         document.removeEventListener('keydown', escHandler);
         return;
       }
+      if (e.defaultPrevented || document.getElementById('restart-modal').classList.contains('open')) return;
       if (e.key === 'Escape' && !pathModal.hidden) {
         closePathModal(null);
         return;
@@ -21761,15 +21929,21 @@ function openFileViewer(initialPath, initialLine, initialEndLine, inlineContaine
 
   // ── Edit mode ────────────────────────────────────────────────────────────────
   let _editOriginal = null;
+  let fileSavePending = false;
   let _editFindPos = -1;
   let _editFindCleanup = null;
   let _editFindAnchor = null;
 
+  const fileDraft = {
+    isDirty: () => !!body._cmView && body._cmView.state.doc.toString() !== _editOriginal,
+    discard: exitEditMode,
+  };
+  fileDrafts.set(box, fileDraft);
+
   function updateEditDirtyState() {
-    const view = body._cmView;
-    const dirty = !!view && view.state.doc.toString() !== _editOriginal;
-    saveBtn.disabled = !dirty;
-    editStatus.textContent = dirty ? 'Unsaved changes' : 'No changes';
+    const dirty = fileDraft.isDirty();
+    saveBtn.disabled = fileSavePending || !dirty;
+    if (!fileSavePending) editStatus.textContent = dirty ? 'Unsaved changes' : 'No changes';
   }
 
   function positionFindPopover(clientX = null, clientY = null) {
@@ -21922,7 +22096,6 @@ function openFileViewer(initialPath, initialLine, initialEndLine, inlineContaine
     }
     const { EditorView, EditorState, basicSetup, oneDark, atomOneDarkHighlight, LANGS } = window._cm;
 
-    _editOriginal = text;
     body.innerHTML = '';
     body.style.display = 'flex';
     body.style.flexDirection = 'column';
@@ -21940,6 +22113,7 @@ function openFileViewer(initialPath, initialLine, initialEndLine, inlineContaine
     const state = EditorState.create({ doc: text, extensions });
     const view = new EditorView({ state, parent: body });
     body._cmView = view;
+    _editOriginal = view.state.doc.toString();
 
     box.classList.add('fv-editing');
     previewBtn.hidden = true;
@@ -22006,6 +22180,7 @@ function openFileViewer(initialPath, initialLine, initialEndLine, inlineContaine
   });
 
   cancelBtn.addEventListener('click', () => {
+    if (deferForUnsavedChanges(fileDraft, loadFile)) return;
     exitEditMode();
     loadFile();
   });
@@ -22013,24 +22188,33 @@ function openFileViewer(initialPath, initialLine, initialEndLine, inlineContaine
 
   saveBtn.addEventListener('click', async () => {
     const view = body._cmView;
-    if (!view) return;
+    if (!view || fileSavePending) return;
+    const content = view.state.doc.toString();
+    fileSavePending = true;
     saveBtn.disabled = true;
     editStatus.textContent = 'Saving…';
     try {
       const res = await fetch('/localfile', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ path, content: view.state.doc.toString() }),
+        body: JSON.stringify({ path, content }),
       });
       const data = await res.json();
       if (!res.ok) throw new Error(data.error || 'Save failed');
       if (!box.isConnected || body._cmView !== view) return;
+      _editOriginal = content;
+      if (fileDraft.isDirty()) {
+        editStatus.textContent = 'Unsaved changes';
+        return;
+      }
       exitEditMode();
       loadFile();
     } catch (err) {
       if (!box.isConnected || body._cmView !== view) return;
       editStatus.textContent = err.message || 'Save failed';
-      saveBtn.disabled = false;
+    } finally {
+      fileSavePending = false;
+      if (body._cmView) saveBtn.disabled = !fileDraft.isDirty();
     }
   });
 

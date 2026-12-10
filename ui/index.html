@@ -28,7 +28,7 @@
   <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:opsz,wght,FILL,GRAD@20,100..700,0..1,0" />
   <link rel="stylesheet" href="/vendor/atom-one-dark.min.css" />
   <link rel="stylesheet" href="/vendor/xterm.css" />
-  <link rel="stylesheet" href="style.css?v=20261210-347" />
+  <link rel="stylesheet" href="style.css?v=20261210-360" />
   <script src="/vendor/highlight.min.js"></script>
   <script src="/vendor/marked.min.js"></script>
   <script src="/vendor/qrcode.min.js"></script>
@@ -392,7 +392,7 @@
 
     <!-- Restart confirmation modal (floating overlay, always available — a restart can be
          triggered from the hamburger menu on any tab, not just chat) -->
-    <div id="restart-modal">
+    <div id="restart-modal" role="dialog" aria-modal="true" aria-labelledby="restart-modal-title" aria-describedby="restart-modal-copy">
       <div id="restart-modal-box">
         <div id="restart-modal-header">
           <span class="settings-label">Restart Squid</span>
@@ -785,6 +785,12 @@
         <span class="sf-break"></span>
         <div class="sf-row sf-session-row">
           <div class="sf-field sf-menu-field">
+            <div class="sf-multi" id="sf-provider-filter">
+              <button id="sf-provider-toggle" class="sf-chip sf-multi-toggle" type="button" aria-haspopup="true" aria-expanded="false" aria-controls="sf-provider-menu"><span>All Providers</span></button>
+              <div id="sf-provider-menu" class="sf-multi-menu" role="group" aria-label="Provider" hidden></div>
+            </div>
+          </div>
+          <div class="sf-field sf-menu-field">
             <div class="sf-multi" id="sf-topic-filter">
               <button id="sf-topic-toggle" class="sf-chip sf-multi-toggle" type="button" aria-haspopup="true" aria-expanded="false">All Topics</button>
               <div id="sf-topic-menu" class="sf-multi-menu" hidden></div>
@@ -981,7 +987,7 @@
   </div>
   <div id="app-tooltip"></div>
   <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.4/dist/chart.umd.min.js"></script>
-  <script src="flow-lang.js?v=20261210-347"></script>
-  <script src="app.js?v=20261210-347"></script>
+  <script src="flow-lang.js?v=20261210-360"></script>
+  <script src="app.js?v=20261210-360"></script>
 </body>
 </html>

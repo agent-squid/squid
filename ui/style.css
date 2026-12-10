@@ -553,7 +553,7 @@ body {
 }
 #squid-usage-bars span {
   width: 2px;
-  background: currentColor;
+  background: var(--quota-accent, currentColor);
 }
 #squid-usage-details {
   position: absolute;
@@ -566,12 +566,24 @@ body {
   border: 1px solid var(--border);
   border-radius: 8px;
   background: var(--bg);
-  font-size: 12px;
+  font-size: var(--text-dense);
+  line-height: 1.4;
 }
-#squid-usage-details ul {
-  margin: 8px 0 0;
-  padding: 0;
-  list-style: none;
+.squid-usage-header {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+}
+.squid-usage-header .stats-preset-icon-btn {
+  flex-shrink: 0;
+  color: var(--accent);
+}
+.squid-usage-header .stats-preset-icon-btn:hover {
+  color: var(--accent-light);
+}
+#squid-usage-details p {
+  max-width: 36ch;
+  margin-top: 0.35rem;
 }
 #right-rail.quota-chat-hidden #squid-usage-display,
 #right-rail.quota-chat-hidden #squid-usage-details {
@@ -2529,6 +2541,7 @@ body {
   padding: 1rem;
 }
 #restart-modal.open { display: flex; }
+#restart-modal.discard-changes { z-index: 126; }
 #restart-modal-box, #connection-guide-box {
   width: min(440px, 96%);
   background: var(--surface);
@@ -4348,6 +4361,22 @@ body {
   margin-left: 0.5rem;
   color: var(--text-ghost);
 }
+#sf-provider-toggle {
+  display: flex;
+  align-items: center;
+  max-width: 9rem;
+}
+#sf-provider-toggle span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+#sf-provider-menu {
+  max-width: min(18rem, calc(100vw - 2rem));
+}
+#sf-provider-menu label {
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
 .sf-multi-menu {
   position: absolute;
   top: calc(100% + 0.25rem);
@@ -4362,7 +4391,8 @@ body {
 }
 #sf-topic-menu,
 #sf-agent-menu,
-#sf-status-menu {
+#sf-status-menu,
+#sf-provider-menu {
   left: 0;
   right: auto;
 }
@@ -4398,7 +4428,7 @@ body {
   display: grid;
   gap: 0.16rem;
   color: var(--text-ghost);
-  font-size: var(--text-lg);
+  font-size: 0.78rem;
   cursor: default;
   white-space: normal;
   width: 100%;
