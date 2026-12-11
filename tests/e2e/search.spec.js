@@ -530,6 +530,48 @@ test('bookmark search clear does not restore filter removed during search', asyn
   await expect(page.locator('#chip-bookmark-btn')).toHaveAttribute('aria-pressed', 'true');
 });
 
+test('submitting outside the search scope shows the new prompt and reply', async ({ page }) => {
+  await mockBackend(page);
+  await page.route('**/config/realtime', route => route.fulfill({ json: { transport: 'sse' } }));
+  await page.route('**/chat', route => route.fulfill({
+    contentType: 'text/event-stream',
+    body: 'event: meta\ndata: {"agent":"claude","backend":"claude","msg_id":1,"adhoc":false}\n\n' +
+      'data: Fresh reply\n\nevent: done\ndata: \n\n',
+  }));
+  await page.goto('/');
+
+  await page.locator('#input').fill('/s #squid needle');
+  await page.locator('#input').press('Enter');
+  await expect(page.locator('#chip-search-btn')).toHaveAttribute('aria-pressed', 'true');
+
+  await page.locator('#input').fill('Fresh prompt');
+  await page.locator('#input').press('Enter');
+  await expect(page.locator('#chip-search-btn')).toHaveAttribute('aria-pressed', 'false');
+  await expect(page.locator('#messages .msg.user').filter({ hasText: 'Fresh prompt' })).toBeVisible();
+  await expect(page.locator('#messages .msg.assistant').filter({ hasText: 'Fresh reply' })).toBeVisible();
+});
+
+test('cancelled code roots setup preserves the active search', async ({ page }) => {
+  await mockBackend(page);
+  await page.route('**/topics/project/memory', route => route.fulfill({
+    json: { topic: 'project', exists: false, squid: { code_roots_missing: true } },
+  }));
+  await page.goto('/');
+  await page.locator('#input').fill('/s #squid needle');
+  await page.locator('#input').press('Enter');
+  await expect(page.locator('.search-no-results')).toContainText('needle');
+
+  await page.locator('#input').fill('#project Edit the README');
+  await page.locator('#input').press('Enter');
+  const setup = page.getByRole('form', { name: 'Code roots for #project' });
+  await setup.getByRole('button', { name: 'Cancel' }).click();
+
+  await expect(setup).toHaveCount(0);
+  await expect(page.locator('.search-no-results')).toContainText('needle');
+  await expect(activeScope(page)).toHaveValue('#squid');
+  await expect(page.locator('#input')).toHaveValue('Edit the README');
+});
+
 test('a live in-flight message stays hidden while searching, then reappears on clear', async ({ page }) => {
   await mockBackend(page);
   await page.route('**/chat/*/status', r => r.fulfill({ json: { status: 'pending', content: '' } }));

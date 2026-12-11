@@ -2592,9 +2592,6 @@ function anchorForLiveEdgePage(items) {
 }
 
 function setLiveGroupHidden(hidden) {
-  messages.querySelectorAll(':scope > .code-roots-setup').forEach(card => {
-    card.classList.toggle('live-hidden', !shouldShowCodeRootsSetup(card));
-  });
   document.querySelectorAll('#messages > .msg-thinking:not(.msg-thinking-done)').forEach(thinking => {
     const stayHidden = hidden && !shouldShowPendingTurn({
       topic: thinking.dataset.topic || 'default',
@@ -2646,6 +2643,9 @@ function _updateFilterBadge() {
   document.getElementById('filter-bar-scope').removeAttribute('aria-invalid');
   labelEl.replaceChildren();
   updateHistoryToggleButtons();
+  messages.querySelectorAll(':scope > .code-roots-setup').forEach(card => {
+    card.classList.toggle('live-hidden', !shouldShowCodeRootsSetup(card));
+  });
   badge.classList.toggle('active', (searchActive && searchState ? !!searchScopeText(searchState) : scoped) || badOnlyHistory);
   closeScopeOptions('filter');
   updateFilterButton();
@@ -4900,6 +4900,7 @@ form.addEventListener('submit', async (e) => {
     .filter(root => !hasCodeRootsDecision(_knownMemoryMeta(root)));
   if (rootTopics.some(root => pendingCodeRoots.has(root))) return;
   const submittedChip = stickyChip;
+  const submissionSearch = searchState;
   const searchLookbackItems = (searchActive || parsed.loopPasses) && adhoc && lookback > 0
     ? _allLookbackItems(adhoc, lookback).map(({ id, topic, agent, content }) => ({ id, topic, agent, content }))
     : null;
@@ -4916,8 +4917,21 @@ form.addEventListener('submit', async (e) => {
   // reconstruct from the chip's own (already-canonical) route.
   const historyEntry = parsed.loopRoute ? `${parsed.loopRoute} ${message}`
     : !stickyChip ? text : (route ? `${route} ${message}` : formatPromptHistoryEntry(topic, agent, adhoc, lookback, message));
+  const exitSearchForSubmission = () => {
+    if (!searchActive) return;
+    const flowRoute = canonicalFlowRoute(route);
+    const turns = origins?.map(origin => ({
+      topic: origin.topic, agent: origin.agent, adhoc: !!origin.fresh, flow_route: flowRoute,
+    })) || [{ topic, agent, adhoc, flow_route: flowRoute }];
+    if (turns.some(turn => !itemMatchesFilter(turn, historyFilter))) historyFilter = {};
+    promptOnlyHistory = false;
+    bookmarkOnlyHistory = false;
+    badOnlyHistory = false;
+    clearSearch();
+    updatePromptOnlyButton();
+    updateBookmarkButton();
+  };
   if (rootTopics.length) {
-    if (searchActive) clearSearch();
     rootTopics.forEach(root => pendingCodeRoots.add(root));
     try {
       if (!await prepareCodeRoots(rootTopics, parsed)) return;
@@ -4930,8 +4944,8 @@ form.addEventListener('submit', async (e) => {
     input.value = '';
     resizeComposer();
     hideAutocomplete();
-    if (searchActive) clearSearch();
   }
+  if (searchState === submissionSearch) exitSearchForSubmission();
   invalidateTopicsCache();
   invalidateTopicsManageCache();
   try {
@@ -16805,23 +16819,24 @@ function initAliases() {
 // ── initial code roots setup ────────────────────────────────────────────────
 
 function shouldShowCodeRootsSetup(card) {
-  return !searchActive && (card.submissionScope === activeHistoryFilterScope() ||
-    shouldShowPendingTurn(card.pendingTurn));
+  if (searchActive) return card.submissionSearch === searchState;
+  return card.submissionScope === activeHistoryFilterScope() || shouldShowPendingTurn(card.pendingTurn);
 }
 
 async function prepareCodeRoots(topics, parsed) {
   const submissionScope = activeHistoryFilterScope();
+  const submissionSearch = searchState;
   const lookups = topics.map(topic => hasCodeRootsDecision(_knownMemoryMeta(topic))
     ? null : fetchMemoryMeta(topic).catch(() => null));
   for (const [index, topic] of topics.entries()) {
     const meta = await lookups[index];
     if (hasCodeRootsDecision(_knownMemoryMeta(topic))) continue;
-    if (meta?.squid?.code_roots_missing && !await showCodeRootsSetup(topic, parsed, submissionScope)) return false;
+    if (meta?.squid?.code_roots_missing && !await showCodeRootsSetup(topic, parsed, submissionScope, submissionSearch)) return false;
   }
   return true;
 }
 
-function showCodeRootsSetup(topic, parsed, submissionScope) {
+function showCodeRootsSetup(topic, parsed, submissionScope, submissionSearch) {
   const setupForm = document.getElementById('code-roots-template').content.firstElementChild.cloneNode(true);
   const paths = setupForm.querySelector('input');
   const error = setupForm.querySelector('[role="alert"]');
@@ -16834,6 +16849,7 @@ function showCodeRootsSetup(topic, parsed, submissionScope) {
   setupForm.querySelector('.code-roots-message').textContent = parsed.message;
   setupForm.pendingTurn = { ...parsed, flow_route: canonicalFlowRoute(parsed.route) };
   setupForm.submissionScope = submissionScope;
+  setupForm.submissionSearch = submissionSearch;
   const visible = shouldShowCodeRootsSetup(setupForm);
   setupForm.classList.toggle('live-hidden', !visible);
   messages.appendChild(setupForm);
