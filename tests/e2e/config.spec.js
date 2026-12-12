@@ -223,7 +223,7 @@ test('agents provider catalog treats keyed DeepSeek as ready without Claude auth
   const row = page.locator('#providers-catalog .bcat-row').filter({ hasText: 'DeepSeek' });
   await expect(row).toBeVisible();
   await expect(row).toContainText('API key configured');
-  await expect(row).toContainText('uses this backend API key');
+  await expect(row).toContainText('uses this provider API key');
   await expect(row).not.toContainText('run claude to authenticate');
   await expect(row).not.toContainText('installed');
 });
@@ -650,8 +650,8 @@ test('agents and settings omit redundant section titles', async ({ page }) => {
 test('files and settings share mobile top spacing below the nav', async ({ page }) => {
   await mockApp(page);
   await page.setViewportSize({ width: 390, height: 720 });
-  await page.route('**/config/localfile-roots**', route => route.fulfill({
-    json: { roots: ['/tmp/work'] },
+  await page.route('**/localfile/favorites', route => route.fulfill({
+    json: { favorites: [{ path: '/tmp/work', is_dir: true }] },
   }));
   await page.route('**/config/yaml', route => route.fulfill({
     json: { content: 'agents: []\n', revision: 'rev-1', path: '/tmp/squid/config.yaml' },

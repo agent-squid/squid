@@ -105,6 +105,7 @@ from .stats_db import (
     search_messages, search_prompts,
     get_recent_prompt_entries, get_composer_history, get_composer_route_entries, update_composer_history,
     save_file_edit, get_file_edit_history, get_file_edit_by_id,
+    seed_favorite_files, get_favorite_files, set_favorite_file,
     get_bookmarks, add_bookmark, remove_bookmark,
     get_message_annotations, set_message_annotation, remove_message_annotation,
     get_worktrees, get_all_worktrees_for_topic,
@@ -703,6 +704,11 @@ class LocalfileRenameRequest(BaseModel):
 
 class LocalfileDeleteRequest(BaseModel):
     path: str = Field(..., min_length=1)
+
+
+class LocalfileFavoriteRequest(BaseModel):
+    path: str
+    favorite: bool
 
 
 class LocalfileCheckPathsRequest(BaseModel):
@@ -3049,6 +3055,32 @@ async def get_localfile_roots(request: Request):
     return JSONResponse({"roots": [str(root) for root in _LOCALFILE_ROOTS]})
 
 
+@app.get("/localfile/favorites")
+async def list_localfile_favorites(request: Request):
+    if not _same_origin(request):
+        return JSONResponse({"error": "cross-origin reads are not allowed"}, status_code=403)
+    return JSONResponse({"favorites": await asyncio.to_thread(get_favorite_files)})
+
+
+@app.put("/localfile/favorites")
+def update_localfile_favorite(req: LocalfileFavoriteRequest, request: Request):
+    if not _same_origin(request):
+        return JSONResponse({"error": "cross-origin writes are not allowed"}, status_code=403)
+    path = Path(req.path)
+    if not path.is_absolute() or "\x00" in req.path:
+        return JSONResponse({"error": "invalid path"}, status_code=400)
+    is_dir = False
+    if req.favorite:
+        try:
+            is_dir = path.is_dir()
+            if not is_dir and not path.is_file():
+                return JSONResponse({"error": "not found"}, status_code=404)
+        except OSError:
+            return JSONResponse({"error": "path is unavailable"}, status_code=404)
+    set_favorite_file(req.path, is_dir, req.favorite)
+    return JSONResponse({"ok": True})
+
+
 @app.get("/config/agents")
 async def get_agents():
     return JSONResponse([_public_agent_config(agent) for agent in list_agents()])
@@ -5018,6 +5050,7 @@ def create_remote_pairing(request: Request):
 
 
 _LOCALFILE_ROOTS: list[Path] = _localfile_roots_from(_cfg)
+seed_favorite_files([str(root) for root in _LOCALFILE_ROOTS])
 _LOCALFILE_TEXT_MIME_BY_SUFFIX = {
     ".md": "text/markdown",
     ".markdown": "text/markdown",
@@ -5388,11 +5421,13 @@ async def check_local_paths(req: LocalfileCheckPathsRequest, request: Request):
             p = Path(raw_path).expanduser().resolve()
             exists = p.exists()
             is_file = p.is_file() if exists else False
-        except OSError:
+            is_dir = p.is_dir() if exists else False
+        except (OSError, RuntimeError, ValueError):
             p = Path(raw_path)
             exists = False
-            is_file = False
-        paths.append({"path": raw_path, "resolved_path": str(p), "exists": exists, "is_file": is_file})
+            is_file = is_dir = False
+        paths.append({"path": raw_path, "resolved_path": str(p), "exists": exists,
+                      "is_file": is_file, "is_dir": is_dir})
     return JSONResponse({"paths": paths})
 
 

@@ -157,6 +157,10 @@ _TABLES = [
         created_at TEXT DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now')),
         UNIQUE(msg_id, seq)
     )""",
+    """CREATE TABLE IF NOT EXISTS favorite_files (
+        path TEXT PRIMARY KEY NOT NULL,
+        is_dir INTEGER NOT NULL
+    )""",
     """CREATE TABLE IF NOT EXISTS composer_history (
         kind TEXT NOT NULL,
         key TEXT NOT NULL,
@@ -3235,6 +3239,37 @@ def get_composer_route_entries() -> list[dict]:
                )"""
         ))
     return entries
+
+
+def seed_favorite_files(roots: list[str]) -> None:
+    with _connection() as conn:
+        # The empty path records the one-time import, even if all roots are removed.
+        imported = conn.execute("INSERT OR IGNORE INTO favorite_files VALUES ('', 1)")
+        if imported.rowcount:
+            conn.executemany(
+                "INSERT OR IGNORE INTO favorite_files (path, is_dir) VALUES (?, 1)",
+                [(root,) for root in roots],
+            )
+
+
+def get_favorite_files() -> list[dict]:
+    with _connection() as conn:
+        return [
+            {"path": row["path"], "is_dir": bool(row["is_dir"])}
+            for row in conn.execute("SELECT path, is_dir FROM favorite_files WHERE path <> '' ORDER BY rowid")
+        ]
+
+
+def set_favorite_file(path: str, is_dir: bool, favorite: bool) -> None:
+    with _connection() as conn:
+        if favorite:
+            conn.execute(
+                """INSERT INTO favorite_files (path, is_dir) VALUES (?, ?)
+                   ON CONFLICT(path) DO UPDATE SET is_dir = excluded.is_dir""",
+                (path, is_dir),
+            )
+        else:
+            conn.execute("DELETE FROM favorite_files WHERE path = ?", (path,))
 
 
 def get_composer_history() -> list[dict]:

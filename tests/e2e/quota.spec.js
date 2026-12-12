@@ -227,7 +227,7 @@ test('topbar quota gauge is chat-only while status keeps quota available', async
   await page.route('**/quota/provider/*', route => route.fulfill({
     json: { status: 'ok', raw: 42, used_percent: 42 },
   }));
-  await page.route('**/config/localfile-roots**', route => route.fulfill({ json: { roots: [] } }));
+  await page.route('**/localfile/favorites', route => route.fulfill({ json: { favorites: [] } }));
 
   await page.goto('/');
   await expect(page.locator('#quota-display')).toBeVisible();

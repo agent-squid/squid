@@ -2493,22 +2493,47 @@ def test_localfile_upload_suffixes_duplicate_names(tmp_path):
         server._LOCALFILE_ROOTS[:] = original_roots
 
 
+def test_localfile_favorites_persist_across_legacy_import(tmp_path, monkeypatch):
+    monkeypatch.setattr(stats_db, "_DB_PATH", tmp_path / "squid.db")
+    stats_db.init_db()
+    path = tmp_path / "notes.txt"
+    path.write_text("notes")
+    stats_db.seed_favorite_files([str(tmp_path)])
+
+    client = PairedBrowserClient(server.app)
+    url = "/localfile/favorites"
+    assert client.get(url).json()["favorites"] == [{"path": str(tmp_path), "is_dir": True}]
+    assert client.put(url, json={"path": str(tmp_path), "favorite": False}).status_code == 200
+    assert client.get(url).json()["favorites"] == []
+    stats_db.seed_favorite_files([str(tmp_path)])
+    assert client.get(url).json()["favorites"] == []
+
+    assert client.put(url, json={"path": str(path), "favorite": True}).status_code == 200
+    assert client.put(url, json={"path": str(path), "favorite": True}).status_code == 200
+    assert client.get(url).json()["favorites"] == [{"path": str(path), "is_dir": False}]
+    assert client.put(url, json={"path": str(tmp_path), "favorite": True}).status_code == 200
+    assert client.get(url).json()["favorites"][-1] == {"path": str(tmp_path), "is_dir": True}
+
+
 def test_localfile_check_paths_reports_missing_files(tmp_path):
     root = tmp_path / "workspace"
     root.mkdir()
     existing = root / "notes.txt"
     missing = root / "missing.txt"
     existing.write_text("notes")
+    malformed = str(root / "bad") + "\x00"
     original_roots = list(server._LOCALFILE_ROOTS)
     client = PairedBrowserClient(server.app)
 
     try:
         server._LOCALFILE_ROOTS[:] = [root.resolve()]
-        res = client.post("/localfile/check-paths", json={"paths": [str(existing), str(missing)]})
+        res = client.post("/localfile/check-paths", json={"paths": [str(existing), str(missing), str(root), malformed]})
         assert res.status_code == 200
         assert res.json()["paths"] == [
-            {"path": str(existing), "resolved_path": str(existing.resolve()), "exists": True, "is_file": True},
-            {"path": str(missing), "resolved_path": str(missing.resolve()), "exists": False, "is_file": False},
+            {"path": str(existing), "resolved_path": str(existing.resolve()), "exists": True, "is_file": True, "is_dir": False},
+            {"path": str(missing), "resolved_path": str(missing.resolve()), "exists": False, "is_file": False, "is_dir": False},
+            {"path": str(root), "resolved_path": str(root.resolve()), "exists": True, "is_file": False, "is_dir": True},
+            {"path": malformed, "resolved_path": malformed, "exists": False, "is_file": False, "is_dir": False},
         ]
     finally:
         server._LOCALFILE_ROOTS[:] = original_roots

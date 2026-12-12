@@ -12,11 +12,54 @@ async function mockApp(page) {
   await page.route('**/topics/**', r => r.fulfill({ json: {} }));
 }
 
-test('Files menu opens configured roots and browses into files', async ({ page }) => {
+async function mockFavorites(page, roots) {
+  const favorites = roots.map(path => ({ path, is_dir: true }));
+  await page.route('**/localfile/favorites', route => {
+    if (route.request().method() === 'PUT') {
+      const { path, favorite } = route.request().postDataJSON();
+      const index = favorites.findIndex(entry => entry.path === path);
+      if (favorite && index < 0) favorites.push({ path, is_dir: path.endsWith('/src') });
+      if (!favorite && index >= 0) favorites.splice(index, 1);
+      return route.fulfill({ json: { ok: true } });
+    }
+    return route.fulfill({ json: { favorites } });
+  });
+}
+
+test('long favorite paths scroll within a directory-height row', async ({ page }) => {
   await mockApp(page);
-  await page.route('**/config/localfile-roots**', r => r.fulfill({
-    json: { roots: ['/tmp/work/project', '/tmp/notes'] },
+  await page.setViewportSize({ width: 390, height: 720 });
+  const longPath = '/tmp/' + 'long-folder-name/'.repeat(12) + 'project';
+  await mockFavorites(page, [longPath]);
+  await page.route(url => url.pathname === '/localfile', route => route.fulfill({
+    json: {
+      type: 'directory',
+      path: longPath,
+      entries: [{ name: 'README.md', path: longPath + '/README.md', is_dir: false, size: 12, mtime: 1 }],
+    },
   }));
+
+  await page.goto('/');
+  await page.locator('#hamburger-btn').click();
+  await page.locator('#hamburger-menu').getByRole('button', { name: 'Files' }).click();
+  const path = page.getByRole('link', { name: longPath }).locator('.fv-dir-name');
+  await expect(path).toBeVisible();
+  const favoriteHeight = await path.evaluate(name => {
+    name.scrollLeft = name.scrollWidth;
+    if (name.scrollLeft <= 0) throw new Error('Favorite path did not scroll');
+    return name.closest('.fv-dir-entry').getBoundingClientRect().height;
+  });
+
+  await page.getByRole('link', { name: longPath }).click();
+  const fileRow = page.getByRole('link', { name: 'README.md' }).locator('..');
+  await expect(fileRow).toBeVisible();
+  const directoryHeight = await fileRow.evaluate(row => row.getBoundingClientRect().height);
+  expect(favoriteHeight).toBeCloseTo(directoryHeight);
+});
+
+test('Files menu opens favorites and browses into files', async ({ page }) => {
+  await mockApp(page);
+  await mockFavorites(page, ['/tmp/work/project', '/tmp/notes']);
   await page.route(url => url.pathname === '/localfile', route => {
     const url = new URL(route.request().url());
     const path = url.searchParams.get('path');
@@ -44,7 +87,7 @@ test('Files menu opens configured roots and browses into files', async ({ page }
   await page.getByRole('button', { name: 'Files' }).click();
 
   await expect(page.locator('#file-modal-box')).toBeVisible();
-  await expect(page.locator('#file-modal-breadcrumb')).toHaveText('Files');
+  await expect(page.locator('#file-modal-breadcrumb')).toHaveText('Favorite Files');
   await expect(page.getByRole('button', { name: 'Back' })).toBeDisabled();
   await expect(page.locator('#file-modal-body')).toContainText('/tmp/work/project');
 
@@ -56,7 +99,7 @@ test('Files menu opens configured roots and browses into files', async ({ page }
   await expect(page.getByRole('button', { name: 'Edit history' })).toBeHidden();
 
   await page.getByRole('button', { name: 'Back' }).click();
-  await expect(page.locator('#file-modal-breadcrumb')).toHaveText('Files');
+  await expect(page.locator('#file-modal-breadcrumb')).toHaveText('Favorite Files');
   await expect(page.locator('#file-modal-body')).toContainText('/tmp/notes');
 
   await page.getByRole('button', { name: 'Forward' }).click();
@@ -81,11 +124,69 @@ test('Files menu opens configured roots and browses into files', async ({ page }
   await page.getByRole('button', { name: 'Forward' }).click();
   await expect(page.locator('#file-modal-breadcrumb')).toContainText('README.md');
 
-  await page.getByRole('button', { name: 'File roots' }).click();
-  await expect(page.locator('#file-modal-breadcrumb')).toHaveText('Files');
-  await expect(page.getByRole('button', { name: 'File roots' })).toBeDisabled();
+  await page.getByRole('button', { name: 'Favorite Files' }).click();
+  await expect(page.locator('#file-modal-breadcrumb')).toHaveText('Favorite Files');
+  await expect(page.getByRole('button', { name: 'Favorite Files' })).toBeDisabled();
   await expect(page.getByRole('link', { name: '/tmp/work/project' })).toBeVisible();
   await expect(page.getByRole('link', { name: '/tmp/notes' })).toBeVisible();
+
+  await expect(page.locator('#file-modal-header .fv-nav-btns button').first()).toHaveAccessibleName('Favorite Files');
+  await page.getByRole('link', { name: '/tmp/work/project' }).click();
+  await expect(page.locator('.fv-favorite-star')).toHaveCount(0);
+  await page.getByRole('button', { name: 'Actions for README.md' }).click();
+  await page.getByRole('button', { name: 'Add to favorites' }).click();
+  await expect(page.getByRole('button', { name: 'Remove from favorites' })).toBeVisible();
+  await page.keyboard.press('Escape');
+
+  await page.getByRole('button', { name: 'Actions for src' }).click();
+  await page.getByRole('button', { name: 'Add to context' }).click();
+  const folder = '/tmp/work/project/src';
+  await page.route('**/localfile/check-paths', route => route.fulfill({
+    json: { paths: [{ path: folder, exists: true, is_file: false, is_dir: true }] },
+  }));
+  expect(await page.evaluate(async path => {
+    const files = getAttachedFiles();
+    const availability = await checkAttachedFiles(undefined, files);
+    return getAttachmentsForSend(_currentContextTarget(), files, availability).some(file => file.path === path);
+  }, folder)).toBe(true);
+  await expect(page.getByRole('button', { name: 'Remove from context' })).toBeVisible();
+  await page.getByRole('button', { name: 'Add to favorites' }).click();
+  await expect(page.getByRole('button', { name: 'Remove from favorites' })).toBeVisible();
+  await page.keyboard.press('Escape');
+  await page.getByRole('button', { name: 'Favorite Files' }).click();
+  const removeFile = page.getByRole('button', { name: 'Remove /tmp/work/project/README.md from favorites' });
+  await removeFile.click();
+  await expect(removeFile).toHaveCount(0);
+  await expect(page.getByRole('link', { name: '/tmp/work/project/src' })).toBeVisible();
+  await page.reload();
+  await page.locator('.nav-tab[data-view="files"]').click();
+  await expect(page.getByRole('link', { name: '/tmp/work/project/src' })).toBeVisible();
+  await expect(page.getByRole('link', { name: '/tmp/work/project/README.md' })).toHaveCount(0);
+
+  await page.route('**/config/localfile-roots', route => route.fulfill({
+    json: { roots: ['/tmp/work/project'] },
+  }));
+  const stars = page.locator('.fv-favorite-star');
+  while (await stars.count()) {
+    const count = await stars.count();
+    await stars.first().click();
+    await expect(stars).toHaveCount(count - 1);
+  }
+  await page.reload();
+  await page.locator('.nav-tab[data-view="files"]').click();
+  await expect(page.getByText('No favorites yet')).toBeVisible();
+  await page.getByRole('link', { name: 'Browse file roots' }).click();
+  await expect(page.locator('#file-modal-breadcrumb')).toHaveText('File roots');
+  await page.getByRole('link', { name: '/tmp/work/project' }).click();
+  await page.locator('#file-modal-box').getByRole('button', { name: 'Back', exact: true }).click();
+  await expect(page.locator('#file-modal-breadcrumb')).toHaveText('File roots');
+  await page.locator('#file-modal-box').getByRole('button', { name: 'Back', exact: true }).click();
+  await expect(page.getByText('No favorites yet')).toBeVisible();
+  await page.getByRole('link', { name: 'Browse file roots' }).click();
+  await page.getByRole('link', { name: '/tmp/work/project' }).click();
+  await page.getByRole('button', { name: 'Actions for README.md' }).click();
+  await page.getByRole('button', { name: 'Add to favorites' }).click();
+  await expect(page.getByRole('button', { name: 'Remove from favorites' })).toBeVisible();
 });
 
 test('Files menu creates folders, creates files, and renames entries', async ({ page }) => {
@@ -95,10 +196,8 @@ test('Files menu creates folders, creates files, and renames entries', async ({ 
     { name: 'src', path: '/tmp/work/project/src', is_dir: true, size: null, mtime: 1 },
     { name: 'README.md', path: '/tmp/work/project/README.md', is_dir: false, size: 12, mtime: 1 },
   ];
-  await page.route('**/config/localfile-roots**', r => r.fulfill({
-    json: { roots: ['/tmp/work/project'] },
-  }));
-  await page.route(url => url.pathname.startsWith('/localfile'), async route => {
+  await mockFavorites(page, ['/tmp/work/project']);
+  await page.route(url => url.pathname.startsWith('/localfile') && url.pathname !== '/localfile/favorites', async route => {
     const req = route.request();
     const url = new URL(req.url());
     if (url.pathname === '/localfile/create-folder') {
@@ -192,7 +291,8 @@ test('Files menu creates folders, creates files, and renames entries', async ({ 
   await expect(page.locator('#file-modal-breadcrumb')).toContainText('notes.txt');
 
   await page.getByRole('button', { name: 'Back' }).click();
-  await page.getByRole('button', { name: 'Rename README.md' }).click();
+  await page.getByRole('button', { name: 'Actions for README.md' }).click();
+  await page.locator('.fv-dir-action-menu:popover-open').getByRole('button', { name: 'Rename', exact: true }).click();
   await expect(page.locator('.fv-path-modal')).toBeVisible();
   await expect(page.locator('.fv-path-modal')).toContainText('Rename or move');
   await expect(page.getByLabel('Destination path')).toHaveValue('/tmp/work/project/README.md');
@@ -201,7 +301,8 @@ test('Files menu creates folders, creates files, and renames entries', async ({ 
   await expect(page.getByRole('link', { name: 'GUIDE.md' })).toBeVisible();
   await expect(page.getByRole('link', { name: 'README.md' })).toHaveCount(0);
 
-  await page.getByRole('button', { name: 'Rename GUIDE.md' }).click();
+  await page.getByRole('button', { name: 'Actions for GUIDE.md' }).click();
+  await page.locator('.fv-dir-action-menu:popover-open').getByRole('button', { name: 'Rename', exact: true }).click();
   await page.getByLabel('Destination path').fill('/tmp/work/project/src/GUIDE.md');
   await page.locator('.fv-path-modal').getByRole('button', { name: 'Rename' }).click();
   await expect(page.getByRole('link', { name: 'GUIDE.md' })).toHaveCount(0);
@@ -226,10 +327,8 @@ test('Files menu deletes files from rows and the open file view', async ({ page 
     { name: 'notes.txt', path: '/tmp/work/project/notes.txt', is_dir: false, size: 5, mtime: 1 },
     { name: 'src', path: '/tmp/work/project/src', is_dir: true, size: null, mtime: 1 },
   ];
-  await page.route('**/config/localfile-roots**', r => r.fulfill({
-    json: { roots: ['/tmp/work/project'] },
-  }));
-  await page.route(url => url.pathname.startsWith('/localfile'), async route => {
+  await mockFavorites(page, ['/tmp/work/project']);
+  await page.route(url => url.pathname.startsWith('/localfile') && url.pathname !== '/localfile/favorites', async route => {
     const req = route.request();
     const url = new URL(req.url());
     if (url.pathname === '/localfile/delete') {
@@ -270,7 +369,8 @@ test('Files menu deletes files from rows and the open file view', async ({ page 
   await page.getByRole('link', { name: '/tmp/work/project' }).click();
 
   await expect(page.getByRole('button', { name: 'Delete src' })).toHaveCount(0);
-  await page.getByRole('button', { name: 'Delete notes.txt' }).click();
+  await page.getByRole('button', { name: 'Actions for notes.txt' }).click();
+  await page.locator('.fv-dir-action-menu:popover-open').getByRole('button', { name: 'Delete', exact: true }).click();
   await expect(page.locator('.fv-path-modal')).toContainText("Delete notes.txt? This can't be undone.");
   await page.locator('.fv-path-modal').getByRole('button', { name: 'Delete' }).click();
   await expect(page.getByRole('link', { name: 'notes.txt' })).toHaveCount(0);
@@ -296,9 +396,7 @@ test('Files menu deletes files from rows and the open file view', async ({ page 
 test('mobile file browser header icons match compact editor action sizing', async ({ page }) => {
   await mockApp(page);
   await page.setViewportSize({ width: 390, height: 720 });
-  await page.route('**/config/localfile-roots**', r => r.fulfill({
-    json: { roots: ['/tmp/work/project'] },
-  }));
+  await mockFavorites(page, ['/tmp/work/project']);
   await page.route(url => url.pathname === '/localfile', route => {
     const path = new URL(route.request().url()).searchParams.get('path');
     if (path === '/tmp/work/project') {
@@ -333,14 +431,16 @@ test('mobile file browser header icons match compact editor action sizing', asyn
       create: sizeFor('Create file'),
       upload: sizeFor('Upload file'),
       save: sizeFor('Save'),
+      favorites: sizeFor('Favorite Files'),
     };
   });
   expect(sizes.create).toEqual({ width: '30px', height: '30px', fontSize: '20px' });
   expect(sizes.upload).toEqual(sizes.create);
   expect(sizes.save).toEqual(sizes.create);
+  expect(sizes.favorites).toEqual(sizes.create);
 });
 
-test('Files menu falls back to squid_home when roots endpoint is missing', async ({ page }) => {
+test('File picker falls back to squid_home when roots endpoint is missing', async ({ page }) => {
   await mockApp(page);
   await page.route('**/health', r => r.fulfill({
     json: { status: 'ok', squid_home: '/tmp/fresh/squid', backends: {} },
@@ -351,7 +451,7 @@ test('Files menu falls back to squid_home when roots endpoint is missing', async
   }));
 
   await page.goto('/');
-  await page.getByRole('button', { name: 'Files' }).click();
+  await page.evaluate(() => openFileViewer(null, null, null, null, null, { onPick() {} }));
 
   await expect(page.locator('#file-modal-box')).toBeVisible();
   await expect(page.locator('#file-modal-breadcrumb')).toHaveText('Files');
@@ -361,7 +461,7 @@ test('Files menu falls back to squid_home when roots endpoint is missing', async
 test('Files menu reports when opened against static UI without Squid API', async ({ page }) => {
   await mockApp(page);
   await page.route('**/health', r => r.fulfill({ status: 404, body: 'Not Found' }));
-  await page.route('**/config/localfile-roots**', r => r.fulfill({
+  await page.route('**/localfile/favorites', r => r.fulfill({
     status: 404,
     body: 'Not Found',
   }));
@@ -378,9 +478,7 @@ test('Files menu reports when opened against static UI without Squid API', async
 
 test('yaml example files open inline from the browser instead of downloading', async ({ page }) => {
   await mockApp(page);
-  await page.route('**/config/localfile-roots**', r => r.fulfill({
-    json: { roots: ['/tmp/work'] },
-  }));
+  await mockFavorites(page, ['/tmp/work']);
   await page.route(url => url.pathname === '/localfile', route => {
     const path = new URL(route.request().url()).searchParams.get('path');
     if (path === '/tmp/work') {
@@ -442,9 +540,7 @@ test('yaml example files open inline from the browser instead of downloading', a
 
 test('invalid DOCX files show an explicit download in the file view', async ({ page }) => {
   await mockApp(page);
-  await page.route('**/config/localfile-roots**', r => r.fulfill({
-    json: { roots: ['/tmp/work'] },
-  }));
+  await mockFavorites(page, ['/tmp/work']);
   await page.route(url => url.pathname === '/localfile', route => {
     const path = new URL(route.request().url()).searchParams.get('path');
     if (path === '/tmp/work') {
@@ -483,9 +579,7 @@ test('invalid DOCX files show an explicit download in the file view', async ({ p
 test('DOCX files show a text preview and download the original on request', async ({ page }) => {
   await mockApp(page);
   const document = require('node:fs').readFileSync(require.resolve('../fixtures/preview.docx'));
-  await page.route('**/config/localfile-roots**', r => r.fulfill({
-    json: { roots: ['/tmp/work'] },
-  }));
+  await mockFavorites(page, ['/tmp/work']);
   await page.route(url => url.pathname === '/localfile', route => {
     const path = new URL(route.request().url()).searchParams.get('path');
     if (path === '/tmp/work') {
@@ -520,7 +614,7 @@ test('DOCX files show a text preview and download the original on request', asyn
 test('navigating to a DOCX cancels the previous file’s pending edit history', async ({ page }) => {
   await mockApp(page);
   const document = require('node:fs').readFileSync(require.resolve('../fixtures/preview.docx'));
-  await page.route('**/config/localfile-roots**', route => route.fulfill({ json: { roots: ['/tmp/work'] } }));
+  await mockFavorites(page, ['/tmp/work']);
   let releaseHistory;
   const historyResponse = new Promise(resolve => { releaseHistory = resolve; });
   await page.route(url => url.pathname === '/localfile/history', async route => {
@@ -666,9 +760,7 @@ test('oversized text opens in a new tab when requested', async ({ page }) => {
 
 test('video files show inline controls and allow download after playback fails', async ({ page }) => {
   await mockApp(page);
-  await page.route('**/config/localfile-roots**', r => r.fulfill({
-    json: { roots: ['/tmp/work'] },
-  }));
+  await mockFavorites(page, ['/tmp/work']);
   let finishVideoRequest;
   const videoResponse = new Promise(resolve => { finishVideoRequest = resolve; });
   await page.route(url => url.pathname === '/localfile', async route => {
@@ -712,9 +804,7 @@ test('video files show inline controls and allow download after playback fails',
 
 test('md file shows preview button and renders preview inline', async ({ page }) => {
   await mockApp(page);
-  await page.route('**/config/localfile-roots**', r => r.fulfill({
-    json: { roots: ['/tmp/work'] },
-  }));
+  await mockFavorites(page, ['/tmp/work']);
   await page.route(url => url.pathname === '/localfile', route => {
     const url = new URL(route.request().url());
     const path = url.searchParams.get('path');
@@ -804,9 +894,7 @@ test('md file shows preview button and renders preview inline', async ({ page })
 
 test('html preview stays in file viewer and back returns to source', async ({ page }) => {
   await mockApp(page);
-  await page.route('**/config/localfile-roots**', r => r.fulfill({
-    json: { roots: ['/tmp/work'] },
-  }));
+  await mockFavorites(page, ['/tmp/work']);
   await page.route(url => url.pathname === '/localfile', route => {
     const url = new URL(route.request().url());
     const path = url.searchParams.get('path');
@@ -902,9 +990,7 @@ test('mobile Chat navigation skips the browser preview entry and Files restores 
 
 test('plain text file has no preview button', async ({ page }) => {
   await mockApp(page);
-  await page.route('**/config/localfile-roots**', r => r.fulfill({
-    json: { roots: ['/tmp/work'] },
-  }));
+  await mockFavorites(page, ['/tmp/work']);
   await page.route(url => url.pathname === '/localfile', route => {
     const path = new URL(route.request().url()).searchParams.get('path');
     if (path === '/tmp/work') {
@@ -935,9 +1021,7 @@ test('file editor keeps controls at top, highlights generic suffix files, discar
   await mockApp(page);
   await page.route('https://esm.sh/**', route => route.abort());
   let savedContent = 'server:\r\n  port: 8000\r\n';
-  await page.route('**/config/localfile-roots**', r => r.fulfill({
-    json: { roots: ['/tmp/work'] },
-  }));
+  await mockFavorites(page, ['/tmp/work']);
   await page.route(url => url.pathname === '/localfile/history', route => route.fulfill({
     json: {
       history: [{
@@ -1266,12 +1350,10 @@ test('mobile swipes do not traverse views without history', async ({ page }) => 
   await expect(page.locator('#view-files')).toHaveClass(/active/);
 });
 
-test('mobile edit YAML config link returns to Files on browser back', async ({ page }) => {
+test('mobile Settings navigation returns to Files on browser back', async ({ page }) => {
   await mockApp(page);
   await page.setViewportSize({ width: 390, height: 720 });
-  await page.route('**/config/localfile-roots**', r => r.fulfill({
-    json: { roots: ['/tmp/work'] },
-  }));
+  await mockFavorites(page, ['/tmp/work']);
   await page.route('**/config/yaml', r => r.fulfill({
     json: { content: 'agents: []\n', revision: 'rev-1', path: '/tmp/squid/config.yaml' },
   }));
@@ -1281,7 +1363,8 @@ test('mobile edit YAML config link returns to Files on browser back', async ({ p
   await page.locator('#hamburger-menu').getByRole('button', { name: 'Files' }).click();
   await expect(page.locator('#view-files')).toHaveClass(/active/);
 
-  await page.getByRole('link', { name: /Edit YAML config/ }).click();
+  await page.locator('#hamburger-btn').click();
+  await page.locator('#hamburger-menu').getByRole('button', { name: 'Settings' }).click();
   await expect(page.locator('#view-settings')).toHaveClass(/active/);
 
   await page.evaluate(() => history.back());
