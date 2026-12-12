@@ -21322,6 +21322,15 @@ function openFileViewer(initialPath, initialLine, initialEndLine, inlineContaine
   let pushedFileViewerHistory = false;
   let pushedFilePreviewHistory = false;
   let setDirUploadStatus = null;
+  let sortDirEntries = null;
+  const sortKey = 'squid_fv_sort';
+  let dirSort = { by: 'name', direction: 'asc' };
+  try {
+    const saved = JSON.parse(localStorage.getItem(sortKey));
+    if (['name', 'mtime', 'size'].includes(saved?.by) && ['asc', 'desc'].includes(saved.direction)) {
+      dirSort = saved;
+    }
+  } catch {}
   const initialSearch = viewerOpts?.search || '';
 
   // ── DOM ──────────────────────────────────────────────────────────────────────
@@ -21389,6 +21398,53 @@ function openFileViewer(initialPath, initialLine, initialEndLine, inlineContaine
 
   const actions = document.createElement('div');
   actions.className = 'fv-header-actions';
+  const sortBtn = document.createElement('button');
+  sortBtn.type = 'button';
+  sortBtn.className = 'fv-action-btn';
+  sortBtn.title = 'Sort files';
+  sortBtn.setAttribute('aria-label', sortBtn.title);
+  sortBtn.innerHTML = fvIcon('sort');
+  sortBtn.hidden = true;
+  const sortMenu = document.createElement('div');
+  sortMenu.className = 'fv-dir-action-menu';
+  sortMenu.popover = 'auto';
+  sortBtn.popoverTargetElement = sortMenu;
+  for (const [key, heading, options] of [
+    ['by', 'Sort by', [['name', 'Name'], ['mtime', 'Modified date'], ['size', 'Size']]],
+    ['direction', 'Order', [['asc', 'Ascending'], ['desc', 'Descending']]],
+  ]) {
+    const group = document.createElement('div');
+    group.setAttribute('role', 'group');
+    group.setAttribute('aria-label', heading);
+    const label = document.createElement('div');
+    label.className = 'fv-dir-action-name';
+    label.textContent = heading;
+    group.appendChild(label);
+    for (const [value, text] of options) {
+      const button = document.createElement('button');
+      button.type = 'button';
+      button.textContent = text;
+      sortMenu.addEventListener('beforetoggle', event => {
+        if (event.newState === 'open') button.setAttribute('aria-pressed', dirSort[key] === value);
+      });
+      button.addEventListener('click', () => {
+        if (key === 'by' && dirSort.by !== value) {
+          dirSort = { by: value, direction: value === 'name' ? 'asc' : 'desc' };
+        } else {
+          dirSort = { ...dirSort, [key]: value };
+        }
+        try { localStorage.setItem(sortKey, JSON.stringify(dirSort)); } catch {}
+        sortDirEntries?.(dirSort);
+        sortMenu.hidePopover();
+        sortBtn.focus();
+      });
+      group.appendChild(button);
+    }
+    sortMenu.appendChild(group);
+  }
+  sortMenu.addEventListener('beforetoggle', event => {
+    if (event.newState === 'open') _positionDirActionMenu(sortMenu, sortBtn);
+  });
   const previewBtn = document.createElement('button');
   previewBtn.className = 'fv-action-btn';
   previewBtn.title = 'Preview';
@@ -21465,7 +21521,7 @@ function openFileViewer(initialPath, initialLine, initialEndLine, inlineContaine
   closeBtn.title = 'Close';
   closeBtn.setAttribute('aria-label', 'Close');
   closeBtn.innerHTML = FV_ICON_CLOSE;
-  actions.append(newFolderBtn, newFileBtn, uploadBtn, previewBtn, historyBtn, editBtn, renameBtn, deleteBtn, cancelBtn, saveBtn, copyBtn, closeBtn);
+  actions.append(sortBtn, sortMenu, newFolderBtn, newFileBtn, uploadBtn, previewBtn, historyBtn, editBtn, renameBtn, deleteBtn, cancelBtn, saveBtn, copyBtn, closeBtn);
 
   // edit toolbar (shown only in edit mode, directly below the file viewer header)
   const editToolbar = document.createElement('div');
@@ -21608,6 +21664,7 @@ function openFileViewer(initialPath, initialLine, initialEndLine, inlineContaine
 
   function updateNav() {
     updatePickTmpShortcut();
+    sortBtn.hidden = !sortDirEntries;
     const wasAtPathEnd = breadcrumb.scrollWidth - breadcrumb.clientWidth - breadcrumb.scrollLeft <= 1;
     backBtn.disabled = navigation.index === 0;
     fwdBtn.disabled = navigation.index === navHistory.length - 1;
@@ -22002,7 +22059,7 @@ function openFileViewer(initialPath, initialLine, initialEndLine, inlineContaine
         closePathModal(null);
         return;
       }
-      if (e.key === 'Escape') closeModal();
+      if (e.key === 'Escape' && !sortMenu.matches(':popover-open')) closeModal();
     };
     if (imageSource) {
       modal.addEventListener('keydown', event => {
@@ -22600,6 +22657,9 @@ function openFileViewer(initialPath, initialLine, initialEndLine, inlineContaine
     fileViewerLoads.set(box, controller);
     const { signal } = controller;
     if (isInline) clearLoadError('files');
+    if (sortMenu.matches(':popover-open')) sortMenu.hidePopover();
+    sortDirEntries = null;
+    sortBtn.hidden = true;
     body.textContent = 'Loading…';
     try {
       if (imageSource) {
@@ -22673,8 +22733,8 @@ function openFileViewer(initialPath, initialLine, initialEndLine, inlineContaine
             pathIsText = false;
             webPreview = false;
             if (data.path !== path) path = data.path;
-            updateNav();
-            setDirUploadStatus = _renderDirListing(body, data, {
+            ({ sortDirEntries, setDirUploadStatus } = _renderDirListing(body, data, {
+              sort: dirSort,
               renameIcon: FV_ICON_RENAME,
               deleteIcon: FV_ICON_DELETE,
               onRename: entry => renameLocalPath(entry.path, entry.name, () => loadFile()),
@@ -22683,7 +22743,8 @@ function openFileViewer(initialPath, initialLine, initialEndLine, inlineContaine
               showContextAction: !pickOpts,
               showFavoriteAction: isInline,
               onPick: pickOpts ? entry => { pickOpts.onPick(entry.path); closeModal(); } : undefined,
-            });
+            }));
+            updateNav();
             return;
           }
         } catch {}
@@ -22756,7 +22817,31 @@ function _splitHighlightedLines(html) {
   return lines;
 }
 
-function _renderDirListing(container, data, opts = {}) {
+function _positionDirActionMenu(menu, button) {
+  const anchor = button.getBoundingClientRect();
+  menu.style.right = `${window.innerWidth - anchor.right}px`;
+  const spaceBelow = window.innerHeight - anchor.bottom;
+  const openAbove = spaceBelow < 240 && anchor.top > spaceBelow;
+  menu.style.maxHeight = `${Math.max(0, (openAbove ? anchor.top : spaceBelow) - 8)}px`;
+  menu.style.top = openAbove ? 'auto' : `${anchor.bottom}px`;
+  menu.style.bottom = openAbove ? `${window.innerHeight - anchor.top}px` : 'auto';
+}
+
+const fvNameCollator = new Intl.Collator(undefined, { sensitivity: 'base' });
+
+function _sortDirEntries(entries, { by, direction }) {
+  const sign = direction === 'asc' ? 1 : -1;
+  return [...entries].sort((a, b) => {
+    if (a.is_dir !== b.is_dir) return a.is_dir ? -1 : 1;
+    const nameOrder = fvNameCollator.compare(a.name, b.name);
+    if (by === 'name') return sign * nameOrder;
+    if (a[by] == null) return b[by] == null ? nameOrder : 1;
+    if (b[by] == null) return -1;
+    return sign * (a[by] - b[by]) || nameOrder;
+  });
+}
+
+function _renderDirListing(container, data, opts) {
   container.classList.remove('fv-web-preview-body');
   container.innerHTML = '';
 
@@ -22991,13 +23076,7 @@ function _renderDirListing(container, data, opts = {}) {
         menu.addEventListener('beforetoggle', event => {
           if (event.newState !== 'open') return;
           copyPath.textContent = 'Copy path';
-          const anchor = more.getBoundingClientRect();
-          menu.style.right = `${window.innerWidth - anchor.right}px`;
-          const spaceBelow = window.innerHeight - anchor.bottom;
-          const openAbove = spaceBelow < 240 && anchor.top > spaceBelow;
-          menu.style.maxHeight = `${Math.max(0, (openAbove ? anchor.top : spaceBelow) - 8)}px`;
-          menu.style.top = openAbove ? 'auto' : `${anchor.bottom}px`;
-          menu.style.bottom = openAbove ? `${window.innerHeight - anchor.top}px` : 'auto';
+          _positionDirActionMenu(menu, more);
         });
         row.append(more, menu);
       }
@@ -23006,14 +23085,21 @@ function _renderDirListing(container, data, opts = {}) {
     });
   }
 
-  filterInput.addEventListener('input', () => {
+  let sortedEntries;
+  function renderFilteredEntries() {
     const q = filterInput.value.trim().toLowerCase();
-    renderEntries(q ? data.entries.filter(e => e.name.toLowerCase().includes(q)) : data.entries);
-  });
+    renderEntries(q ? sortedEntries.filter(e => e.name.toLowerCase().includes(q)) : sortedEntries);
+  }
 
-  renderEntries(data.entries);
+  function sortDirEntries(sort) {
+    sortedEntries = _sortDirEntries(data.entries, sort);
+    renderFilteredEntries();
+  }
+
+  filterInput.addEventListener('input', renderFilteredEntries);
+  sortDirEntries(opts.sort);
   if (!isMobileViewport()) requestAnimationFrame(() => filterInput.focus());
-  return setUploadStatus;
+  return { sortDirEntries, setDirUploadStatus: setUploadStatus };
 }
 
 function _renderFileViewer(container, text, targetLine, endLine, path, changedLines = null) {

@@ -1498,3 +1498,50 @@ test('message documents share one mobile viewer with independent navigation and 
   await close.click();
   await expect(modal).toHaveCount(0);
 });
+
+test('directory sorting preserves the filter and remembers the order', async ({ page }) => {
+  await mockApp(page);
+  const path = '/tmp/sort';
+  await mockFavorites(page, [path]);
+  await page.route(url => url.pathname === '/localfile', route => route.fulfill({
+    json: {
+      type: 'directory',
+      path,
+      entries: [
+        { name: 'alpha.txt', path: path + '/alpha.txt', is_dir: false, size: 8, mtime: 8 },
+        { name: 'beta.txt', path: path + '/beta.txt', is_dir: false, size: 2, mtime: 4 },
+        { name: 'zeta.txt', path: path + '/zeta.txt', is_dir: false, size: 4, mtime: 10 },
+        { name: 'folder', path: path + '/folder', is_dir: true, size: null, mtime: 1 },
+        { name: 'missing.txt', path: path + '/missing.txt', is_dir: false, size: null, mtime: null },
+      ],
+    },
+  }));
+
+  await page.goto('/');
+  await page.getByRole('button', { name: 'Files', exact: true }).click();
+  await page.getByRole('link', { name: path, exact: true }).click();
+  const names = page.locator('.fv-dir-entry .fv-dir-name');
+  const sort = page.getByRole('button', { name: 'Sort files' });
+  const filter = page.getByRole('textbox', { name: 'Filter files' });
+  const choose = async name => {
+    await sort.click();
+    await page.getByRole('button', { name, exact: true }).click();
+  };
+
+  await expect(names).toHaveText(['folder/', 'alpha.txt', 'beta.txt', 'missing.txt', 'zeta.txt']);
+  await choose('Modified date');
+  await expect(names).toHaveText(['folder/', 'zeta.txt', 'alpha.txt', 'beta.txt', 'missing.txt']);
+  await filter.fill('.txt');
+  await choose('Size');
+  await expect(names).toHaveText(['alpha.txt', 'zeta.txt', 'beta.txt', 'missing.txt']);
+  await choose('Ascending');
+  await expect(names).toHaveText(['beta.txt', 'zeta.txt', 'alpha.txt', 'missing.txt']);
+  await expect(filter).toHaveValue('.txt');
+
+  await page.reload();
+  await page.getByRole('button', { name: 'Files', exact: true }).click();
+  await expect(names).toHaveText(['folder/', 'beta.txt', 'zeta.txt', 'alpha.txt', 'missing.txt']);
+  await sort.click();
+  await expect(page.getByRole('button', { name: 'Size', exact: true })).toHaveAttribute('aria-pressed', 'true');
+  await expect(page.getByRole('button', { name: 'Ascending', exact: true })).toHaveAttribute('aria-pressed', 'true');
+});

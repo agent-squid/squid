@@ -3249,6 +3249,8 @@ body {
   font: inherit;
   text-align: left;
 }
+.fv-dir-action-menu button[aria-pressed="true"] { color: var(--accent); }
+.fv-dir-action-menu button[aria-pressed="true"]::after { content: '✓' / ''; float: right; margin-left: 0.75rem; }
 .fv-dir-action-menu button:is(:hover, :focus-visible) { background: rgba(255,255,255,0.07); }
 .fv-dir-action-menu :is(.fv-dir-context-action, .fv-dir-favorite-action) {
   display: flex;
@@ -3266,12 +3268,17 @@ body {
 .fv-dir-favorite-active .material-symbols-outlined { color: var(--accent); }
 .fv-favorite-row {
   display: grid;
-  grid-template-columns: 24px minmax(0, 1fr);
+  grid-template-columns: max-content minmax(0, 1fr);
   align-items: center;
-  gap: 0.4rem;
+  gap: 0;
+  padding-inline-start: 0.75rem;
 }
 .fv-favorite-row > .fv-dir-entry-link { grid-column: 2; }
-.fv-favorite-row > .fv-favorite-star { width: 24px; height: 24px; }
+.fv-favorite-row > .fv-favorite-star {
+  width: 20px;
+  height: 24px;
+  justify-content: flex-start;
+}
 .fv-favorite-star,
 .fv-favorite-star:hover:not(:disabled) { color: var(--accent); }
 .fv-favorite-star .material-symbols-outlined { font-size: 14px; }
