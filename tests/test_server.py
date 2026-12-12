@@ -77,9 +77,9 @@ def test_validate_config_content_accepts_realtime_transport(tmp_path, transport)
     assert parsed["realtime"]["transport"] == transport
 
 
-def test_validate_config_content_defaults_realtime_transport_to_auto(tmp_path):
+def test_validate_config_content_defaults_realtime_transport_to_websocket(tmp_path):
     parsed = server._validate_config_content(_config_yaml(tmp_path))
-    assert server.realtime_transport(parsed) == "auto"
+    assert server.realtime_transport(parsed) == "websocket"
 
 
 def test_validate_config_content_accepts_absolute_shore_identity_dir(tmp_path):
@@ -1831,9 +1831,11 @@ def test_ollama_public_models_deduplicate_implicit_latest(monkeypatch):
     assert "qwen3.5-optimized:latest" in result["pulled_models"]
 
 
-def test_provider_static_quota_is_normalized_with_no_harness_involved():
+def test_provider_static_quota_is_normalized_with_no_harness_involved(monkeypatch):
+    provider = Provider(id="static-test", gauge=Gauge(type="static", text="Free tier", title="no reset"))
+    monkeypatch.setitem(providers_mod.PROVIDERS, provider.id, provider)
     client = PairedBrowserClient(server.app)
-    response = client.get("/quota/provider/opencode")
+    response = client.get(f"/quota/provider/{provider.id}")
 
     assert response.status_code == 200
     assert response.json() == {

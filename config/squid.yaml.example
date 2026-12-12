@@ -23,17 +23,6 @@ agent:
   # How long a native `!` shell command may run before Squid stops it (ADR-0038).
   shell_timeout: 120
 
-# Temporary migration control for ADR-0040. `auto` prefers WebSocket for
-# migrated live features and falls back to their compatibility SSE path.
-realtime:
-  transport: auto  # auto | websocket | sse
-  # Per-connection outbound queue depth before a slow client is closed (1013).
-  #outbound_queue_limit: 256
-  # Max inbound WebSocket frame size in bytes before frame_too_large (1009).
-  #max_frame_bytes: 262144
-  # Server-initiated ping interval in seconds (2 missed = dead-peer close).
-  #heartbeat_seconds: 20
-
 updates:
   # What to do when a newer AgentSquid release is available and the user restarts.
   # ask: prompt in the restart modal; always: run `pipx upgrade agentsquid`;
@@ -42,21 +31,6 @@ updates:
 
 # ADR-0054: worktree.enabled also enables bounded continuation sequences.
 # Parent completion and all repo syncs must succeed. See docs/continuations.md.
-# Agent-callable routes additionally require the explicit routes opt-in below.
-# Bounded local-work routes; restart required. No implicit harness setup.
-# Same-topic immediate Flow subset only; watch/task origins remain excluded.
-# Route fan-out, nested routes and continuations share these finite root limits.
-# See docs/routes.md for supported inputs, accounting and recovery semantics.
-routes:
-  enabled: false
-  max_turns: 16  # Allowed range 1–64
-  max_depth: 4  # Allowed range 1–8
-  max_seconds: 1800  # Allowed range 1–86400
-  turn_seconds: 300  # Allowed range 1–3600
-  concurrency: 4  # Allowed range 1–16
-  topic_concurrency: 8  # Allowed range 1–32
-  global_concurrency: 32  # Allowed range 1–128
-
 worktree:
   # Per-turn code-root isolation. Set enabled: false to write directly to code roots.
   enabled: true
@@ -99,29 +73,20 @@ worktree:
 # A harness is one of Squid's coded coding-agent CLI integrations. The
 # supported harness set is fixed in code; these YAML entries configure each
 # harness's defaults. A named agent picks harness + provider + model + cwd
-# directly in the UI. There is no `backends:` section anymore.
+# directly in the UI. Choose effort there for Claude Code, Codex, or Antigravity.
+# The default effort uses the CLI default. There is no `backends:` section anymore.
 harnesses:
   claudecode:
     protocol:
       type: oneshot-cli
     default_provider: anthropic
     supported_apis: [/v1/messages]
-    effort:
-      args: ["--effort", "{value}"]
-      levels: {low: Low, medium: Medium, high: High, xhigh: Xhigh, max: Max}
 
   codex:
     protocol:
       type: oneshot-cli
     default_provider: openai
     supported_apis: [/v1/responses]
-    # Native values -> dropdown labels. Default sends no override.
-    effort:
-      args: ["-c", 'model_reasoning_effort="{value}"']
-      levels: {low: Low, medium: Medium, high: High, xhigh: Xhigh}
-      # Exact model overrides win over provider overrides; {} disables effort.
-      # models: {my-model: {low: Quick, high: Thorough}}
-      # providers: {my-provider: {}}
 
   antigravity:
     protocol: {type: oneshot-cli}
@@ -155,8 +120,8 @@ harnesses:
 # identity for its gauge), base_url, auth (api_key or subscription), gauge,
 # and an optional `models:` suggestion list for the agent-creation dropdown
 # (freeform entry always works too — this list is never server-validated).
-# Use gauge: squid for local providers and enterprise accounts whose quota
-# cannot be fetched reliably. It shows seven days of tokens recorded by Squid.
+# Use gauge: squid for local and hosted providers without a native quota gauge.
+# It shows seven days of tokens recorded by Squid.
 providers:
   # Native agy login; models come from `agy models` or its configured default.
   google:
@@ -229,10 +194,7 @@ providers:
     label: OpenCode
     color: "#CFCECD"
     auth: {type: subscription}
-    gauge:
-      type: static
-      text: Free tier
-      title: no reset
+    gauge: squid
     supported_apis: [/v1/chat/completions, /v1/messages]
 
   # NVIDIA NIM — free access to top open models via an NVIDIA API key. This
@@ -251,10 +213,7 @@ providers:
     # id must stay "nvidia" — the pi harness embeds it as the "provider/model"
     # prefix in --model (see https://pi.dev/docs/latest/providers), and
     # opencode's -m uses the same "provider/model" convention.
-    gauge:
-      type: static
-      text: Free tier
-      title: no reset
+    gauge: squid
     models:
       - deepseek-ai/deepseek-v4-pro
       - nvidia/nemotron-4-340b
@@ -300,10 +259,7 @@ providers:
   #   auth:
   #     type: api_key
   #     api_key: {env: FIREWORKS_API_KEY}
-  #   gauge:
-  #     type: static
-  #     text: Pay as you go
-  #     title: no reset
+  #   gauge: squid
   #   models: [accounts/fireworks/models/deepseek-v3p1]
 
   # Baseten Model APIs through its Anthropic-compatible transport.
@@ -318,10 +274,7 @@ providers:
   #   auth:
   #     type: api_key
   #     api_key: {env: BASETEN_API_KEY}
-  #   gauge:
-  #     type: static
-  #     text: Pay as you go
-  #     title: no reset
+  #   gauge: squid
   #   models: [deepseek-ai/DeepSeek-V4-Pro]
 
   # Canonical base_url/auth.api_key fields are translated into harness-native

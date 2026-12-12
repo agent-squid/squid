@@ -2905,7 +2905,7 @@ body {
   background: var(--bg);
   min-width: 0;
 }
-.fv-nav-btns { display: flex; gap: 0.05rem; flex-shrink: 0; }
+.fv-nav-btns:not([hidden]) { display: flex; gap: 0.05rem; flex-shrink: 0; }
 .fv-nav-btn {
   display: inline-flex;
   align-items: center;
@@ -3024,7 +3024,17 @@ body {
   white-space: pre-wrap;
   overflow-wrap: anywhere;
 }
-.fv-image-preview,
+.fv-image-preview {
+  position: relative;
+  height: 100%;
+  touch-action: none;
+}
+.fv-image-preview > .media-zoom-viewport {
+  box-sizing: border-box;
+  height: 100%;
+  padding-block: 44px;
+}
+.fv-image-preview .media-zoom-viewport > div,
 .fv-video-preview {
   display: flex;
   align-items: center;

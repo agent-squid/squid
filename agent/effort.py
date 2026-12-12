@@ -6,6 +6,8 @@ DEFAULT_EFFORT = {
               "levels": {v: v.capitalize() for v in ("low", "medium", "high", "xhigh")}},
     "claudecode": {"args": ["--effort", "{value}"],
                    "levels": {v: v.capitalize() for v in ("low", "medium", "high", "xhigh", "max")}},
+    "antigravity": {"args": ["--effort", "{value}"],
+                    "levels": {v: v.capitalize() for v in ("none", "low", "medium", "high", "xhigh", "max")}},
 }
 
 def validate_effort_config(raw) -> dict:

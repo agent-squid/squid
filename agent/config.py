@@ -43,7 +43,7 @@ def _config_section(config: dict, name: str) -> dict:
 
 def realtime_transport(config: dict) -> str:
     realtime = _config_section(config, "realtime")
-    transport = realtime.get("transport", "auto")
+    transport = realtime.get("transport", "websocket")
     if transport not in {"auto", "websocket", "sse"}:
         raise ValueError("realtime.transport must be one of: auto, websocket, sse")
     return transport

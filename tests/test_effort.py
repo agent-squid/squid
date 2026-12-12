@@ -39,3 +39,12 @@ def test_agent_effort_round_trip_and_validation(tmp_path, monkeypatch):
     body["effort"] = None
     assert client.post("/config/agents", json=body).status_code == 200
     assert stats_db.get_agent("effort-test")["effort"] is None
+
+
+def test_antigravity_effort_defaults(monkeypatch):
+    monkeypatch.setitem(harnesses._HARNESS_CONFIG, "antigravity", {})
+    levels = effort.effort_levels("antigravity", "google", None)
+    assert list(levels) == ["none", "low", "medium", "high", "xhigh", "max"]
+    assert effort.effort_args("antigravity", "google", None, None) == ()
+    assert effort.effort_args("antigravity", "google", None, "none") == ("--effort", "none")
+    assert effort.effort_args("antigravity", "google", None, "high") == ("--effort", "high")

@@ -110,7 +110,14 @@ test('response images open a zoomable viewer and return focus on close', async (
   const expand = inlineControls.getByRole('button', { name: 'Expand image' });
   await expand.click();
   const viewer = page.getByRole('dialog', { name: 'Image viewer' });
-  const viewport = viewer.locator('.media-zoom-viewport');
+  await expect(viewer).toHaveId('file-modal-box');
+  const close = viewer.getByRole('button', { name: 'Close', exact: true });
+  const viewport = viewer.locator('#file-modal-body .media-zoom-viewport');
+  await expect(close).toBeFocused();
+  await page.keyboard.press('Shift+Tab');
+  await expect(viewport).toBeFocused();
+  await page.keyboard.press('Tab');
+  await expect(close).toBeFocused();
   const canvas = viewport.locator(':scope > div');
   await expect(viewer.getByRole('img', { name: 'Example image' })).toBeVisible();
   const desktopBounds = await viewer.boundingBox();
@@ -156,9 +163,10 @@ test('response images open a zoomable viewer and return focus on close', async (
   await page.setViewportSize({ width: 390, height: 844 });
   await expect.poll(() => viewer.boundingBox()).toEqual({ x: 0, y: 0, width: 390, height: 844 });
   const imageBounds = await viewer.getByRole('img', { name: 'Example image' }).boundingBox();
-  expect(imageBounds.x * 2 + imageBounds.width).toBeCloseTo(390);
-  expect(imageBounds.y * 2 + imageBounds.height).toBeCloseTo(844);
-  await viewer.getByRole('button', { name: 'Close image viewer' }).click();
+  expect(imageBounds.x * 2 + imageBounds.width).toBeCloseTo(390, 0);
+  const previewBounds = await viewport.boundingBox();
+  expect(imageBounds.y * 2 + imageBounds.height).toBeCloseTo(previewBounds.y * 2 + previewBounds.height, 0);
+  await viewer.getByRole('button', { name: 'Close', exact: true }).click();
   await expect(viewer).toHaveCount(0);
 });
 
@@ -831,6 +839,15 @@ test('auto transport falls back when websocket opens but never subscribes', asyn
 test('auto transport does not resubmit a command that times out after send', async ({ page }) => {
   test.setTimeout(15_000);
   await page.addInitScript(() => {
+    const schedule = window.setTimeout.bind(window);
+    let shortenDeadline = true;
+    window.setTimeout = (callback, delay, ...args) => {
+      if (shortenDeadline && delay === 5 * 60 * 1000) {
+        shortenDeadline = false;
+        return schedule(callback, 5000, ...args);
+      }
+      return schedule(callback, delay, ...args);
+    };
     class StalledResultWebSocket {
       static CONNECTING = 0;
       static OPEN = 1;
@@ -873,6 +890,15 @@ test('auto transport does not resubmit a command that times out after send', asy
 test('process row appearing just after command timeout keeps the turn recovering', async ({ page }) => {
   test.setTimeout(25_000);
   await page.addInitScript(() => {
+    const schedule = window.setTimeout.bind(window);
+    let shortenDeadline = true;
+    window.setTimeout = (callback, delay, ...args) => {
+      if (shortenDeadline && delay === 5 * 60 * 1000) {
+        shortenDeadline = false;
+        return schedule(callback, 5000, ...args);
+      }
+      return schedule(callback, delay, ...args);
+    };
     class StalledResultWebSocket {
       static CONNECTING = 0;
       static OPEN = 1;
@@ -889,7 +915,9 @@ test('process row appearing just after command timeout keeps the turn recovering
         if (frame.type === 'subscribe') {
           setTimeout(() => this.receive({ v: 1, type: 'subscribed', payload: {} }));
         }
-        // chat.start never gets a command.result — client-side 5s timeout fires.
+        if (frame.type === 'chat.start') {
+          setTimeout(() => { window.acceptedProcessVisible = true; }, 5500);
+        }
       }
       receive(frame) { this.onmessage?.({ data: JSON.stringify(frame) }); }
       close() { this.readyState = 3; this.onclose?.(); }
@@ -900,10 +928,9 @@ test('process row appearing just after command timeout keeps the turn recovering
   // command timeout, as can happen while the server is restarting.
   await page.addInitScript(() => {
     const realFetch = window.fetch.bind(window);
-    const startedAt = Date.now();
     window.fetch = (url, opts) => {
       if (url === '/processes') {
-        const rows = Date.now() - startedAt >= 5500
+        const rows = window.acceptedProcessVisible
           ? [{ topic: 'default', agent: 'claude', adhoc: true, msg_id: 989, state: 'running' }]
           : [];
         return Promise.resolve(new Response(JSON.stringify(rows), {
@@ -925,56 +952,95 @@ test('process row appearing just after command timeout keeps the turn recovering
   await expect(page.locator(MSG_ERROR)).toHaveCount(0);
 });
 
-test('late websocket start result avoids a timeout error and reconciles discovered duplicate', async ({ page }) => {
-  test.setTimeout(15_000);
-  await page.addInitScript(() => {
-    class LateResultWebSocket {
-      static CONNECTING = 0;
-      static OPEN = 1;
-      constructor() {
-        this.readyState = LateResultWebSocket.CONNECTING;
-        setTimeout(() => {
-          this.readyState = LateResultWebSocket.OPEN;
-          this.onopen?.();
-          this.receive({ v: 1, type: 'hello', payload: { cursor: 0 } });
-        });
-      }
-      send(data) {
-        const frame = JSON.parse(data);
-        if (frame.type === 'subscribe') {
-          setTimeout(() => this.receive({ v: 1, type: 'subscribed', payload: {} }));
-        } else if (frame.type === 'chat.start') {
-          setTimeout(() => this.receive({
-            v: 1, type: 'message.changed', event_id: 1, msg_id: 89,
-            scope: { topic: 'squid', agent: 'claude' },
-            payload: { id: 89, role: 'assistant', status: 'pending', content: '' },
-          }), 5100);
-          setTimeout(() => this.receive({
-            v: 1, type: 'command.result', request_id: frame.request_id,
-            payload: { ok: true, msg_id: 89, flow_run_id: null },
-          }), 5300);
+for (const { timedOut, status, label } of [
+  { timedOut: false, status: 'done', label: 'before timeout' },
+  { timedOut: true, status: 'done', label: 'after timeout' },
+  { timedOut: false, status: 'error', label: 'after discovery of a failed turn' },
+  { timedOut: false, status: 'cancelled', label: 'after discovery of a cancelled turn' },
+]) {
+  test(`WebSocket start reply reconciles a discovered turn ${label}`, async ({ page }) => {
+    test.setTimeout(15_000);
+    await page.addInitScript(timedOut => {
+      const schedule = window.setTimeout.bind(window);
+      // Shorten the five-minute chat.start deadline for this test.
+      let shortenDeadline = timedOut;
+      window.setTimeout = (callback, delay, ...args) => {
+        if (shortenDeadline && delay === 5 * 60 * 1000) {
+          shortenDeadline = false;
+          return schedule(callback, 500, ...args);
         }
+        return schedule(callback, delay, ...args);
+      };
+      class LateResultWebSocket {
+        static CONNECTING = 0;
+        static OPEN = 1;
+        constructor() {
+          this.readyState = LateResultWebSocket.CONNECTING;
+          setTimeout(() => {
+            this.readyState = LateResultWebSocket.OPEN;
+            this.onopen?.();
+            this.receive({ v: 1, type: 'hello', payload: { cursor: 0 } });
+          });
+        }
+        send(data) {
+          const frame = JSON.parse(data);
+          if (frame.type === 'subscribe') {
+            setTimeout(() => this.receive({ v: 1, type: 'subscribed', payload: {} }));
+          } else if (frame.type === 'chat.start') {
+            setTimeout(() => this.receive({
+              v: 1, type: 'message.changed', event_id: 1, msg_id: 89,
+              scope: { topic: 'squid', agent: 'claude' },
+              payload: { id: 89, role: 'assistant', status: 'pending', content: '' },
+            }), 600);
+            window.deliverLateStartResult = () => this.receive({
+              v: 1, type: 'command.result', request_id: frame.request_id,
+              payload: { ok: true, msg_id: 89, flow_run_id: null },
+            });
+          }
+        }
+        receive(frame) { this.onmessage?.({ data: JSON.stringify(frame) }); }
+        close() { this.readyState = 3; this.onclose?.(); }
       }
-      receive(frame) { this.onmessage?.({ data: JSON.stringify(frame) }); }
-      close() { this.readyState = 3; this.onclose?.(); }
+      window.WebSocket = LateResultWebSocket;
+    }, timedOut);
+    await mockBackend(page);
+    await page.route('**/config/realtime', route => route.fulfill({ json: { transport: 'websocket' } }));
+    let completed = !timedOut;
+    const content = status === 'done' ? 'Recovered authoritative response'
+      : status === 'error' ? 'Agent execution failed' : 'Cancelled';
+    await page.route('**/chat/89/status', route => route.fulfill({ json: {
+      id: 89, topic: 'squid', status: completed ? status : 'pending',
+      content: completed ? content : '', agent: 'claude',
+      session_id: 'late-session', session_turn_count: 1, completed_at: new Date().toISOString(),
+    } }));
+
+    await page.goto('/');
+    await page.evaluate(() => {
+      const original = sendMessage;
+      sendMessage = async (...args) => {
+        const result = await original(...args);
+        window.submittedTurnResult = result;
+        return result;
+      };
+    });
+    await sendMsg(page, '#squid@claude delayed start reply');
+    if (timedOut) {
+      await expect(page.locator(THINKING)).toHaveCount(2);
+    } else {
+      await expect(page.locator(RESPONSE)).toContainText(content);
     }
-    window.WebSocket = LateResultWebSocket;
+    completed = true;
+    await page.evaluate(() => window.deliverLateStartResult());
+    if (!timedOut) {
+      await expect.poll(() => page.evaluate(() => window.submittedTurnResult)).toMatchObject({ msgId: 89 });
+    }
+
+    await expect(page.locator(RESPONSE)).toContainText(content, { timeout: 7000 });
+    await expect(page.locator(MSG_ERROR)).toHaveCount(status === 'done' ? 0 : 1);
+    await expect(page.locator(THINKING)).toHaveCount(0);
+    await expect(page.locator(RESPONSE)).toHaveCount(1);
   });
-  await mockBackend(page);
-  await page.route('**/config/realtime', route => route.fulfill({ json: { transport: 'websocket' } }));
-  await page.route('**/chat/89/status', route => route.fulfill({ json: {
-    id: 89, topic: 'squid', status: 'done', content: 'Recovered authoritative response', agent: 'claude',
-    session_id: 'late-session', session_turn_count: 1, completed_at: new Date().toISOString(),
-  } }));
-
-  await page.goto('/');
-  await sendMsg(page, 'late authoritative result');
-
-  await expect(page.locator(RESPONSE)).toContainText('Recovered authoritative response', { timeout: 7000 });
-  await expect(page.locator(MSG_ERROR)).toHaveCount(0);
-  await expect(page.locator(THINKING)).toHaveCount(0);
-  await expect(page.locator(RESPONSE)).toHaveCount(1);
-});
+}
 
 test('auto transport does not resubmit a rejected websocket command over HTTP', async ({ page }) => {
   await page.addInitScript(() => {
@@ -2251,6 +2317,47 @@ test.describe('response bubble', () => {
     await expect(page.locator('#file-modal-body .fv-changed')).toContainText('const opened = true;');
   });
 
+  test('GitDiff opens binary media in the file viewer', async ({ page }) => {
+    await page.route('**/localfile?**', route => route.fulfill({
+      contentType: 'image/png',
+      body: Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jP1sAAAAASUVORK5CYII=', 'base64'),
+    }));
+    await page.route('**/chat', route => route.fulfill({
+      status: 200, headers: SSE_HEADERS,
+      body: sse(
+        META,
+        { event: 'tool', data: {
+          name: 'GitDiff',
+          repo: '/tmp/repo',
+          file_count: 4,
+          files: [
+            { status: 'A', path: 'images/screenshot.png', binary: true },
+            { status: 'M', path: 'videos/clip.mp4', binary: true },
+            { status: 'A', path: 'archive.zip', binary: true },
+            { status: 'D', path: 'images/removed.png', binary: true },
+          ],
+        } },
+        { data: 'Done' },
+        DONE,
+      ),
+    }));
+
+    await sendMsg(page);
+    await expect(page.getByRole('button', { name: 'Open videos/clip.mp4 in file viewer' })).toBeVisible();
+    await expect(page.getByRole('button', { name: 'Open archive.zip in file viewer' })).toHaveCount(0);
+    await expect(page.getByRole('button', { name: 'Open images/removed.png in file viewer' })).toHaveCount(0);
+    await page.getByRole('button', { name: 'Open images/screenshot.png in file viewer' }).click();
+    const preview = page.locator('#file-modal-body').getByRole('img', { name: 'screenshot.png' });
+    await expect(preview).toBeVisible();
+    await expect.poll(() => preview.evaluate(img => img.naturalWidth)).toBe(1);
+    const viewer = page.getByRole('dialog', { name: 'File viewer' });
+    await viewer.getByRole('button', { name: 'Zoom in' }).click();
+    const canvas = viewer.locator('.media-zoom-viewport > div');
+    await expect(canvas).toHaveCSS('transform', 'matrix(1.25, 0, 0, 1.25, 0, 0)');
+    await viewer.getByRole('button', { name: 'Reset image view' }).click();
+    await expect(canvas).toHaveCSS('transform', 'matrix(1, 0, 0, 1, 0, 0)');
+  });
+
   test('GitDiff file-open control is visible for mjs text diffs', async ({ page }) => {
     await page.route('**/chat', route => route.fulfill({
       status: 200, headers: SSE_HEADERS,
@@ -2824,6 +2931,43 @@ test.describe('response bubble', () => {
     await expect(page.locator(RESPONSE).filter({ hasText: 'Recovered final response' })).toBeVisible({ timeout: 8_000 });
     await expect(page.locator(MSG_ERROR).filter({ hasText: 'Response interrupted.' })).not.toBeAttached();
     expect(statusCalls).toBeGreaterThanOrEqual(3);
+  });
+
+  test('a late status poll cannot overwrite a completed response', async ({ page }) => {
+    await page.route('**/chat', route => route.fulfill({
+      status: 200,
+      headers: { ...SSE_HEADERS, 'X-Squid-Msg-Id': '90' },
+      body: '',
+    }));
+
+    let statusCalls = 0;
+    let holdPoll;
+    const heldPoll = new Promise(resolve => { holdPoll = resolve; });
+    await page.route('**/chat/90/status', route => {
+      statusCalls++;
+      if (statusCalls === 1) return route.fulfill({ json: { status: 'pending' } });
+      if (statusCalls === 2) {
+        holdPoll(route);
+        return;
+      }
+      return route.fulfill({ json: {
+        id: 90, topic: 'default', agent: 'claude', status: 'done', content: 'Recovered final response',
+      } });
+    });
+
+    await sendMsg(page);
+    await expect.poll(() => statusCalls).toBe(1);
+    const thinking = await page.locator(THINKING).elementHandle();
+    await page.evaluate(() => { window.delayedStatusPoll = _activePollImmediate(); });
+    const delayed = await heldPoll;
+    await page.evaluate(() => _activePollImmediate());
+    await expect(page.locator(RESPONSE)).toContainText('Recovered final response');
+
+    await delayed.fulfill({ json: { status: 'error', content: 'Stale status error' } });
+    await page.evaluate(() => window.delayedStatusPoll);
+    expect(await thinking.evaluate(el => el.classList.contains('msg-thinking-done'))).toBe(false);
+    await expect(page.locator(RESPONSE)).toContainText('Recovered final response');
+    await expect(page.locator(MSG_ERROR)).toHaveCount(0);
   });
 
   test('stream error after partial content keeps partial in thinking bubble only', async ({ page }) => {

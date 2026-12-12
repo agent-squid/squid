@@ -623,7 +623,7 @@ const VIEW_LABELS = {
 };
 let _activeMediaViewer = null;
 let _closingMediaViewerHistory = false;
-let _closingDocumentViewerHistory = false;
+let _closingFileViewerHistory = false;
 let _mobileViewHistoryDepth = 0;
 let _mobileViewHistorySkip = 0;
 
@@ -724,8 +724,8 @@ function initMobileViewNavigation() {
   if (history.replaceState) history.replaceState({ squidView: currentView }, '', location.href);
 
   window.addEventListener('popstate', e => {
-    if (_closingDocumentViewerHistory) {
-      _closingDocumentViewerHistory = false;
+    if (_closingFileViewerHistory) {
+      _closingFileViewerHistory = false;
       return;
     }
     if (_closingMediaViewerHistory) {
@@ -7291,6 +7291,7 @@ async function sendMessage(text, opts = {}) {
     const MAX_POLLS = 960;  // 32 min at 2s intervals — covers 30 min default timeout
     let count = 0;
     const timeoutFallback = () => {
+      if (completedFromStatus || completionRendered) return;
       completedFromStatus = true;
       stopStatusFallback();
       if (raw || firstDataReceived) {
@@ -7305,13 +7306,13 @@ async function sendMessage(text, opts = {}) {
       count++;
       try {
         const data = await readTurnStatus(id);
+        if (completedFromStatus || completionRendered) return;
         if (!data) {
           if (count >= MAX_POLLS) timeoutFallback();
           return;
         }
         if (data.status === 'done') {
           liveBookmarkState = data.bookmarked;
-          if (completionRendered || completedFromStatus) return;
           resolvedAgent = data.agent || resolvedAgent;
           const completedSessionId = data.session_id || data.stats?.session_id || lastSessionId;
           if (completedSessionId && !adhoc) _sessionIds[`${topic}@${resolvedAgent || '_'}`] = completedSessionId;
@@ -7388,6 +7389,11 @@ async function sendMessage(text, opts = {}) {
           turnStatus = 'error';
           stopStatusFallback();
           liveBookmarkState = data.bookmarked;
+          if (adoptCompletedBubbleRenderedElsewhere()) {
+            controller.abort();
+            finalizeQuotaTracking();
+            return;
+          }
           if (!String(data.content || '').trim() && !bookmarkOnlyHistory) {
             removeThinking();
             controller.abort();
@@ -7412,7 +7418,9 @@ async function sendMessage(text, opts = {}) {
           turnStatus = 'cancelled';
           stopStatusFallback();
           liveBookmarkState = data.bookmarked;
-          renderCancelledThinking(cancelledTurnLabel(data.content));
+          if (!adoptCompletedBubbleRenderedElsewhere()) {
+            renderCancelledThinking(cancelledTurnLabel(data.content));
+          }
           if (data.session_turn_count != null) {
             liveSessionTurnCount = parseInt(data.session_turn_count, 10) || liveSessionTurnCount;
             resolvedAgent = data.agent || resolvedAgent;
@@ -7585,6 +7593,11 @@ async function sendMessage(text, opts = {}) {
         acceptChatStart(result.context_ids);
         markSessionContextPending();
         detachedPolling = true;
+        // Discovery can render a completed turn before its start reply arrives.
+        if (messages.querySelector(`.msg.assistant.history-item[data-msg-id="${msgId}"]:not(.msg-thinking)`)) {
+          startStatusFallback(msgId);
+          return { flowRunId, msgId };
+        }
         // From here on, the WS reconnect flow (not this closure's thinking-preview
         // machinery) owns the wip bubble's lifecycle — including removing/replacing
         // it on completion. Mark thinkingFrozen so the early "reveal thinking bubble"
@@ -7971,7 +7984,9 @@ async function sendMessage(text, opts = {}) {
       const recoveredSubmittedTurn = err.realtimeCommandTimedOut
         ? await waitForSubmittedTurnRecovery()
         : false;
-      if (msgId || recoveredSubmittedTurn || await recoverMsgIdFromProcesses()) {
+      const recovering = msgId || recoveredSubmittedTurn || await recoverMsgIdFromProcesses();
+      if (completedFromStatus || completionRendered) return { flowRunId, msgId };
+      if (recovering || msgId) {
         detachedPolling = true;
         statusBuf += (statusBuf ? '\n' : '') + 'Connection interrupted — recovering…';
         updateThinkingPreview();
@@ -9137,7 +9152,8 @@ function makeToolBlock(tool, msgId, timestamp, messageTopic = null) {
       const _absPath = file.path
         ? (file.path.startsWith('/') ? file.path : sourceRepo ? sourceRepo + '/' + file.path : null)
         : null;
-      if (status !== 'D' && _absPath && !isBinary && !worktreeBlocked) {
+      const canOpen = !isBinary || _isMediaPreviewPath(_absPath);
+      if (status !== 'D' && _absPath && canOpen && !worktreeBlocked) {
         const openBtn = document.createElement('button');
         openBtn.type = 'button';
         openBtn.className = 'gitdiff-file-open';
@@ -11512,22 +11528,37 @@ function addStats(bubble, stats, timestamp) {
   return el;
 }
 
-function fmtNum(n, whole = false) {
+function fmtNum(n) {
   const value = Number(n) || 0;
   const abs = Math.abs(value);
+  if (abs >= 1_000_000_000) {
+    return (value / 1_000_000_000).toLocaleString(undefined, {
+      minimumFractionDigits: 2,
+      maximumFractionDigits: 2,
+    }) + 'B';
+  }
   if (abs >= 1_000_000) {
     return (value / 1_000_000).toLocaleString(undefined, {
-      minimumFractionDigits: whole ? 0 : 2,
-      maximumFractionDigits: whole ? 0 : 2,
+      minimumFractionDigits: 2,
+      maximumFractionDigits: 2,
     }) + 'M';
   }
   if (abs >= 1000) {
     return (value / 1000).toLocaleString(undefined, {
-      minimumFractionDigits: whole ? 0 : 1,
-      maximumFractionDigits: whole ? 0 : 1,
+      minimumFractionDigits: 1,
+      maximumFractionDigits: 1,
     }) + 'K';
   }
   return Math.round(value).toLocaleString();
+}
+
+function fmtUsageTotal(total) {
+  const units = ['', 'K', 'M', 'B', 'T', 'P', 'E'];
+  let unit = 0;
+  while (Math.round(total / 1000 ** unit) >= 1000 && unit < units.length - 1) {
+    unit++;
+  }
+  return Math.round(total / 1000 ** unit) + units[unit];
 }
 
 function fmtAxisNum(n) {
@@ -12136,7 +12167,7 @@ function renderSquidUsage(days) {
   const totals = days.map(day => day.input_tokens + day.output_tokens);
   const total = totals.reduce((sum, tokens) => sum + tokens, 0);
   const peak = Math.max(1, ...totals);
-  label.textContent = `${fmtNum(total, true)} · 7d`;
+  label.textContent = `${fmtUsageTotal(total)} · 7d`;
   button.title = `Squid usage · ${total.toLocaleString()} tokens`;
   for (const tokens of totals) {
     const bar = document.createElement('span');
@@ -21173,6 +21204,10 @@ function _isWebPreviewPath(path) {
   return _WEB_PREVIEW_EXTS.has(ext);
 }
 
+function _isMediaPreviewPath(path) {
+  return /\.(?:avif|bmp|gif|ico|jpe?g|png|svg|webp|m4v|mov|mp4|ogv|webm)$/i.test(path || '');
+}
+
 function _isMarkdownPath(path) {
   const ext = (path.split('.').pop() || '').toLowerCase();
   return ext === 'md' || ext === 'markdown';
@@ -21240,6 +21275,8 @@ function openFileViewer(initialPath, initialLine, initialEndLine, inlineContaine
 
   const isInline = !!inlineContainer;
   const documentViewer = !isInline && !!viewerOpts?.documentViewer;
+  const imageSource = viewerOpts?.imageSource;
+  const restoreHistoryOnClose = documentViewer || !!imageSource;
   function documentPreview(filePath, fileLine) {
     if (!documentViewer || fileLine || _isSquidWorktreePath(filePath || '')) return;
     if (_isHtmlPreviewPath(filePath)) return 'web';
@@ -21258,6 +21295,7 @@ function openFileViewer(initialPath, initialLine, initialEndLine, inlineContaine
   let changedLines = initialChangedLines;
   let pathKind = path ? null : 'roots';
   let pathIsText = false;
+  let pathIsImage = false;
   let fileText = '';
   let markdownPreview = preview === 'markdown';
   let webPreview = preview === 'web';
@@ -21280,6 +21318,9 @@ function openFileViewer(initialPath, initialLine, initialEndLine, inlineContaine
     if (documentViewer) modal.dataset.documentViewer = '';
     box = document.createElement('div');
     box.id = 'file-modal-box';
+    box.setAttribute('role', 'dialog');
+    box.setAttribute('aria-modal', 'true');
+    box.setAttribute('aria-label', imageSource ? 'Image viewer' : 'File viewer');
   }
 
   const header = document.createElement('div');
@@ -21425,6 +21466,7 @@ function openFileViewer(initialPath, initialLine, initialEndLine, inlineContaine
   findPopover.hidden = true;
   editToolbar.append(editTools, editStatus);
 
+  if (imageSource) navBtns.hidden = true;
   header.append(navBtns, breadcrumb, actions);
 
   const pickHint = document.createElement('p');
@@ -21564,7 +21606,7 @@ function openFileViewer(initialPath, initialLine, initialEndLine, inlineContaine
       uploadBtn.hidden = true;
       copyBtn.hidden = true;
       deleteBtn.hidden = true;
-      breadcrumb.textContent = 'Files';
+      breadcrumb.textContent = imageSource ? imageSource.alt || 'Image' : 'Files';
       breadcrumbPath = null;
       return;
     }
@@ -21576,7 +21618,7 @@ function openFileViewer(initialPath, initialLine, initialEndLine, inlineContaine
     uploadBtn.hidden = !isDirectory;
     renameBtn.hidden = false;
     deleteBtn.hidden = !isFile;
-    previewBtn.hidden = !isFile || !_isWebPreviewPath(path);
+    previewBtn.hidden = !isFile || pathIsImage || !_isWebPreviewPath(path);
     updatePreviewButtonLabel();
     const isText = isFile && (pathIsText || _isTextPath(path));
     editBtn.hidden = !isText;
@@ -21624,6 +21666,7 @@ function openFileViewer(initialPath, initialLine, initialEndLine, inlineContaine
     markdownPreview = entry.preview === 'markdown';
     pathKind = path ? null : 'roots';
     pathIsText = false;
+    pathIsImage = false;
     fileText = '';
     updateNav();
     loadFile();
@@ -21907,8 +21950,8 @@ function openFileViewer(initialPath, initialLine, initialEndLine, inlineContaine
   const closeModal = ({ fromHistory = false } = {}) => {
     if (deferForUnsavedChanges(fileDraft, () => closeModal({ fromHistory }))) return;
     const restoreHistory = !fromHistory && pushedFileViewerHistory && history.state?.squidFileViewer
-      && (documentViewer || isMobileViewport());
-    if (restoreHistory && !documentViewer) {
+      && (restoreHistoryOnClose || isMobileViewport());
+    if (restoreHistory && !restoreHistoryOnClose) {
       history.back();
       return;
     }
@@ -21918,7 +21961,7 @@ function openFileViewer(initialPath, initialLine, initialEndLine, inlineContaine
     viewerOpts?.trigger?.focus({ preventScroll: true });
     if (escHandler) document.removeEventListener('keydown', escHandler);
     if (restoreHistory) {
-      _closingDocumentViewerHistory = true;
+      _closingFileViewerHistory = true;
       history.back();
     }
     _fvNavigate = null;
@@ -21940,7 +21983,24 @@ function openFileViewer(initialPath, initialLine, initialEndLine, inlineContaine
       }
       if (e.key === 'Escape') closeModal();
     };
-    document.addEventListener('keydown', escHandler);
+    if (imageSource) {
+      modal.addEventListener('keydown', event => {
+        event.stopPropagation();
+        if (event.key === 'Tab') {
+          const controls = [...box.querySelectorAll('button:not(:disabled), [tabindex="0"]')]
+            .filter(control => control.getClientRects().length);
+          const first = controls[0];
+          const last = controls.at(-1);
+          if (event.shiftKey ? document.activeElement === first : document.activeElement === last) {
+            event.preventDefault();
+            (event.shiftKey ? last : first).focus();
+          }
+        }
+        escHandler(event);
+      });
+    } else {
+      document.addEventListener('keydown', escHandler);
+    }
   }
 
   // ── Edit mode ────────────────────────────────────────────────────────────────
@@ -22374,7 +22434,7 @@ function openFileViewer(initialPath, initialLine, initialEndLine, inlineContaine
     }
     return false;
   };
-  if (!isInline && isMobileViewport() && history.pushState) {
+  if (!isInline && (imageSource || isMobileViewport()) && history.pushState) {
     const state = (history.state && typeof history.state === 'object') ? history.state : {};
     history.pushState({ ...state, squidView: currentView, squidFileViewer: true }, '', location.href);
     pushedFileViewerHistory = true;
@@ -22450,6 +22510,10 @@ function openFileViewer(initialPath, initialLine, initialEndLine, inlineContaine
     if (isInline) clearLoadError('files');
     body.textContent = 'Loading…';
     try {
+      if (imageSource) {
+        _renderImageFilePreview(body, imageSource);
+        return;
+      }
       if (!path) {
         pathKind = 'roots';
         pathIsText = false;
@@ -22469,6 +22533,7 @@ function openFileViewer(initialPath, initialLine, initialEndLine, inlineContaine
       }
       const ct = res.headers.get('content-type') || '';
       const isImage = ct.startsWith('image/');
+      pathIsImage = isImage;
       const isVideo = ct.startsWith('video/');
       const isDocx = /\.docx$/i.test(path) && !ct.includes('application/json');
       if (isImage || isVideo || isDocx || (!ct.includes('text/') && !ct.includes('application/json') && !_isTextPath(path))) {
@@ -22479,8 +22544,11 @@ function openFileViewer(initialPath, initialLine, initialEndLine, inlineContaine
         markdownPreview = false;
         updateNav();
         editToolbar.hidden = true;
-        if (documentViewer && webPreview) _renderWebFilePreview(body, path, true, fragment);
-        else if (isImage) _renderImageFilePreview(body, path);
+        if (isImage) _renderImageFilePreview(body, {
+          src: '/localfile?' + new URLSearchParams({ path, _t: Date.now() }),
+          alt: path.split('/').pop() || path,
+        });
+        else if (documentViewer && webPreview) _renderWebFilePreview(body, path, true, fragment);
         else if (isVideo) _renderVideoFilePreview(body, path);
         else if (isDocx) void _renderDocxFilePreview(body, path, res, signal);
         else _renderFilePreviewFallback(body, path);
@@ -22546,6 +22614,7 @@ function openFileViewer(initialPath, initialLine, initialEndLine, inlineContaine
 
   updateNav();
   loadFile();
+  if (imageSource) closeBtn.focus();
 }
 
 const _EXT_LANG = {
@@ -22913,7 +22982,10 @@ function _enableResponseImageViewer(container) {
     button.className = 'response-image-button';
     button.setAttribute('aria-label', image.alt ? `Open image: ${image.alt}` : 'Open image');
     button.setAttribute('aria-haspopup', 'dialog');
-    const expand = () => _openResponseImageViewer(image);
+    const expand = event => openFileViewer(null, null, null, null, null, null, {
+      trigger: event.currentTarget,
+      imageSource: { src: image.currentSrc || image.src, alt: image.alt, referrerPolicy: image.referrerPolicy },
+    });
     button.addEventListener('click', expand);
     image.draggable = false;
     const frame = document.createElement('span');
@@ -22923,15 +22995,6 @@ function _enableResponseImageViewer(container) {
     frame.append(button);
     _addZoomControls(frame, 'Image', 'image', expand);
   }
-}
-
-function _openResponseImageViewer(source) {
-  const image = document.createElement('img');
-  image.alt = source.alt;
-  image.draggable = false;
-  image.referrerPolicy = source.referrerPolicy;
-  image.src = source.currentSrc || source.src;
-  _openMediaViewer(image, 'Image', 'image');
 }
 
 function _expandMermaidDiagram(diagram) {
@@ -22949,41 +23012,7 @@ function _openMediaViewer(media, label, subject, restoreMedia) {
   dialog.className = 'media-viewer';
   dialog.setAttribute('aria-label', `${label} viewer`);
   dialog.append(media);
-  const setZoom = _addZoomControls(dialog, label, subject);
-  let pinch = null;
-  function pinchDistance(touches) {
-    return Math.hypot(touches[0].clientX - touches[1].clientX, touches[0].clientY - touches[1].clientY);
-  }
-  dialog.addEventListener('touchstart', event => {
-    if (event.touches.length === 2) {
-      pinch = { distance: pinchDistance(event.touches), zoom: setZoom() };
-    }
-  }, { passive: true });
-  dialog.addEventListener('touchmove', event => {
-    if (event.touches.length < 2) return;
-    event.preventDefault();
-    if (event.touches.length === 2 && pinch?.distance) {
-      setZoom(pinch.zoom * pinchDistance(event.touches) / pinch.distance);
-    }
-  }, { passive: false });
-  for (const type of ['touchend', 'touchcancel']) {
-    dialog.addEventListener(type, () => { pinch = null; }, { passive: true });
-  }
-  // Safari also exposes its native pinch as a gesture event.
-  let gestureZoom = 100;
-  dialog.addEventListener('gesturestart', event => {
-    event.preventDefault();
-    gestureZoom = setZoom();
-  });
-  dialog.addEventListener('gesturechange', event => {
-    event.preventDefault();
-    if (!pinch && Number.isFinite(event.scale)) setZoom(gestureZoom * event.scale);
-  });
-  dialog.addEventListener('wheel', event => {
-    if (!event.ctrlKey) return;
-    event.preventDefault();
-    setZoom(setZoom() * Math.exp(-event.deltaY / 150));
-  }, { passive: false });
+  _enableMediaZoomGestures(dialog, _addZoomControls(dialog, label, subject));
 
   const close = document.createElement('button');
   close.type = 'button';
@@ -23012,6 +23041,43 @@ function _openMediaViewer(media, label, subject, restoreMedia) {
   if (!history.state?.squidMediaViewer) {
     history.pushState({ ...history.state, squidMediaViewer: true }, '', location.href);
   }
+}
+
+function _enableMediaZoomGestures(container, setZoom) {
+  let pinch = null;
+  function pinchDistance(touches) {
+    return Math.hypot(touches[0].clientX - touches[1].clientX, touches[0].clientY - touches[1].clientY);
+  }
+  container.addEventListener('touchstart', event => {
+    if (event.touches.length === 2) {
+      pinch = { distance: pinchDistance(event.touches), zoom: setZoom() };
+    }
+  }, { passive: true });
+  container.addEventListener('touchmove', event => {
+    if (event.touches.length < 2) return;
+    event.preventDefault();
+    if (event.touches.length === 2 && pinch?.distance) {
+      setZoom(pinch.zoom * pinchDistance(event.touches) / pinch.distance);
+    }
+  }, { passive: false });
+  for (const type of ['touchend', 'touchcancel']) {
+    container.addEventListener(type, () => { pinch = null; }, { passive: true });
+  }
+  // Safari also exposes its native pinch as a gesture event.
+  let gestureZoom = 100;
+  container.addEventListener('gesturestart', event => {
+    event.preventDefault();
+    gestureZoom = setZoom();
+  });
+  container.addEventListener('gesturechange', event => {
+    event.preventDefault();
+    if (!pinch && Number.isFinite(event.scale)) setZoom(gestureZoom * event.scale);
+  });
+  container.addEventListener('wheel', event => {
+    if (!event.ctrlKey) return;
+    event.preventDefault();
+    setZoom(setZoom() * Math.exp(-event.deltaY / 150));
+  }, { passive: false });
 }
 
 function _addZoomControls(container, label, subject, expand) {
@@ -23321,15 +23387,18 @@ async function _renderDocxFilePreview(container, path, response, signal) {
   }
 }
 
-function _renderImageFilePreview(container, path) {
+function _renderImageFilePreview(container, { src, alt, referrerPolicy }) {
   container.classList.remove('fv-web-preview-body');
   container.innerHTML = '';
   const wrap = document.createElement('div');
   wrap.className = 'fv-image-preview';
   const img = document.createElement('img');
-  img.alt = path.split('/').pop() || path;
-  img.src = '/localfile?' + new URLSearchParams({ path, _t: Date.now() });
+  img.alt = alt;
+  img.draggable = false;
+  if (referrerPolicy) img.referrerPolicy = referrerPolicy;
+  img.src = src;
   wrap.appendChild(img);
+  _enableMediaZoomGestures(wrap, _addZoomControls(wrap, 'Image', 'image'));
   container.appendChild(wrap);
 }
 

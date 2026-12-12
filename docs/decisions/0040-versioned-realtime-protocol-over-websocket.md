@@ -469,14 +469,14 @@ During migration the operator can select the browser transport in
 
 ```yaml
 realtime:
-  transport: auto  # auto | websocket | sse
+  transport: websocket  # auto | websocket | sse
 ```
 
 The server validates this setting and includes the effective mode in the UI
-bootstrap configuration. `auto` is the default when the section or key is
-absent; it prefers WebSocket and falls back to SSE. `websocket` forces the
-WebSocket path and surfaces connection or protocol failures rather than
-silently switching transports. `sse` disables browser WebSocket use and keeps
+bootstrap configuration. `websocket` is the default when the section or key
+is absent. It uses WebSocket exclusively and surfaces connection or protocol
+failures. `auto` prefers WebSocket and falls back to SSE when available.
+`sse` disables browser WebSocket use and keeps
 all live operations on the compatibility HTTP/SSE paths. A configuration
 change takes effect after the server restart required for YAML changes.
 
