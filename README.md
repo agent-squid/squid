@@ -24,9 +24,6 @@
 | Antigravity | `agy` | `curl -fsSL https://antigravity.google/cli/install.sh \| bash` |
 | Pi | `pi` | `curl -fsSL https://pi.dev/install.sh \| sh` |
 
-For Antigravity, complete native login with `agy` in a terminal first. See
-[Antigravity harness setup](docs/antigravity-harness.md) for configuration and verification limits.
-
 Optional: install [Ollama](https://ollama.com) with
 `curl -fsSL https://ollama.com/install.sh | sh` to serve local models.
 Ollama is a model provider used through a compatible coding harness, such as Pi or OpenCode.
@@ -46,6 +43,12 @@ Create agents in the UI. An agent is a named config:
 ```text
 agent name (@agent) = harness (Claude Code) + provider (Claude) + model (claude-sonnet-5) + working directory (CLAUDE.md, etc.)
 ```
+
+For **Antigravity (`agy`)**, run `/login agy` in Squid chat and choose an
+authentication method in the AGY setup panel. Send a prompt with
+`#project@agy` if Squid seeded the agent, or create an agent with the
+**Antigravity** harness and use its name. See the
+[Antigravity setup guide](docs/antigravity-harness.md) for dedicated profiles.
 
 ## The Squid Manifesto: EVERY. TOKEN. COUNTS!
 

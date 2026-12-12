@@ -8,9 +8,11 @@ protocol. The implementation follows the official
 
 Install with `curl -fsSL https://antigravity.google/cli/install.sh | bash`,
 put `agy` on the server's PATH, and restart Squid to refresh CLI detection.
-In Squid chat, run `/login agy`, open the Google sign-in page, and paste the
-authorization code or callback URL. Squid runs `agy acp --login` using the host
-account's credential store. For terminal sign-in, run the same command on the host.
+In Squid chat, run `/login agy` to open interactive AGY setup, choose an
+authentication method, and exit AGY after setup. The **Quick Google sign-in**
+button runs `agy acp --login` and lets you paste the authorization code or
+callback URL. For host sign-in outside Squid, run `agy` in a terminal on the
+Squid server.
 
 The example configuration includes the native harness and its `google`
 provider. Installations with an explicit provider catalog need a provider
@@ -29,7 +31,7 @@ providers:
     label: Google
     color: "#4285F4"
     auth: {type: subscription}
-    gauge: antigravity
+    gauge: squid
     supported_apis: [/native/antigravity]
 ```
 
@@ -39,7 +41,7 @@ when creating an agent. Model names are freeform; list available choices with
 initialization seeds an `agy` agent when the CLI and a compatible default
 provider are available, preserving existing rows. The harness display name is
 `Antigravity` and its ID is `antigravity`. Existing `@antigravity`
-agents and history remain available; use `@agy` for the shorter route.
+agents and history remain available. Use `@agy` when that agent exists.
 
 The runner forwards provider args and environment, uses an explicit conversation
 ID for resume, and sends history only on fresh turns. It normalizes text and
@@ -55,19 +57,31 @@ CLI authentication is still required. Interactive stdin sessions and
 API-provider translation are outside this one-shot integration. Native quota
 is supported through the `antigravity` gauge described below.
 
-Verification includes protocol fixtures, fresh-home catalog discovery, resume
-command construction, idempotent database seeding, and real subprocess
-cancellation/cleanup. A live CLI smoke remains
-required: the implementation environment had no `agy` binary on PATH or in
-common installation locations, so authenticated output, resumed continuity,
-and a real tool call could not be verified here.
+## Dedicated AGY profiles
 
-Checks: the full Python 3.11 suite passed 977 tests before two additional
-login/cancellation checks; the resulting harness suite passed all 15 checks.
-Python 3.10 focused harness/runner/database coverage passed 229 tests.
-Installer shell syntax validation also passed.
+For a second login, add a provider under `providers:` in `squid.yaml`.
+
+```yaml
+google_pers:
+  label: Google Personal
+  color: "#4285A4"
+  auth: {type: subscription, dedicated_login: true}
+  gauge: antigravity
+  supported_apis: [/native/antigravity]
+```
+
+Assign this provider to an Antigravity agent using **User Home**. Select the
+agent in chat before running `/login agy`, or use **Open AGY setup** for that
+provider in the Providers view. The sign-in panel shows which profile you are
+configuring. Squid uses `~/.squid/provider-homes/<provider-id>/home/` for
+that provider's sign-in, turns, resumes, and quota checks. The default
+`google` provider in the example configuration uses the host login.
+See [ADR-0063](decisions/0063-dedicated-agy-profiles.md).
 
 ## Live quota
+
+Set `gauge: antigravity` on the provider to show native quota. The example
+`google` provider uses `gauge: squid` to show token usage recorded by Squid.
 
 The `antigravity` gauge runs `agy --print /usage --output-format json` with
 the native login after a successful Antigravity turn or when the user clicks
