@@ -11929,8 +11929,9 @@ function setVisibleQuotaBackend(backend) {
 
 async function resolveActiveQuotaBackend() {
   const parsed = parseInput(input.value.trim());
-  const topicName = parsed.topic || stickyChip?.topic || null;
-  let agentName = parsed.agent || stickyChip?.agent || null;
+  const firstRoute = parsed.broadcastAgents?.[0] || parsed;
+  const topicName = firstRoute.topic || stickyChip?.topic || null;
+  const agentName = firstRoute.agent || stickyChip?.agent || null;
 
   return resolveQuotaProvider(topicName, agentName);
 }

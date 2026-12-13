@@ -2,12 +2,15 @@ const { test, expect } = require('@playwright/test');
 
 test.use({ serviceWorkers: 'block' });
 
-async function mockShell(page) {
+async function mockShell(page, providers = {}) {
   await page.route('**/health', route => route.fulfill({
     json: {
       status: 'ok',
       harnesses: [{ id: 'claudecode', installed: true, default_provider: 'anthropic', compatible_providers: ['anthropic'] }],
-      providers: { anthropic: { label: 'Claude', gauge: { type: 'claude' }, gauge_authed: true } },
+      providers: {
+        anthropic: { label: 'Claude', gauge: { type: 'claude' }, gauge_authed: true },
+        ...providers,
+      },
     },
   }));
   await page.route('**/config/agents', route => route.fulfill({ json: [] }));
@@ -858,6 +861,47 @@ test('terminal turn on a backend with no quota gauge records no fabricated quota
   } finally {
     await page.evaluate(() => window.__restoreSquidIntervals?.());
   }
+});
+
+test('the broadcast gauge follows the first listed route', async ({ page }) => {
+  await mockShell(page, {
+    cursor: { label: 'Cursor', gauge: { type: 'cursor' }, gauge_authed: true },
+  });
+  await page.route('**/config/agents', route => route.fulfill({ json: [
+    { name: 'claude', harness: 'claudecode', provider: 'anthropic' },
+    { name: 'cursor', harness: 'cursor', provider: 'cursor' },
+  ] }));
+  await page.route('**/topics', route => route.fulfill({
+    json: [{ name: 'work', agent: 'claude' }],
+  }));
+  await page.route('**/quota/provider/*', route => route.fulfill({
+    json: { status: 'ok', text: '42%', raw: 42, used_percent: 42 },
+  }));
+
+  await page.goto('/');
+  await page.evaluate(async () => {
+    await bootBannerSettled;
+    await _acAgents();
+    clearTopicChip();
+  });
+
+  const composer = page.locator('#input');
+  const cursorGauge = page.locator('#cursor-quota-display');
+  await composer.fill('#work@cursor,@claude');
+  await expect(cursorGauge).toBeVisible();
+
+  await composer.fill('#work@claude,@cursor');
+  await expect(page.locator('#quota-display')).toBeVisible();
+  await expect(cursorGauge).toBeHidden();
+
+  await composer.fill('#work@cursor,@claude hello');
+  await expect(page.locator('#topic-chip')).toHaveClass(/origin-broadcast/);
+  await expect(cursorGauge).toBeVisible();
+
+  await composer.fill('');
+  await page.reload();
+  await expect(page.locator('#topic-chip')).toHaveClass(/origin-broadcast/);
+  await expect(cursorGauge).toBeVisible();
 });
 
 test('percentage quota gauges retain their reset countdown', async ({ page }) => {
