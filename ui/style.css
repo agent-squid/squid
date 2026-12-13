@@ -6177,7 +6177,7 @@ button {
 .ac-route-label,
 .ac-route-btn {
   font-family: ui-monospace, monospace;
-  font-size: inherit;
+  font-size: var(--text-lg);
   font-weight: 600;
   white-space: nowrap;
   overflow-x: auto;
