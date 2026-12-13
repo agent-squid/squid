@@ -189,7 +189,7 @@ test('Files menu opens favorites and browses into files', async ({ page }) => {
   await expect(page.getByRole('button', { name: 'Remove from favorites' })).toBeVisible();
 });
 
-test('Files menu creates folders, creates files, and renames entries', async ({ page }) => {
+test('Files menu uploads, creates, and renames entries', async ({ page }) => {
   await mockApp(page);
   const calls = [];
   const entries = [
@@ -273,6 +273,20 @@ test('Files menu creates folders, creates files, and renames entries', async ({ 
   });
   await expect(page.getByRole('link', { name: 'picked.txt' })).toBeVisible();
 
+  await page.evaluate(() => {
+    Object.defineProperty(navigator, 'userAgent', { value: 'Android' });
+    window.showOpenFilePicker = async ({ multiple }) => {
+      if (!multiple) throw new Error('Expected a multiple-file picker');
+      return [
+        { getFile: async () => new File(['certificate fixture'], 'certificate.pem') },
+        { getFile: async () => new File(['document fixture'], 'document.pdf') },
+      ];
+    };
+  });
+  await page.getByRole('button', { name: 'Upload file' }).click();
+  await expect(page.getByRole('link', { name: 'certificate.pem' })).toBeVisible();
+  await expect(page.getByRole('link', { name: 'document.pdf' })).toBeVisible();
+
   await page.getByRole('button', { name: 'Add folder' }).click();
   await expect(page.locator('.fv-path-modal')).toBeVisible();
   await expect(page.locator('.fv-path-modal')).toContainText('New folder');
@@ -312,6 +326,8 @@ test('Files menu creates folders, creates files, and renames entries', async ({ 
   expect(calls).toEqual([
     { endpoint: 'upload', parent: '/tmp/work/project', name: 'upload.txt', body: 'uploaded body' },
     { endpoint: 'upload', parent: '/tmp/work/project', name: 'picked.txt', body: 'picked body' },
+    { endpoint: 'upload', parent: '/tmp/work/project', name: 'certificate.pem', body: 'certificate fixture' },
+    { endpoint: 'upload', parent: '/tmp/work/project', name: 'document.pdf', body: 'document fixture' },
     { endpoint: 'create-folder', body: { parent: '/tmp/work/project', name: 'lib' } },
     { endpoint: 'create-file', body: { parent: '/tmp/work/project', name: 'notes.txt' } },
     { endpoint: 'rename', body: { path: '/tmp/work/project/README.md', to_path: '/tmp/work/project/GUIDE.md' } },

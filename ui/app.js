@@ -22037,17 +22037,38 @@ function openFileViewer(initialPath, initialLine, initialEndLine, inlineContaine
   }
   newFolderBtn.addEventListener('click', () => createLocalChild('folder'));
   newFileBtn.addEventListener('click', () => createLocalChild('file'));
-  uploadBtn.addEventListener('click', () => uploadInput.click());
-  uploadInput.addEventListener('change', async () => {
-    if (pathKind !== 'directory' || !uploadInput.files?.length) return;
+  async function uploadSelection(parentPath, files) {
     try {
-      await uploadAndMaybePick(path, uploadInput.files, setDirUploadStatus);
+      const selectedFiles = await files;
+      if (!box.isConnected || pathKind !== 'directory' || path !== parentPath || !selectedFiles.length) return;
+      await uploadAndMaybePick(parentPath, selectedFiles, setDirUploadStatus);
     } catch (err) {
-      await openPathModal({ title: 'Upload failed', mode: 'alert', hint: err.message || 'Upload failed' });
-    } finally {
-      uploadInput.value = '';
-      uploadBtn.disabled = false;
+      if (box.isConnected) {
+        await openPathModal({ title: 'Upload failed', mode: 'alert', hint: err.message || 'Upload failed' });
+      }
     }
+  }
+  uploadBtn.addEventListener('click', async () => {
+    if (pathKind !== 'directory') return;
+    if (!/Android/i.test(navigator.userAgent) || typeof window.showOpenFilePicker !== 'function') {
+      uploadInput.click();
+      return;
+    }
+    // Android's regular file-input chooser can expose only camera and media.
+    const parentPath = path;
+    let handles;
+    try {
+      handles = await window.showOpenFilePicker({ multiple: true });
+    } catch (err) {
+      if (err.name !== 'AbortError') uploadInput.click();
+      return;
+    }
+    await uploadSelection(parentPath, Promise.all(handles.map(handle => handle.getFile())));
+  });
+  uploadInput.addEventListener('change', () => {
+    const files = Array.from(uploadInput.files || []);
+    uploadInput.value = '';
+    void uploadSelection(path, files);
   });
   renameBtn.addEventListener('click', () => {
     if (!path) return;
