@@ -126,7 +126,7 @@
 
 body {
   font-family: system-ui, sans-serif;
-  font-size: 14px;
+  font-size: 16px;
   background: var(--bg);
   color: var(--text);
   height: 100vh;
@@ -5729,8 +5729,8 @@ button {
 /* #settings-agents already contributes 0.5rem top / 0.2rem side padding
    above this; add just enough here to match #topics-header-top's inset
    (0.5rem 0.6rem) and reset the 13px ancestor font-size so var(--text-body)
-   resolves the same as it does for #topics-search (relative to body's 14px). */
-.agent-filter-wrap { padding: 0 0.4rem 0.5rem; font-size: 14px; }
+   resolves the same as it does for #topics-search (relative to body's 16px). */
+.agent-filter-wrap { padding: 0 0.4rem 0.5rem; font-size: 16px; }
 .agent-filter {
   width: 100%;
   box-sizing: border-box;
@@ -6053,7 +6053,6 @@ button {
 .ac-row { display: flex; align-items: center; gap: 0; overflow: hidden; }
 .ac-label { font-family: ui-monospace, monospace; font-weight: 600; flex-shrink: 0; }
 .ac-prompt-row {
-  font-size: var(--text-lg);
   line-height: 1.4;
   min-height: 1.4em;
   padding-right: 1.45rem;
@@ -6064,7 +6063,7 @@ button {
   min-width: 0;
   font-family: inherit;
   font-weight: inherit;
-  font-size: inherit;
+  font-size: var(--text-lg);
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -6174,6 +6173,12 @@ button {
 .ac-route-label {
   min-width: 0;
   flex-shrink: 1;
+}
+.ac-route-label,
+.ac-route-btn {
+  font-family: ui-monospace, monospace;
+  font-size: inherit;
+  font-weight: 600;
   white-space: nowrap;
   overflow-x: auto;
   scrollbar-width: thin;
@@ -6190,16 +6195,10 @@ button {
   border: 1px solid var(--border);
   color: inherit;
   cursor: pointer;
-  font-family: ui-monospace, monospace;
-  font-size: var(--text-body);
-  font-weight: 600;
   padding: 0 0.42em;
   line-height: 1.2;
   border-radius: 4px;
-  overflow-x: auto;
   overflow-y: hidden;
-  white-space: nowrap;
-  scrollbar-width: thin;
   -webkit-overflow-scrolling: touch;
 }
 :is(.ac-prompt-label, .ac-preview-btn) + .ac-route-btn { margin: 0 0 0 0.4rem; }

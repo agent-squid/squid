@@ -32,7 +32,7 @@ function setup(initial = {}, localStorage = makeStorage(initial)) {
   for (const [start, end] of [
     ['function historyPromptContext(', 'function makeHistoryContextControl('],
     ['function getPinnedItems()', 'function refreshPinnedContextUi()'],
-    ['function getStagedAttachments()', 'function addAttachedFile('],
+    ['function getStagedAttachments()', 'function openFileUploadPicker('],
     ['function getInjectedInto()', 'function _currentContextTarget()'],
     ['function _memoryRootTopic(', 'function _clearMemorySelectionOverridesForTree('],
     ['function _injectablePinnedIds(', 'function updatePinCount('],
@@ -82,28 +82,61 @@ test('a pin already in the session is locked and checked even after deselection'
   assert.equal(cart._injectablePinnedIds('work', 'echo', true).length, 0);
 });
 
-test('staged files clear across trees and stay cleared on return', () => {
-  const cart = setup({ attachedFiles: [{ path: '/legacy.txt' }] });
-  assert.equal(cart.getAttachedFiles('work').length, 0);
+test('staged files stay visible across trees with independent selection', () => {
+  const cart = setup();
   cart.setAttachedFiles([{ path: '/draft.txt' }], 'work');
-  cart.clearAttachmentsForTreeSwitch('work.sibling');
-  assert.equal(cart.getAttachedFiles('work.sibling')[0].path, '/draft.txt');
+  const [file] = cart.getCartFiles('other');
+  assert.equal(file.path, '/draft.txt');
+  assert.equal(file.selected, false);
+  assert.equal(cart._attachedFileStatus(file, [[]]).text, 'Other topic');
   assert.equal(cart.getAttachedFiles('other').length, 0);
-  cart.clearAttachmentsForTreeSwitch('other');
-  assert.equal(cart.getAttachedFiles('work').length, 0);
+  assert.equal(cart.getCartFiles('work.sibling')[0].selected !== false, true);
+  cart.setAttachedFileSelected(file.path, 'other', true);
+  assert.equal(cart.getAttachedFiles('other')[0].selected, true);
+  cart.setAttachedFileSelected(file.path, 'other', false);
+  assert.equal(cart.getCartFiles('work')[0].selected !== false, true);
+  cart.removeAttachedFilePath(file.path);
+  assert.equal(cart.getCartFiles('work').length, 0);
+  assert.equal(cart.getCartFiles('other').length, 0);
 });
 
-test('attachments delivered after switching trees stay used in their original tree', () => {
+test('picking an existing unused file selects it in the picker’s topic tree', () => {
+  const cart = setup();
+  cart.addAttachedFile('/draft.txt', 'work');
+  cart.addAttachedFile('/draft.txt', 'other');
+  assert.equal(cart.getAttachedFiles('other')[0].selected, true);
+  assert.equal(cart.getAttachedFiles('other')[0].id, cart.getAttachedFiles('work')[0].id);
+  const settle = cart.trackAttachmentSend({ topic: 'work' }, cart.getAttachedFiles('work'));
+  settle(true);
+  cart.addAttachedFile('/draft.txt', 'new');
+  assert.equal(cart.getCartFiles('new')[0].selected, false);
+});
+
+test('availability checks update older copies of a file across topic trees', async () => {
+  const cart = setup();
+  const path = '/draft.txt';
+  cart.setAttachedFiles([{ id: 'first', path }], 'work');
+  cart.setAttachedFiles([{ id: 'second', path }], 'other');
+  cart.fetch = async () => ({ ok: true, json: async () => ({
+    paths: [{ path, exists: false }],
+  }) });
+  await cart.checkAttachedFiles('work');
+  assert.equal(cart.getAttachedFiles('work')[0].unavailable, true);
+  assert.equal(cart.getAttachedFiles('other')[0].unavailable, true);
+});
+
+test('successful delivery clears file selection across trees', () => {
   const cart = setup();
   const topic = 'work';
   const path = '/sent.txt';
   cart.sessionStorage.setItem('attachedFiles', JSON.stringify({ root: topic, items: [{ path }] }));
   const settle = cart.trackAttachmentSend({ topic }, cart.getAttachedFiles(topic));
-  cart.clearAttachmentsForTreeSwitch('other');
   cart.setAttachedFiles([{ path: '/other.txt' }], 'other');
+  cart.setAttachedFileSelected(path, 'other', true);
   settle(true);
 
-  assert.equal(cart.getAttachedFiles('other')[0].path, '/other.txt');
+  assert.equal(cart.getCartFiles('other').find(file => file.path === path).selected, false);
+  assert.equal(cart.getCartFiles('new').find(file => file.path === path).used, true);
   const [file] = cart.getAttachedFiles('work.sibling');
   assert.equal(file.path, path);
   assert.equal(file.used, true);
@@ -121,7 +154,6 @@ test('switching trees in another tab preserves staged files', () => {
   const firstTab = setup({}, sharedStorage);
   const secondTab = setup({}, sharedStorage);
   firstTab.setAttachedFiles([{ path: '/draft.txt' }], 'work');
-  secondTab.clearAttachmentsForTreeSwitch('other');
   secondTab.setAttachedFiles([{ path: '/other.txt' }], 'other');
   assert.equal(firstTab.getAttachedFiles('work')[0].path, '/draft.txt');
   assert.equal(secondTab.getAttachedFiles('other')[0].path, '/other.txt');
@@ -367,7 +399,6 @@ test('an old send cannot consume an explicitly replaced file after switching tre
   const path = '/draft.txt';
   cart.setAttachedFiles([{ path }], topic);
   const settle = cart.trackAttachmentSend({ topic }, cart.getAttachedFiles(topic));
-  cart.clearAttachmentsForTreeSwitch('other');
   cart.setAttachedFiles([], topic);
   cart.setAttachedFiles([{ path }], topic);
   settle(true);
@@ -583,7 +614,6 @@ test('refresh restores the sending badge on its route until the stored turn sett
 
     const cart = setup({}, sender.localStorage);
     cart.sessionStorage = sender.sessionStorage;
-    cart.clearAttachmentsForTreeSwitch('other');
     let destination = target;
     cart._currentContextTarget = () => destination;
     cart._topicMemoryState = () => ({ exists: false });

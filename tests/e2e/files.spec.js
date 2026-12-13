@@ -1538,6 +1538,22 @@ test('directory sorting preserves the filter and remembers the order', async ({ 
   await expect(names).toHaveText(['beta.txt', 'zeta.txt', 'alpha.txt', 'missing.txt']);
   await expect(filter).toHaveValue('.txt');
 
+  await page.evaluate(path => openFileViewer(path, null, null, null, null, { onPick() {} }), path);
+  const picker = page.locator('#file-modal');
+  const pickerSort = picker.getByRole('button', { name: 'Sort files' });
+  await pickerSort.click();
+  await page.keyboard.press('Escape');
+  await expect(picker).toBeVisible();
+  await expect(picker.getByRole('button', { name: 'Descending' })).toBeHidden();
+  await pickerSort.click();
+  await picker.getByRole('button', { name: 'Descending' }).click();
+  await picker.getByRole('button', { name: 'Close', exact: true }).click();
+
+  await sort.click();
+  await expect(page.getByRole('button', { name: 'Descending', exact: true })).toHaveAttribute('aria-pressed', 'true');
+  await expect(names).toHaveText(['alpha.txt', 'zeta.txt', 'beta.txt', 'missing.txt']);
+  await page.getByRole('button', { name: 'Ascending', exact: true }).click();
+
   await page.reload();
   await page.getByRole('button', { name: 'Files', exact: true }).click();
   await expect(names).toHaveText(['folder/', 'beta.txt', 'zeta.txt', 'alpha.txt', 'missing.txt']);

@@ -1842,7 +1842,6 @@ function setTopicChip(topic, agent, adhoc = false, lookback = 0, opts = {}) {
   updateRouteHistoryFilter(stickyChip, opts.followHistoryFilter !== false);
   updateComposerActionTitles();
   updateActiveQuotaGauge();
-  clearAttachmentsForTreeSwitch(topic);
   refreshContextIndicators({ force: true });
   evaluateAdvisory();
 }
@@ -5481,6 +5480,8 @@ function semanticRouteBackspace() {
 
 function closeEscSurfaces() {
   // Dismiss one surface at a time, highest visual z-order first.
+  const fileMenu = document.querySelector('.fv-dir-action-menu[popover]:is(:popover-open)');
+  if (fileMenu) { fileMenu.hidePopover(); return true; }
   // Modals (cover everything)
   const restartModal = document.getElementById('restart-modal');
   if (restartModal?.classList.contains('open')) { closeRestartModal(false); return true; }
@@ -19304,22 +19305,6 @@ function getStagedAttachments() {
   } catch {}
   return {};
 }
-function clearAttachmentsForTreeSwitch(topic) {
-  const root = _memoryRootTopic(topic);
-  const byRoot = getStagedAttachments();
-  // The saved chip can be restored before restorePendingCartTurns runs.
-  const pendingIds = new Set(Object.values(readPendingCartTurns()).flatMap(turn => turn.fileIds || []));
-  let changed = false;
-  for (const [key, files] of Object.entries(byRoot)) {
-    if (key === root) continue;
-    const kept = files.filter(file => file.used || pendingAttachmentCounts.has(file.id) || pendingIds.has(file.id));
-    if (kept.length === files.length) continue;
-    if (kept.length) byRoot[key] = kept;
-    else delete byRoot[key];
-    changed = true;
-  }
-  if (changed) sessionStorage.setItem('attachedFiles', JSON.stringify({ byRoot }));
-}
 function getAttachedFiles(topic = _currentContextTarget().topic) {
   const root = _memoryRootTopic(topic);
   const staged = getStagedAttachments();
@@ -19333,6 +19318,19 @@ function getAttachedFiles(topic = _currentContextTarget().topic) {
   setAttachedFiles(migrated, topic);
   return migrated;
 }
+function getCartFiles(topic = _currentContextTarget().topic) {
+  const files = new Map();
+  for (const root of Object.keys(getStagedAttachments())) {
+    for (const file of getAttachedFiles(root)) {
+      const existing = files.get(file.path);
+      if (!existing || (!existing.used && file.used) || pendingAttachmentCounts.has(file.id)) {
+        files.set(file.path, { ...file, selected: false, otherTopic: true });
+      }
+    }
+  }
+  for (const file of getAttachedFiles(topic)) files.set(file.path, file);
+  return [...files.values()];
+}
 function setAttachedFiles(items, topic = _currentContextTarget().topic) {
   const byRoot = { ...getStagedAttachments(), [_memoryRootTopic(topic)]: items };
   sessionStorage.setItem('attachedFiles', JSON.stringify({ byRoot }));
@@ -19342,8 +19340,11 @@ function newAttachmentId() {
 }
 
 function setAttachedFileSelected(path, topic, selected) {
-  setAttachedFiles(getAttachedFiles(topic).map(file =>
-    file.path === path ? { ...file, selected } : file), topic);
+  const items = getAttachedFiles(topic);
+  const file = getCartFiles(topic).find(item => item.path === path);
+  if (!file) return;
+  const { otherTopic, ...stored } = file;
+  setAttachedFiles([...items.filter(item => item.path !== path), { ...stored, selected }], topic);
 }
 
 const unpersistedSessionAttachments = new Map();
@@ -19377,15 +19378,14 @@ function sessionAttachmentPaths({ topic, agent, adhoc }, sessions = getAttachedF
   return sessionId ? sessions[sessionId] || [] : [];
 }
 
-function _removeAttachedFilePath(path, topic = _currentContextTarget().topic) {
-  const items = getAttachedFiles(topic);
-  const next = items.filter(file => file.path !== path);
-  if (next.length === items.length) return false;
-  setAttachedFiles(next, topic);
-  return true;
-}
 function removeAttachedFilePath(path) {
-  const changed = _removeAttachedFilePath(path);
+  let changed = false;
+  for (const [root, items] of Object.entries(getStagedAttachments())) {
+    const next = items.filter(file => file.path !== path);
+    if (next.length === items.length) continue;
+    setAttachedFiles(next, root);
+    changed = true;
+  }
   if (changed) {
     updatePinCount();
     if (pinPanel.classList.contains('open')) renderPinPanel();
@@ -19406,16 +19406,21 @@ async function checkAttachedFiles(topic = _currentContextTarget().topic, files =
     const availability = new Map((data.paths || []).map(item =>
       [item.path, !item.exists || !(item.is_file || item.is_dir)]));
     const checkedIds = new Set(files.map(file => file.id));
-    const current = getAttachedFiles(topic);
-    const next = current.map(file => {
-      const unavailable = availability.get(file.path);
-      return checkedIds.has(file.id) && unavailable !== undefined && unavailable !== !!file.unavailable
-        ? { ...file, unavailable } : file;
-    });
-    if (next.some((file, index) => file !== current[index])) {
-      setAttachedFiles(next, topic);
-      refreshContextCartUi();
+    const entries = Object.entries(getStagedAttachments());
+    const checkedPaths = new Set(entries.flatMap(([, items]) => items)
+      .filter(file => checkedIds.has(file.id)).map(file => file.path));
+    let changed = false;
+    for (const [root, current] of entries) {
+      const next = current.map(file => {
+        const unavailable = availability.get(file.path);
+        return checkedPaths.has(file.path) && unavailable !== undefined && unavailable !== !!file.unavailable
+          ? { ...file, unavailable } : file;
+      });
+      if (next.every((file, index) => file === current[index])) continue;
+      setAttachedFiles(next, root);
+      changed = true;
     }
+    if (changed) refreshContextCartUi();
     return availability;
   } catch {
     return new Map();
@@ -19432,12 +19437,19 @@ function getAttachmentsForSend(target, files, availability, broadcastTarget) {
     && (broadcastTarget || (!pendingAttachmentCounts.has(file.id) && !usedIds.has(file.id))));
 }
 
-function addAttachedFile(path) {
-  const items = getAttachedFiles();
-  if (items.some(f => f.path === path)) return;
+function addAttachedFile(path, topic = _currentContextTarget().topic) {
+  const existing = getCartFiles(topic).find(file => file.path === path);
+  if (existing) {
+    if (existing.otherTopic && !existing.used && !pendingAttachmentCounts.has(existing.id)) {
+      setAttachedFileSelected(path, topic, true);
+      refreshContextCartUi();
+    }
+    return;
+  }
+  const items = getAttachedFiles(topic);
   const used = Object.values(getAttachedFilesInSession()).some(paths => paths.includes(path));
   setAttachedFiles([...items, { id: newAttachmentId(), path, name: path.split('/').filter(Boolean).pop() || path,
-    selected: !used, used }]);
+    selected: !used, used }], topic);
   updatePinCount();
   if (pinPanel.classList.contains('open')) renderPinPanel();
 }
@@ -19446,12 +19458,12 @@ function openFileUploadPicker() {
   const root = _memoryRootTopic(_currentContextTarget().topic);
   openFileViewer(savedPath, null, null, null, null, {
     onPick: path => {
-      if (_memoryRootTopic(_currentContextTarget().topic) === root) addAttachedFile(path);
+      addAttachedFile(path, root);
     },
   }, { persistKey: 'picker' });
 }
 function clearAttachedFiles() {
-  setAttachedFiles([]);
+  sessionStorage.removeItem('attachedFiles');
   updatePinCount();
   if (pinPanel.classList.contains('open')) renderPinPanel();
 }
@@ -19865,7 +19877,6 @@ function restorePendingCartTurns() {
 }
 
 function trackAttachmentSend(target, files) {
-  const { topic } = target;
   const routeKey = contextCartRouteKey(target);
   const ids = new Set(files.map(file => file.id).filter(Boolean));
   if (!ids.size) return () => {};
@@ -19889,10 +19900,13 @@ function trackAttachmentSend(target, files) {
     }
     if (!routeCounts.size) pendingAttachmentsByRoute.delete(routeKey);
     if (success) {
-      const current = getAttachedFiles(topic);
-      if (current.some(file => ids.has(file.id))) {
-        setAttachedFiles(current.map(file => ids.has(file.id)
-          ? { ...file, selected: false, used: true } : file), topic);
+      const byRoot = getStagedAttachments();
+      const delivered = new Set(Object.values(byRoot).flat()
+        .filter(file => ids.has(file.id)).map(file => file.path));
+      for (const [root, current] of Object.entries(byRoot)) {
+        if (!current.some(file => delivered.has(file.path))) continue;
+        setAttachedFiles(current.map(file => delivered.has(file.path)
+          ? { ...file, selected: false, used: true } : file), root);
       }
     }
     ids.clear();
@@ -19943,7 +19957,7 @@ function updatePinCount() {
   if (memories.some(state => state.selected && !state.pending)) ready++;
   else if (memories.some(state => state.pending)) sending++;
   else if (memories.some(state => state.exists && !state.pending && !state.injected && !state.meta.loading && !state.session.loading)) available++;
-  const files = getAttachedFiles(target.topic);
+  const files = getCartFiles(target.topic);
   const attached = _attachedFilesState(targets, files);
   const sendingRoutes = targets.map(destination => pendingAttachmentsByRoute.get(contextCartRouteKey(destination)));
   sending += files.filter(file => sendingRoutes.some(counts => counts?.has(file.id))).length;
@@ -19997,7 +20011,7 @@ function _attachedFileStatus(file, sessionPaths) {
   }
   if (file.unavailable) return { text: 'No file', checked: false, disabled: true };
   if (pendingAttachmentCounts.has(file.id)) return { text: 'Sending', checked: true, disabled: true };
-  return { text: file.used ? 'Used' : '', checked: file.selected !== false, disabled: false };
+  return { text: file.used ? 'Used' : file.otherTopic ? 'Other topic' : '', checked: file.selected !== false, disabled: false };
 }
 
 function renderPinPanel() {
@@ -20067,7 +20081,7 @@ function renderPinPanel() {
     html += '<div style="padding:0.5rem 0.8rem;color:#484858;font-size:0.78em">No pins yet.<br>Click <svg width="10" height="11" viewBox="0 0 32 32" fill="currentColor" aria-hidden="true" style="vertical-align:-0.1em"><path d="M25 21v1H8v-1l2-2L11 4L9 2V1h15v1l-2 2l1 15l2 2zM16 31h1l1-8h-3l1 8z"/></svg> on any response to add it.</div>';
   }
 
-  const attachedFiles = getAttachedFiles();
+  const attachedFiles = getCartFiles();
   if (clearFilesBtn) clearFilesBtn.disabled = attachedFiles.length === 0;
   if (attachedFiles.length) {
     html += `<div class="pin-section-label">Files</div>`;
@@ -20216,7 +20230,7 @@ function openPinPanel() {
   updateInContextMarkers();
   renderPinPanel();
   pinPanel.classList.add('open');
-  checkAttachedFiles();
+  checkAttachedFiles(undefined, getCartFiles());
 }
 function closePinPanel({ restoreFocus = false } = {}) {
   pinPanel.classList.remove('open');
@@ -21280,6 +21294,15 @@ const FV_MAX_PREVIEW_BYTES = 2 * 1024 * 1024;
 const FV_MAX_DOCX_PREVIEW_BYTES = 16 * 1024 * 1024;
 const fileViewerLoads = new WeakMap();
 const fileDrafts = new WeakMap();
+const FV_SORT_KEY = 'squid_fv_sort';
+let fileViewerSort = { by: 'name', direction: 'asc' };
+try {
+  const saved = JSON.parse(localStorage.getItem(FV_SORT_KEY));
+  if (['name', 'mtime', 'size'].includes(saved?.by) && ['asc', 'desc'].includes(saved.direction)) {
+    fileViewerSort = saved;
+  }
+} catch {}
+
 
 function openFileViewer(initialPath, initialLine, initialEndLine, inlineContainer = null, initialChangedLines = null, pickOpts = null, viewerOpts = null) {
   const previousModal = document.getElementById('file-modal');
@@ -21323,14 +21346,7 @@ function openFileViewer(initialPath, initialLine, initialEndLine, inlineContaine
   let pushedFilePreviewHistory = false;
   let setDirUploadStatus = null;
   let sortDirEntries = null;
-  const sortKey = 'squid_fv_sort';
-  let dirSort = { by: 'name', direction: 'asc' };
-  try {
-    const saved = JSON.parse(localStorage.getItem(sortKey));
-    if (['name', 'mtime', 'size'].includes(saved?.by) && ['asc', 'desc'].includes(saved.direction)) {
-      dirSort = saved;
-    }
-  } catch {}
+  let dirSort = fileViewerSort;
   const initialSearch = viewerOpts?.search || '';
 
   // ── DOM ──────────────────────────────────────────────────────────────────────
@@ -21409,6 +21425,14 @@ function openFileViewer(initialPath, initialLine, initialEndLine, inlineContaine
   sortMenu.className = 'fv-dir-action-menu';
   sortMenu.popover = 'auto';
   sortBtn.popoverTargetElement = sortMenu;
+  sortMenu.addEventListener('beforetoggle', event => {
+    if (event.newState !== 'open') return;
+    if (dirSort !== fileViewerSort) {
+      dirSort = fileViewerSort;
+      sortDirEntries?.(dirSort);
+    }
+    _positionDirActionMenu(sortMenu, sortBtn);
+  });
   for (const [key, heading, options] of [
     ['by', 'Sort by', [['name', 'Name'], ['mtime', 'Modified date'], ['size', 'Size']]],
     ['direction', 'Order', [['asc', 'Ascending'], ['desc', 'Descending']]],
@@ -21433,7 +21457,8 @@ function openFileViewer(initialPath, initialLine, initialEndLine, inlineContaine
         } else {
           dirSort = { ...dirSort, [key]: value };
         }
-        try { localStorage.setItem(sortKey, JSON.stringify(dirSort)); } catch {}
+        fileViewerSort = dirSort;
+        try { localStorage.setItem(FV_SORT_KEY, JSON.stringify(dirSort)); } catch {}
         sortDirEntries?.(dirSort);
         sortMenu.hidePopover();
         sortBtn.focus();
@@ -21442,9 +21467,6 @@ function openFileViewer(initialPath, initialLine, initialEndLine, inlineContaine
     }
     sortMenu.appendChild(group);
   }
-  sortMenu.addEventListener('beforetoggle', event => {
-    if (event.newState === 'open') _positionDirActionMenu(sortMenu, sortBtn);
-  });
   const previewBtn = document.createElement('button');
   previewBtn.className = 'fv-action-btn';
   previewBtn.title = 'Preview';
@@ -22059,7 +22081,7 @@ function openFileViewer(initialPath, initialLine, initialEndLine, inlineContaine
         closePathModal(null);
         return;
       }
-      if (e.key === 'Escape' && !sortMenu.matches(':popover-open')) closeModal();
+      if (e.key === 'Escape' && !sortMenu.matches(':is(:popover-open)')) closeModal();
     };
     if (imageSource) {
       modal.addEventListener('keydown', event => {
@@ -22657,7 +22679,7 @@ function openFileViewer(initialPath, initialLine, initialEndLine, inlineContaine
     fileViewerLoads.set(box, controller);
     const { signal } = controller;
     if (isInline) clearLoadError('files');
-    if (sortMenu.matches(':popover-open')) sortMenu.hidePopover();
+    if (sortMenu.matches(':is(:popover-open)')) sortMenu.hidePopover();
     sortDirEntries = null;
     sortBtn.hidden = true;
     body.textContent = 'Loading…';
@@ -22733,6 +22755,7 @@ function openFileViewer(initialPath, initialLine, initialEndLine, inlineContaine
             pathIsText = false;
             webPreview = false;
             if (data.path !== path) path = data.path;
+            dirSort = fileViewerSort;
             ({ sortDirEntries, setDirUploadStatus } = _renderDirListing(body, data, {
               sort: dirSort,
               renameIcon: FV_ICON_RENAME,
@@ -22992,7 +23015,7 @@ function _renderDirListing(container, data, opts) {
           contextButton.className = 'fv-dir-context-action';
           contextButton.innerHTML = CONTEXT_PIN_ICON + '<span></span>';
           const label = contextButton.querySelector('span');
-          const isAttached = () => getAttachedFiles().some(file => file.path === entry.path);
+          const isAttached = () => getCartFiles().some(file => file.path === entry.path);
           const updateContextButton = () => {
             const attached = isAttached();
             contextButton.classList.toggle('fv-dir-context-attached', attached);

@@ -1,7 +1,7 @@
 ---
 status: accepted
 date: 2026-05-26
-updated: 2026-11-26
+updated: 2026-12-13
 ---
 # ADR-0009: Pinned Message Injection Scoping by Mode
 
@@ -86,15 +86,18 @@ delivery. Failed or cancelled turns release pending state for retry.
 |---|---|---|
 | Eligible and selected | Checked, editable | |
 | Manually deselected | Unchecked, editable | |
-| Pin selected only in another topic tree | Unchecked, editable | Other topic |
-| Response originated in or was injected into the current session | Checked, disabled | In session |
+| Context selected only in another topic tree | Unchecked, editable | Other topic |
+| Response originated in the current session or context was already delivered to it | Checked, disabled | In session |
 | Included in an in-flight send | Checked, disabled | Sending |
 | File sent successfully | Unchecked, editable | Used |
 | File missing | Unchecked, disabled | No file |
 
-Files are staged within the current topic tree. A successful send marks a file **Used**
-until the user selects it again. A failed send leaves the file selected. Missing files
-remain in the cart and recover their prior selection when they become available again.
+Response pins and staged files remain visible in the cart across routes. Selection is
+scoped to the topic tree, so a file picked in one tree is available unchecked in another.
+Returning to the original tree restores its selection. Successful delivery marks a file
+**Used** and clears its selection in every tree. The user can select it again for another
+session. A failed send preserves selection. Missing files remain in the cart and recover
+their prior selection when they become available again.
 
 The cart button shows one badge for the active route. Ready items take priority,
 followed by a pulsing sending count, then a grey selectable count. Switching topics,
