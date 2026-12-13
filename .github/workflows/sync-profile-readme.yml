@@ -1,0 +1,91 @@
+name: Sync organization profile README
+
+on:
+  push:
+    branches: [main]
+    paths: [README.md, .github/workflows/sync-profile-readme.yml]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency: sync-profile-readme
+
+jobs:
+  sync:
+    if: github.repository == 'agent-squid/squid' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out the latest Squid README
+        uses: actions/checkout@v7
+        with:
+          ref: main
+          persist-credentials: false
+
+      - name: Create a token scoped to the profile repository
+        id: profile-token
+        uses: actions/create-github-app-token@v3
+        with:
+          client-id: ${{ vars.PROFILE_SYNC_APP_CLIENT_ID }}
+          private-key: ${{ secrets.PROFILE_SYNC_APP_PRIVATE_KEY }}
+          owner: agent-squid
+          repositories: .github
+          permission-contents: write
+          permission-pull-requests: write
+
+      - name: Check out the profile repository
+        uses: actions/checkout@v7
+        with:
+          repository: agent-squid/.github
+          ref: main
+          path: organization-profile
+          token: ${{ steps.profile-token.outputs.token }}
+          persist-credentials: false
+
+      - name: Generate the profile README
+        run: |
+          python3 - <<'PY'
+          import re
+          from pathlib import Path
+          from urllib.parse import urljoin, urlsplit
+
+          source = Path("README.md").read_text(encoding="utf-8")
+          repo = "https://github.com/agent-squid/squid/blob/main/"
+          raw = "https://raw.githubusercontent.com/agent-squid/squid/main/"
+          links = re.compile(r"(!?\[[^\]\n]*\]\()(<[^>\n]+>|[^\s)]+)")
+
+          def rewrite_link(match):
+              label, target = match.groups()
+              path = target.removeprefix("<").removesuffix(">")
+              if path.startswith(("#", "//")) or urlsplit(path).scheme:
+                  return match.group()
+              url = urljoin(raw if label.startswith("!") else repo, path.lstrip("/"))
+              return label + (f"<{url}>" if target.startswith("<") else url)
+
+          # Leave fenced command examples untouched.
+          blocks = re.split(r"(?ms)(^ {0,3}```[^\n]*\n.*?^ {0,3}```[ \t]*$)", source)
+          profile = "".join(
+              block if index % 2 else links.sub(rewrite_link, block)
+              for index, block in enumerate(blocks)
+          )
+          target = Path("organization-profile/profile/README.md")
+          target.parent.mkdir(parents=True, exist_ok=True)
+          target.write_text(
+              "<!-- Generated from agent-squid/squid README.md. Edit the source there. -->\n\n"
+              + profile,
+              encoding="utf-8",
+          )
+          PY
+
+      - name: Open or update the profile README pull request
+        uses: peter-evans/create-pull-request@v8
+        with:
+          token: ${{ steps.profile-token.outputs.token }}
+          path: organization-profile
+          add-paths: profile/README.md
+          base: main
+          branch: automation/sync-profile-readme
+          delete-branch: true
+          commit-message: Sync profile README from Squid
+          title: Sync profile README from Squid
+          body: Updates the organization profile from the latest README.md on agent-squid/squid main.
