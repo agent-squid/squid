@@ -348,6 +348,23 @@ providers:
   #   links:
   #     - {label: admin, url: /admin}
 
+  # Splash serves the OpenAI-compatible Chat Completions API.
+  # Adjust the port and model ID to match your Splash server.
+  # Keep /v1 in the base URL.
+  # splash:
+  #   label: Splash
+  #   color: "#615CED"
+  #   base_url: "http://127.0.0.1:8000/v1"
+  #   supported_apis: [/v1/chat/completions]
+  #   auth:
+  #     type: none
+  #   env:
+  #     API_TIMEOUT_MS: "3000000"
+  #   gauge: squid
+  #   models: [unsloth/Qwen4-35B-A3B-GGUF:UD-Q4_K_M]
+  #   links:
+  #     - {label: root, url: /}
+
 # Time-based scheduling uses the durable continuation queue when
 # worktree.enabled is true. Use schedule_create via agentsquid mcp or
 # pass run_at to agentsquid continue create. Legacy event watches are disabled.
