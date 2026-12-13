@@ -31,7 +31,6 @@ jobs:
           owner: agent-squid
           repositories: .github
           permission-contents: write
-          permission-pull-requests: write
 
       - name: Check out the profile repository
         uses: actions/checkout@v7
@@ -40,7 +39,6 @@ jobs:
           ref: main
           path: organization-profile
           token: ${{ steps.profile-token.outputs.token }}
-          persist-credentials: false
 
       - name: Generate the profile README
         run: |
@@ -77,15 +75,14 @@ jobs:
           )
           PY
 
-      - name: Open or update the profile README pull request
-        uses: peter-evans/create-pull-request@v8
-        with:
-          token: ${{ steps.profile-token.outputs.token }}
-          path: organization-profile
-          add-paths: profile/README.md
-          base: main
-          branch: automation/sync-profile-readme
-          delete-branch: true
-          commit-message: Sync profile README from Squid
-          title: Sync profile README from Squid
-          body: Updates the organization profile from the latest README.md on agent-squid/squid main.
+      - name: Update the profile README on main
+        working-directory: organization-profile
+        run: |
+          git add -- profile/README.md
+          if git diff --cached --quiet -- profile/README.md; then
+            exit 0
+          fi
+          git -c user.name='agentsquid-profile-sync[bot]' \
+            -c user.email='agentsquid-profile-sync[bot]@users.noreply.github.com' \
+            commit -m 'Sync profile README from Squid' -- profile/README.md
+          git push origin HEAD:refs/heads/main
