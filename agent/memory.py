@@ -59,6 +59,11 @@ _CODE_ROOTS_HINT_LINES = [
     "  #   - ~/Work/my-repo",
 ]
 
+_PROVIDER_HINTS = {
+    "allow_providers": "  # allow_providers: [anthropic_pers, openai_pers]",
+    "deny_providers": "  # deny_providers: [anthropic, openai]",
+}
+
 _PLACEHOLDER_MEMORY = (
     "---\n"
     "squid:\n"
@@ -66,25 +71,21 @@ _PLACEHOLDER_MEMORY = (
     "  # code_roots:\n"
     "  #   - ~/Work/my-repo\n"
     "  # code_roots_skipped: true  # set if this topic has no local codebase\n"
-    "---\n"
+    + "\n".join(_PROVIDER_HINTS.values())
+    + "\n---\n"
 )
-
-
-def _insert_code_roots_hint(yaml_text: str) -> str:
-    lines = yaml_text.split("\n")
-    out = []
-    for line in lines:
-        out.append(line)
-        if line.strip() == "squid:":
-            out.extend(_CODE_ROOTS_HINT_LINES)
-    return "\n".join(out)
 
 
 def _dump_memory(frontmatter: dict, body: str) -> str:
     yaml_text = yaml.safe_dump(frontmatter, sort_keys=False, default_flow_style=False).strip()
     squid = frontmatter.get("squid")
-    if isinstance(squid, dict) and not squid.get("code_roots"):
-        yaml_text = _insert_code_roots_hint(yaml_text)
+    if isinstance(squid, dict):
+        hints = [] if squid.get("code_roots") else list(_CODE_ROOTS_HINT_LINES)
+        hints.extend(hint for field, hint in _PROVIDER_HINTS.items() if field not in squid)
+        yaml_text = "\n".join(
+            "\n".join([line, *hints]) if line == "squid:" else line
+            for line in yaml_text.splitlines()
+        )
     if body:
         return f"---\n{yaml_text}\n---\n{body}"
     return f"---\n{yaml_text}\n---\n"

@@ -198,6 +198,8 @@ def test_write_topic_memory_squid_code_roots_preserves_markdown_body(tmp_path, m
         "  # Repository paths for code context; relative paths use Squid's working directory.\n"
         "  # code_roots:\n"
         "  #   - ~/Work/my-repo\n"
+        "  # allow_providers: [anthropic_pers, openai_pers]\n"
+        "  # deny_providers: [anthropic, openai]\n"
         "  code_roots_skipped: true\n---\n"
     )
 

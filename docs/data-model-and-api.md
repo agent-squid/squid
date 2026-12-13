@@ -811,8 +811,8 @@ optimistic concurrency — 409 if the file changed since it was read.
 ### GET /config/localfile-roots
 
 Same-origin only. Returns the starting points shown in the file viewer's root
-view (from `server.localfile_roots`) — a favorites list, not an access
-restriction; see ADR-0016.
+view, including built-in shortcuts and any additional paths from
+`server.localfile_roots`. File access follows OS permissions (see ADR-0016).
 
 **Response**: `{ "roots": [...] }`
 
@@ -1110,8 +1110,8 @@ Returns the Tailscale HTTPS URL for this Squid instance, via `tailscale status -
 
 Read a file or list a directory. Gated by same-origin requests (see
 ADR-0016) and otherwise limited only by the server's OS-user file
-permissions — not by `server.localfile_roots`, which is just the favorites
-list for the viewer's root view (`GET /config/localfile-roots`). Returns a
+permissions. `GET /config/localfile-roots` lists shortcuts for the viewer's
+root view. Returns a
 JSON directory listing, rendered HTML (for markdown when `render=true`),
 plain text, or a raw file response depending on path/params.
 

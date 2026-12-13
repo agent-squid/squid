@@ -21260,8 +21260,10 @@ function openFileRootBrowser() {
 }
 
 let filesTabNavigation;
+const pendingFileFavoriteUpdates = new Set();
 
 async function loadFavoriteFiles(signal) {
+  await Promise.allSettled(pendingFileFavoriteUpdates);
   const res = await fetch('/localfile/favorites', { signal, cache: 'no-store' });
   if (res.status === 404) {
     const error = new Error('Squid server API not available. Open the Squid server URL, not the static UI preview.');
@@ -21273,12 +21275,20 @@ async function loadFavoriteFiles(signal) {
 }
 
 async function setFavoriteFile(path, favorite) {
-  const res = await fetch('/localfile/favorites', {
-    method: 'PUT',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ path, favorite }),
-  });
-  if (!res.ok) throw new Error((await res.json().catch(() => ({}))).error || 'Could not update favorite files.');
+  const update = (async () => {
+    const res = await fetch('/localfile/favorites', {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ path, favorite }),
+    });
+    if (!res.ok) throw new Error((await res.json().catch(() => ({}))).error || 'Could not update favorite files.');
+  })();
+  pendingFileFavoriteUpdates.add(update);
+  try {
+    await update;
+  } finally {
+    pendingFileFavoriteUpdates.delete(update);
+  }
 }
 
 function openFilesTabView() {
@@ -22567,25 +22577,36 @@ function openFileViewer(initialPath, initialLine, initialEndLine, inlineContaine
     for (const entry of favorites) {
       const row = document.createElement('div');
       row.className = 'fv-dir-entry fv-favorite-row' + (entry.is_dir ? ' fv-dir-entry--dir' : '');
-      const star = document.createElement('button');
-      star.type = 'button';
-      star.className = 'fv-nav-btn fv-favorite-star';
-      star.innerHTML = fvIcon('star');
-      star.title = 'Remove from favorites';
-      star.setAttribute('aria-label', `Remove ${entry.path} from favorites`);
-      star.addEventListener('click', async () => {
-        star.disabled = true;
-        status.hidden = true;
-        try {
-          await setFavoriteFile(entry.path, false);
-          row.remove();
-          empty.hidden = !!list.querySelector('.fv-favorite-row');
-        } catch (err) {
-          status.textContent = err.message;
-          status.hidden = false;
-          star.disabled = false;
-        }
-      });
+      if (entry.default) {
+        const star = document.createElement('span');
+        star.className = 'fv-nav-btn fv-favorite-star fv-favorite-default';
+        star.innerHTML = fvIcon('star');
+        star.title = 'Default shortcut';
+        star.setAttribute('role', 'img');
+        star.setAttribute('aria-label', 'Default shortcut');
+        row.appendChild(star);
+      } else {
+        const star = document.createElement('button');
+        star.type = 'button';
+        star.className = 'fv-nav-btn fv-favorite-star';
+        star.innerHTML = fvIcon('star');
+        star.title = 'Remove from favorites';
+        star.setAttribute('aria-label', `Remove ${entry.path} from favorites`);
+        star.addEventListener('click', async () => {
+          star.disabled = true;
+          status.hidden = true;
+          try {
+            await setFavoriteFile(entry.path, false);
+            row.remove();
+            empty.hidden = !!list.querySelector('.fv-favorite-row');
+          } catch (err) {
+            status.textContent = err.message;
+            status.hidden = false;
+            star.disabled = false;
+          }
+        });
+        row.appendChild(star);
+      }
       const link = document.createElement('a');
       link.className = 'fv-dir-entry-link';
       link.href = '/localfile?' + new URLSearchParams({ path: entry.path });
@@ -22597,7 +22618,7 @@ function openFileViewer(initialPath, initialLine, initialEndLine, inlineContaine
         event.preventDefault();
         navigate(entry.path);
       });
-      row.append(star, link);
+      row.appendChild(link);
       list.appendChild(row);
     }
     body.append(status, list);
@@ -22608,7 +22629,7 @@ function openFileViewer(initialPath, initialLine, initialEndLine, inlineContaine
     body.innerHTML = '';
     const hint = document.createElement('p');
     hint.className = 'fv-roots-hint';
-    hint.appendChild(document.createTextNode('Frequently visited directories from the YAML config. The file browser can reach any path you have OS access to, same as the agent. '));
+    hint.appendChild(document.createTextNode('Default shortcuts and any additional directories from the YAML config. The file browser can reach any path you have OS access to, same as the agent. '));
     const configLink = document.createElement('a');
     configLink.href = '#';
     configLink.textContent = 'Edit YAML config →';
@@ -23050,7 +23071,12 @@ function _renderDirListing(container, data, opts) {
             favoriteButton.disabled = true;
             favoriteLabel.textContent = 'Loading favorite status…';
             try {
-              favorite = (await loadFavoriteFiles()).some(item => item.path === entry.path);
+              const shortcut = (await loadFavoriteFiles()).find(item => item.path === entry.path);
+              if (shortcut?.default) {
+                favoriteLabel.textContent = 'Default shortcut';
+                return;
+              }
+              favorite = !!shortcut;
               updateFavoriteLabel();
               favoriteButton.disabled = false;
             } catch {

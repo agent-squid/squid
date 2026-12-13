@@ -1014,14 +1014,17 @@ def _safe_document_preview_request(request: Request, *, render: bool, path: Path
     return "text/html" in request.headers.get("accept", "")
 
 
+_DEFAULT_FILE_ROOTS = tuple(dict.fromkeys(
+    path.resolve() for path in (Path.home(), _USER_CONFIG.parent, Path(SQUID_HOME))
+))
+
+
 def _localfile_roots_from(config: dict) -> list[Path]:
     configured = [
         Path(root).expanduser().resolve()
-        for root in ((config.get("server") or {}).get("localfile_roots", ["~/"]) or [])
+        for root in ((config.get("server") or {}).get("localfile_roots") or [])
     ]
-    # Squid's own state is intentionally visible to its single-user web UI.
-    squid_state = _USER_CONFIG.parent.resolve()
-    return list(dict.fromkeys([squid_state, *configured]))
+    return list(dict.fromkeys([*_DEFAULT_FILE_ROOTS, *configured]))
 
 
 # ---------------------------------------------------------------------------
@@ -3059,7 +3062,14 @@ async def get_localfile_roots(request: Request):
 async def list_localfile_favorites(request: Request):
     if not _same_origin(request):
         return JSONResponse({"error": "cross-origin reads are not allowed"}, status_code=403)
-    return JSONResponse({"favorites": await asyncio.to_thread(get_favorite_files)})
+    defaults = {
+        str(root): {"path": str(root), "is_dir": True, "default": True}
+        for root in _DEFAULT_FILE_ROOTS
+    }
+    saved = await asyncio.to_thread(get_favorite_files)
+    return JSONResponse({"favorites": [
+        *defaults.values(), *(entry for entry in saved if entry["path"] not in defaults),
+    ]})
 
 
 @app.put("/localfile/favorites")
@@ -3069,13 +3079,17 @@ def update_localfile_favorite(req: LocalfileFavoriteRequest, request: Request):
     path = Path(req.path)
     if not path.is_absolute() or "\x00" in req.path:
         return JSONResponse({"error": "invalid path"}, status_code=400)
+    if path in _DEFAULT_FILE_ROOTS:
+        return JSONResponse({"error": "Default shortcuts are always available"}, status_code=400)
     is_dir = False
     if req.favorite:
         try:
+            if path.resolve() in _DEFAULT_FILE_ROOTS:
+                return JSONResponse({"error": "Default shortcuts are always available"}, status_code=400)
             is_dir = path.is_dir()
             if not is_dir and not path.is_file():
                 return JSONResponse({"error": "not found"}, status_code=404)
-        except OSError:
+        except (OSError, RuntimeError):
             return JSONResponse({"error": "path is unavailable"}, status_code=404)
     set_favorite_file(req.path, is_dir, req.favorite)
     return JSONResponse({"ok": True})
@@ -5050,7 +5064,7 @@ def create_remote_pairing(request: Request):
 
 
 _LOCALFILE_ROOTS: list[Path] = _localfile_roots_from(_cfg)
-seed_favorite_files([str(root) for root in _LOCALFILE_ROOTS])
+seed_favorite_files([str(root) for root in _LOCALFILE_ROOTS if root not in _DEFAULT_FILE_ROOTS])
 _LOCALFILE_TEXT_MIME_BY_SUFFIX = {
     ".md": "text/markdown",
     ".markdown": "text/markdown",

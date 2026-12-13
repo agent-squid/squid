@@ -2498,19 +2498,31 @@ def test_localfile_favorites_persist_across_legacy_import(tmp_path, monkeypatch)
     stats_db.init_db()
     path = tmp_path / "notes.txt"
     path.write_text("notes")
-    stats_db.seed_favorite_files([str(tmp_path)])
+    defaults = [
+        {"path": str(root), "is_dir": True, "default": True}
+        for root in server._DEFAULT_FILE_ROOTS
+    ]
+    assert list(server._DEFAULT_FILE_ROOTS) == server._localfile_roots_from({})
+    stats_db.seed_favorite_files([defaults[0]["path"], str(tmp_path)])
 
     client = PairedBrowserClient(server.app)
     url = "/localfile/favorites"
-    assert client.get(url).json()["favorites"] == [{"path": str(tmp_path), "is_dir": True}]
+    for favorite in (True, False):
+        assert client.put(url, json={"path": defaults[0]["path"], "favorite": favorite}).status_code == 400
+    alias = tmp_path / "home-alias"
+    alias.symlink_to(defaults[0]["path"], target_is_directory=True)
+    assert client.put(url, json={"path": str(alias), "favorite": True}).status_code == 400
+    stats_db.set_favorite_file(str(alias), True, True)
+    assert client.put(url, json={"path": str(alias), "favorite": False}).status_code == 200
+    assert client.get(url).json()["favorites"] == [*defaults, {"path": str(tmp_path), "is_dir": True}]
     assert client.put(url, json={"path": str(tmp_path), "favorite": False}).status_code == 200
-    assert client.get(url).json()["favorites"] == []
+    assert client.get(url).json()["favorites"] == defaults
     stats_db.seed_favorite_files([str(tmp_path)])
-    assert client.get(url).json()["favorites"] == []
+    assert client.get(url).json()["favorites"] == defaults
 
     assert client.put(url, json={"path": str(path), "favorite": True}).status_code == 200
     assert client.put(url, json={"path": str(path), "favorite": True}).status_code == 200
-    assert client.get(url).json()["favorites"] == [{"path": str(path), "is_dir": False}]
+    assert client.get(url).json()["favorites"] == [*defaults, {"path": str(path), "is_dir": False}]
     assert client.put(url, json={"path": str(tmp_path), "favorite": True}).status_code == 200
     assert client.get(url).json()["favorites"][-1] == {"path": str(tmp_path), "is_dir": True}
 

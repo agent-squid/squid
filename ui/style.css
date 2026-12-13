@@ -3279,8 +3279,14 @@ body {
   height: 24px;
   justify-content: flex-start;
 }
-.fv-favorite-star,
-.fv-favorite-star:hover:not(:disabled) { color: var(--accent); }
+button.fv-favorite-star,
+button.fv-favorite-star:hover:not(:disabled) { color: var(--accent); }
+.fv-favorite-star.fv-favorite-default,
+.fv-favorite-star.fv-favorite-default:hover {
+  background: transparent;
+  color: var(--text-muted);
+  cursor: default;
+}
 .fv-favorite-star .material-symbols-outlined { font-size: 14px; }
 .fv-favorites-nav .material-symbols-outlined,
 .fv-favorite-star .material-symbols-outlined {
