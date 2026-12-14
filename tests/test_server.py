@@ -1,5 +1,6 @@
 import asyncio
 import json
+import shutil
 import sqlite3
 import subprocess
 import sys
@@ -13,6 +14,7 @@ import pytest
 from tests.browser_client import PairedBrowserClient
 from fastapi.responses import JSONResponse
 
+from agent import context_sync
 from agent import creds
 from agent import server
 from agent import stats_db
@@ -2491,6 +2493,58 @@ def test_localfile_upload_suffixes_duplicate_names(tmp_path):
         assert (root / "report 2.txt").read_bytes() == b"uploaded"
     finally:
         server._LOCALFILE_ROOTS[:] = original_roots
+
+
+def test_pasted_image_upload_uses_private_generated_paths(tmp_path, monkeypatch):
+    upload_dir = tmp_path / "squid-clipboard"
+    monkeypatch.setattr(server, "PASTED_IMAGE_DIR", str(upload_dir))
+    client = PairedBrowserClient(server.app)
+    url = "/localfile/upload-pasted-image?name=original.png"
+    headers = {"Content-Type": "image/png"}
+    image = b"\x89PNG\r\n\x1a\n" + b"image data"
+    paths = []
+    for _ in range(2):
+        response = client.post(url, headers=headers, content=image)
+        assert response.status_code == 200
+        path = Path(response.json()["path"])
+        assert path.parent == upload_dir.resolve()
+        assert path.name.startswith("paste-") and path.suffix == ".png"
+        assert path.read_bytes() == image
+        assert path.stat().st_mode & 0o077 == 0
+        paths.append(path)
+    assert paths[0] != paths[1]
+    assert client.post(url, headers=headers, content=b"wrong").status_code == 415
+    assert client.post(url, headers={**headers, "Sec-Fetch-Site": "cross-site"}, content=image).status_code == 403
+    monkeypatch.setattr(server, "_PASTED_IMAGE_MAX_BYTES", len(image) - 1)
+    assert client.post(url, headers=headers, content=image).status_code == 413
+    assert set(paths[0].parent.iterdir()) == set(paths)
+
+
+@pytest.mark.skipif(shutil.which("rsync") is None, reason="context sync requires rsync")
+def test_pasted_image_survives_context_sync(tmp_path, monkeypatch):
+    context_dir = tmp_path / "source"
+    context_dir.mkdir()
+    (context_dir / "AGENTS.md").touch()
+    squid_home = tmp_path / "squid"
+    squid_home.mkdir()
+    stale = squid_home / "stale"
+    stale.touch()
+    monkeypatch.setattr(context_sync, "CONTEXT_DIR", str(context_dir))
+    monkeypatch.setattr(context_sync, "SQUID_HOME", str(squid_home))
+    monkeypatch.setattr(context_sync, "_last_sync_mtime", 0)
+    upload_dir = tmp_path / "squid-clipboard"
+    monkeypatch.setattr(server, "PASTED_IMAGE_DIR", str(upload_dir))
+
+    image = b"\x89PNG\r\n\x1a\n" + b"image data"
+    response = PairedBrowserClient(server.app).post(
+        "/localfile/upload-pasted-image", headers={"Content-Type": "image/png"}, content=image,
+    )
+    assert response.status_code == 200
+    asyncio.run(context_sync.maybe_sync())
+
+    assert not stale.exists()
+    path = Path(response.json()["path"])
+    assert path.read_bytes() == image
 
 
 def test_localfile_favorites_persist_across_legacy_import(tmp_path, monkeypatch):

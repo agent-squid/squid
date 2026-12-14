@@ -1577,3 +1577,147 @@ test('directory sorting preserves the filter and remembers the order', async ({ 
   await expect(page.getByRole('button', { name: 'Size', exact: true })).toHaveAttribute('aria-pressed', 'true');
   await expect(page.getByRole('button', { name: 'Ascending', exact: true })).toHaveAttribute('aria-pressed', 'true');
 });
+
+for (const transport of ['sse', 'websocket']) {
+  test(`pasted images survive upload failure and missing-agent retry over ${transport}`, async ({ page }) => {
+    await mockApp(page);
+    await page.route('**/topics/*/memory', r => r.fulfill({
+      json: { exists: false, squid: { code_roots_skipped: true } },
+    }));
+    await page.addInitScript(() => {
+      localStorage.setItem('squid_sticky_chip', JSON.stringify({
+        topic: 'test', agent: 'codex', adhoc: false, lookback: 0,
+      }));
+      sessionStorage.setItem('attachedFiles', JSON.stringify({
+        byRoot: { test: [{ id: 'existing', path: '/tmp/existing.txt', selected: true }] },
+      }));
+    });
+
+    const pathForUpload = number => `/tmp/clipboard/paste-${number}.png`;
+    let uploads = 0;
+    let submission;
+    let agentCreated = false;
+    let accepted = 0;
+    let resumeUpload;
+    const retryUpload = new Promise(resolve => { resumeUpload = resolve; });
+    await page.route('**/localfile/upload-pasted-image', async r => {
+      uploads++;
+      expect(r.request().headers()['content-type']).toBe('image/png');
+      if (uploads === 2) return r.fulfill({ status: 500, json: { error: 'Upload failed' } });
+      if (uploads === 3) await retryUpload;
+      return r.fulfill({ json: { path: pathForUpload(uploads) } });
+    });
+    await page.route('**/localfile/check-paths', r => r.fulfill({
+      json: { paths: r.request().postDataJSON().paths.map(path => ({
+        path, exists: path !== pathForUpload(1), is_file: path !== pathForUpload(1),
+      })) },
+    }));
+    await page.route('**/config/agents', r => {
+      if (r.request().method() === 'POST') agentCreated = true;
+      return r.fulfill({ json: agentCreated ? [{ name: 'codex', backend: 'codex' }] : [] });
+    });
+    const startChat = payload => {
+      submission = payload;
+      if (submission.message === 'See attached image.' && !agentCreated) {
+        return { ok: false, status: 400, error: "Agent 'codex' not found" };
+      }
+      accepted++;
+      return { ok: true, msg_id: accepted };
+    };
+    await page.route('**/config/realtime', r => r.fulfill({ json: { transport } }));
+    if (transport === 'websocket') {
+      await page.routeWebSocket('**/ws/v1', ws => {
+        ws.send(JSON.stringify({ v: 1, type: 'hello', payload: { heartbeat_seconds: 30 } }));
+        ws.onMessage(raw => {
+          const frame = JSON.parse(raw);
+          if (frame.type === 'subscribe') {
+            ws.send(JSON.stringify({ v: 1, type: 'subscribed', payload: {} }));
+          } else if (frame.type === 'chat.start') {
+            const result = startChat(frame.payload);
+            ws.send(JSON.stringify({ v: 1, type: 'command.result', request_id: frame.request_id, payload: result }));
+          }
+        });
+      });
+    }
+    await page.route('**/chat', r => {
+      expect(transport).toBe('sse');
+      const result = startChat(r.request().postDataJSON());
+      if (!result.ok) return r.fulfill({ status: result.status, json: { error: result.error } });
+      return r.fulfill({ contentType: 'text/event-stream', body: 'event: done\ndata: \n\n' });
+    });
+
+    await page.goto('/');
+    const composer = page.locator('#input');
+    await composer.fill('Look at this screenshot');
+    const clipboardData = await page.evaluateHandle(() => {
+      const clipboard = new DataTransfer();
+      const png = atob('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAACklEQVR4nGNgAAIAAAUAAV6rN2QAAAAASUVORK5CYII=');
+      clipboard.items.add(new File([Uint8Array.from(png, char => char.charCodeAt(0))], 'original.png', { type: 'image/png' }));
+      return clipboard;
+    });
+    const paste = () => composer.evaluate((element, clipboard) => {
+      element.dispatchEvent(new ClipboardEvent('paste', { clipboardData: clipboard, bubbles: true, cancelable: true }));
+    }, clipboardData);
+    const remove = page.locator('#composer-images').getByRole('button', { name: 'Remove pasted image', exact: true });
+    await paste();
+    await expect(remove).toBeVisible();
+    const openContextCart = async () => {
+      if (!await page.locator('#pin-panel.open').count()) await page.locator('#pin-btn').click();
+    };
+    await openContextCart();
+    const draftRows = page.locator('#pin-panel-list [data-pasted-image]');
+    await expect(draftRows).toHaveCount(1);
+    await expect(draftRows.first()).toContainText('Ready to attach');
+    await draftRows.first().getByRole('button', { name: 'Remove pasted image 1' }).click();
+    await expect(draftRows).toHaveCount(0);
+    await expect(remove).toHaveCount(0);
+    await paste();
+    await paste();
+    await expect(remove).toHaveCount(2);
+    await expect(draftRows.nth(0)).toContainText('Pasted image 1');
+    await expect(draftRows.nth(1)).toContainText('Pasted image 2');
+    await expect(page.locator('#pin-count')).toHaveText('3');
+    expect(uploads).toBe(0);
+
+    const send = page.getByRole('button', { name: 'Send message' });
+    await send.click();
+    await expect(page.locator('#composer-error')).toHaveText('Upload failed');
+    await expect(composer).toHaveValue('Look at this screenshot');
+    await expect(remove).toHaveCount(2);
+    await openContextCart();
+    await expect(draftRows.nth(0)).toContainText(pathForUpload(1));
+    await expect(draftRows.nth(1)).toContainText('Pasted image 2');
+    expect(submission).toBeUndefined();
+
+    await send.click();
+    await expect.poll(() => uploads).toBe(3);
+    await openContextCart();
+    await page.getByRole('button', { name: 'Remove existing.txt', exact: true }).click();
+    resumeUpload();
+    await expect.poll(() => submission).toMatchObject({
+      message: 'Look at this screenshot', attached_paths: [pathForUpload(3), pathForUpload(4)],
+    });
+    await expect(remove).toHaveCount(0);
+    await openContextCart();
+    await expect(draftRows).toHaveCount(0);
+    const fileRows = page.locator('#pin-panel-list [data-file-path]');
+    await expect(fileRows).toHaveCount(2);
+    await expect(fileRows.nth(0)).toHaveAttribute('data-file-path', pathForUpload(3));
+    await expect(fileRows.nth(1)).toHaveAttribute('data-file-path', pathForUpload(4));
+    if (transport === 'sse') {
+      await expect(fileRows.nth(0)).toContainText('Used');
+      await expect(fileRows.nth(1)).toContainText('Used');
+    }
+    expect(uploads).toBe(4);
+
+    await expect(composer).toHaveValue('');
+    await paste();
+    await send.click();
+    await page.getByRole('button', { name: 'Create & send' }).click();
+    await expect.poll(() => accepted).toBe(2);
+    expect(submission).toMatchObject({
+      message: 'See attached image.', attached_paths: [pathForUpload(5)],
+    });
+    expect(uploads).toBe(5);
+  });
+}

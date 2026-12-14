@@ -4845,14 +4845,87 @@ function reportComposerError(message) {
 
 input.addEventListener('input', () => reportComposerError(''));
 
+const composerImages = document.getElementById('composer-images');
+const composerSendButton = document.getElementById('send-btn');
+const pastedImages = new Map();
+const pasteImageTypes = new Set(['image/png', 'image/jpeg', 'image/gif', 'image/webp']);
+const pasteImageLimit = 10 * 1024 * 1024;
+let uploadingPastedImages = false;
+
+function removePastedImage(image) {
+  URL.revokeObjectURL(image.preview);
+  image.button.remove();
+  pastedImages.delete(image.button);
+  composerImages.hidden = !pastedImages.size;
+}
+
+input.addEventListener('paste', e => {
+  const images = Array.from(e.clipboardData?.files || []).filter(file => file.type.startsWith('image/'));
+  if (!images.length) return;
+  if (!e.clipboardData.types.includes('text/plain')) e.preventDefault();
+  const accepted = images.filter(file => pasteImageTypes.has(file.type) && file.size > 0 && file.size <= pasteImageLimit);
+  for (const file of accepted) {
+    const preview = URL.createObjectURL(file);
+    const button = document.createElement('button');
+    button.type = 'button';
+    button.title = 'Remove pasted image';
+    button.setAttribute('aria-label', button.title);
+    const thumbnail = document.createElement('img');
+    thumbnail.src = preview;
+    thumbnail.alt = 'Pasted image';
+    const close = document.createElement('span');
+    close.textContent = '×';
+    close.setAttribute('aria-hidden', 'true');
+    button.append(thumbnail, close);
+    const image = { file, preview, button, attachment: null };
+    pastedImages.set(button, image);
+    button.addEventListener('click', () => {
+      removePastedImage(image);
+      refreshContextCartUi();
+      input.focus();
+    });
+    composerImages.append(button);
+  }
+  composerImages.hidden = !pastedImages.size;
+  if (accepted.length) refreshContextCartUi();
+  if (accepted.length !== images.length) {
+    // Native text paste can fire input before the mixed clipboard warning is shown.
+    requestAnimationFrame(() => reportComposerError('Paste a PNG, JPEG, GIF, or WebP image up to 10 MB.'));
+  }
+});
+
+async function uploadPastedImages(images, topic, draftIsCurrent) {
+  const cached = images.flatMap(image => image.attachment ? [image.attachment] : []);
+  const availability = await checkAttachedFiles(topic, cached);
+  for (const image of images) {
+    if (!draftIsCurrent()) return;
+    if (image.attachment && availability.get(image.attachment.path) === false) continue;
+    const res = await fetch('/localfile/upload-pasted-image', {
+      method: 'POST',
+      body: image.file,
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok || !data.path) throw new Error(data.error || 'Image upload failed.');
+    image.attachment = { id: newAttachmentId(), path: data.path, name: data.path.split('/').pop() };
+    refreshContextCartUi();
+  }
+}
+
 const pendingCodeRoots = new Set();
 form.addEventListener('submit', async (e) => {
   e.preventDefault();
+  if (uploadingPastedImages) return;
   reportComposerError('');
   // Resolve command availability before parseInput/parseCommand classify /pair.
   await featureFlags;
-  const text = input.value.trim();
-  const parsed = parseInput(text);
+  const draft = input.value.trim();
+  const images = [...pastedImages.values()];
+  let text = draft;
+  let parsed = parseInput(text);
+  if (images.length && !parsed.message && !parsed.loopError) {
+    text = [draft, 'See attached image' + (images.length === 1 ? '.' : 's.')].filter(Boolean).join(' ');
+    parsed = parseInput(text);
+  }
   if (parsed.loopError) {
     reportComposerError(parsed.loopError);
     return;
@@ -4905,7 +4978,7 @@ form.addEventListener('submit', async (e) => {
     : null;
   const loopLookbackSelection = parsed.loopPasses && lookback > 0
     ? (_lookbackSelections.get(_lookbackSelectionKey(topic, lookback, agent)) ?? null) : undefined;
-  const cartSnapshots = rootTopics.length || parsed.loopPasses
+  const cartSnapshots = rootTopics.length || parsed.loopPasses || images.length
     ? new Map(targetTopics.map(target => [target, contextCartSnapshot(target)]))
     : null;
   // Record what was literally typed, not the canonical/reduced route —
@@ -4938,7 +5011,44 @@ form.addEventListener('submit', async (e) => {
       rootTopics.forEach(root => pendingCodeRoots.delete(root));
     }
   }
-  const sameComposer = stickyChip === submittedChip && input.value.trim() === text;
+  const sameComposerDraft = () => stickyChip === submittedChip && input.value.trim() === draft;
+  const sameImages = () => images.length === pastedImages.size
+    && images.every(image => pastedImages.has(image.button));
+  if (images.length) {
+    if (uploadingPastedImages || !sameComposerDraft() || !sameImages()) return;
+    uploadingPastedImages = true;
+    composerSendButton.disabled = true;
+    composerImages.setAttribute('aria-busy', 'true');
+    refreshContextCartUi();
+    try {
+      const draftIsCurrent = () => sameComposerDraft() && sameImages();
+      await uploadPastedImages(images, topic, draftIsCurrent);
+      if (!draftIsCurrent()) return;
+      const attachments = images.map(image => image.attachment);
+      const uploadedPaths = new Set(attachments.map(file => file.path));
+      // The cart can change while the uploads are in flight.
+      for (const [target, snapshot] of cartSnapshots) {
+        const { stagedFiles } = contextCartSnapshot(target);
+        snapshot.stagedFiles = [...stagedFiles.filter(file => !uploadedPaths.has(file.path)), ...attachments];
+      }
+      const byRoot = getStagedAttachments();
+      for (const root of new Set(targetTopics.map(_memoryRootTopic))) {
+        const current = getAttachedFiles(root).filter(file => !uploadedPaths.has(file.path));
+        byRoot[root] = [...current, ...attachments.map(file => ({ ...file, selected: false }))];
+      }
+      sessionStorage.setItem('attachedFiles', JSON.stringify({ byRoot }));
+      images.forEach(removePastedImage);
+    } catch (error) {
+      reportComposerError(error.message || 'Image upload failed.');
+      return;
+    } finally {
+      uploadingPastedImages = false;
+      composerSendButton.disabled = false;
+      composerImages.removeAttribute('aria-busy');
+      refreshContextCartUi();
+    }
+  }
+  const sameComposer = sameComposerDraft();
   if (sameComposer) {
     input.value = '';
     resizeComposer();
@@ -7532,6 +7642,15 @@ async function sendMessage(text, opts = {}) {
     return true;
   }
 
+  function offerMissingAgentCreation(status, error) {
+    if (status !== 400 || !agent || !error?.startsWith('Agent ') || !error.includes('not found')) return false;
+    freezeThinking();
+    showAgentCreatePrompt(agent, () => sendMessage(text, {
+      ...opts, parsedInput: parsed, cartSnapshot: { selectedPins, stagedFiles },
+    }));
+    return true;
+  }
+
   try {
     trackCartAttachments();
     markSessionContextPending();
@@ -7576,6 +7695,7 @@ async function sendMessage(text, opts = {}) {
         if (!result.ok && await approveProvider(result)) result = await awaitChatStart();
         if (!result.ok) {
           if (result.msg_id) attachMsgId(result.msg_id);
+          if (offerMissingAgentCreation(result.status, result.error)) return;
           if (result.status === 409 && Array.isArray(result.worktrees) && result.worktrees.length) {
             freezeThinking();
             showError(result.error || 'Worktree sync requires attention before starting another turn.');
@@ -7661,11 +7781,7 @@ async function sendMessage(text, opts = {}) {
       err = res.ok ? null : await res.json().catch(() => ({}));
     }
     if (err) {
-      if (res.status === 400 && err.error && err.error.includes('not found')) {
-        freezeThinking();
-        showAgentCreatePrompt(agent, () => sendMessage(text));
-        return;
-      }
+      if (offerMissingAgentCreation(res.status, err.error)) return;
       if (res.status === 409 && Array.isArray(err.worktrees) && err.worktrees.length) {
         freezeThinking();
         showError(err.error || 'Worktree sync requires attention before starting another turn.');
@@ -19477,8 +19593,8 @@ function clearPinnedItems() {
     _lookbackSelections.set(_lookbackSelectionKey(topic, lookback, routeAgent), { cleared: true, ids: new Set() });
   }
   updateInContextMarkers();
-  updatePinCount();
-  if (pinPanel.classList.contains('open')) renderPinPanel();
+  pastedImages.forEach(removePastedImage);
+  refreshContextCartUi();
 }
 function getInjectedInto() {
   try { return JSON.parse(localStorage.getItem('injectedInto') || '{}'); } catch { return {}; }
@@ -19971,6 +20087,8 @@ function updatePinCount() {
   pinCountEl.textContent = count || '';
   pinCountEl.classList.toggle('visible', count > 0);
   pinBtn.classList.toggle('has-context', ready > 0);
+  if (uploadingPastedImages) sending += pastedImages.size;
+  else ready += pastedImages.size;
   pinBtn.classList.toggle('has-context-pending', !ready && sending > 0);
   pinBtn.title = label ? `Pinned context · ${label}` : 'Pinned context';
   pinBtn.setAttribute('aria-label', pinBtn.title);
@@ -20083,9 +20201,23 @@ function renderPinPanel() {
   }
 
   const attachedFiles = getCartFiles();
-  if (clearFilesBtn) clearFilesBtn.disabled = attachedFiles.length === 0;
+  const draftImages = [...pastedImages.values()];
+  const hasFiles = attachedFiles.length > 0 || draftImages.length > 0;
+  if (clearFilesBtn) clearFilesBtn.disabled = !hasFiles;
+  if (hasFiles) html += '<div class="pin-section-label">Files</div>';
+  draftImages.forEach((image, index) => {
+    const label = `Pasted image ${index + 1}`;
+    const path = image.attachment?.path;
+    const status = uploadingPastedImages ? (path ? 'Uploaded' : 'Uploading') : 'Ready to attach';
+    html += `<div class="pin-item" data-pasted-image="${index}">
+      <span class="pin-item-tag"><span class="material-symbols-outlined" aria-hidden="true">image</span></span>
+      <span class="pin-item-preview${path ? ' pin-item-preview-path' : ''}" title="${escapeHtml(path || label)}">${escapeHtml(path || label)}</span>
+      <span class="pin-item-status">${status}</span>
+      <span class="pin-item-checkbox-slot" aria-hidden="true"></span>
+      <button class="pin-item-remove" data-pasted-image-remove="${index}" aria-label="Remove ${label.toLowerCase()}" type="button">✕</button>
+    </div>`;
+  });
   if (attachedFiles.length) {
-    html += `<div class="pin-section-label">Files</div>`;
     const heads = target.loopRoute ? null : stickyChip?.broadcastAgents;
     const targets = heads?.map(head => ({
       topic: head.topic, agent: head.agent, adhoc: !!head.fresh,
@@ -20161,6 +20293,13 @@ function renderPinPanel() {
       const id = Number(btn.dataset.id);
       setPinnedItems(getPinnedItems().filter(i => i.id !== id));
     });
+  listEl.querySelectorAll('[data-pasted-image-remove]').forEach(btn => {
+    btn.addEventListener('click', () => {
+      removePastedImage(draftImages[Number(btn.dataset.pastedImageRemove)]);
+      refreshContextCartUi();
+      input.focus();
+    });
+  });
   });
 }
 

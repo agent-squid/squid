@@ -216,6 +216,10 @@ SQUID_HOMES = f"/tmp/{_CURRENT_USER}/squid-homes"
 # delete spool files sitting inside it.
 NATIVE_SHELL_SPOOL_DIR = f"/tmp/{_CURRENT_USER}/squid-shell-logs"
 
+# Keep pasted images outside the context sync destination so a sync between
+# upload and dispatch cannot delete an attachment.
+PASTED_IMAGE_DIR = f"/tmp/{_CURRENT_USER}/squid-clipboard"
+
 # Per-turn Git worktree isolation (see ADR-0025). Set `worktree.enabled: false`
 # in squid.yaml to write directly to code roots.
 _worktree_cfg = _cfg.get("worktree", {})

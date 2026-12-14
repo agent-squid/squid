@@ -36,6 +36,7 @@ import shutil
 import sqlite3
 import subprocess
 import sys
+import tempfile
 import time
 import urllib.parse
 import urllib.request
@@ -58,7 +59,7 @@ from .auth_sessions import AUTH_SESSION_MODES
 from .config import (
     CLAUDE_PATH, CODEX_PATH, COPILOT_PATH, CURSOR_PATH, AGY_PATH,
     OPENCODE_PATH, SQUID_HOME, RESPONSE_TIMEOUT, NATIVE_SHELL_TIMEOUT, WORKTREE_ISOLATION_ENABLED,
-    REALTIME_TRANSPORT, UPDATES_INSTALL_ON_RESTART,
+    PASTED_IMAGE_DIR, REALTIME_TRANSPORT, UPDATES_INSTALL_ON_RESTART,
     REALTIME_OUTBOUND_QUEUE_LIMIT, REALTIME_MAX_FRAME_BYTES, REALTIME_HEARTBEAT_SECONDS,
     _USER_CONFIG, _cfg,
     config_revision, config_text, realtime_transport, shore_identity_dir, write_config_text,
@@ -5385,6 +5386,48 @@ async def upload_local_file(parent: str, name: str, request: Request):
         return child
     child.write_bytes(await request.body())
     return JSONResponse({"ok": True, "path": str(child)})
+
+
+_PASTED_IMAGE_MAX_BYTES = 10 * 1024 * 1024
+_PASTED_IMAGE_TYPES = {
+    "image/png": (".png", (b"\x89PNG\r\n\x1a\n",)),
+    "image/jpeg": (".jpg", (b"\xff\xd8\xff",)),
+    "image/gif": (".gif", (b"GIF87a", b"GIF89a")),
+    "image/webp": (".webp", (b"RIFF",)),
+}
+
+
+@app.post("/localfile/upload-pasted-image")
+async def upload_pasted_image(request: Request):
+    if not _same_origin(request):
+        return JSONResponse({"error": "cross-origin writes are not allowed"}, status_code=403)
+    content_type = request.headers.get("content-type", "").lower()
+    image_type = _PASTED_IMAGE_TYPES.get(content_type)
+    if image_type is None:
+        return JSONResponse({"error": "Unsupported image type."}, status_code=415)
+
+    contents = bytearray()
+    async for chunk in request.stream():
+        if len(contents) + len(chunk) > _PASTED_IMAGE_MAX_BYTES:
+            return JSONResponse({"error": "Pasted images must be 10 MB or smaller."}, status_code=413)
+        contents.extend(chunk)
+
+    suffix, signatures = image_type
+    if not contents.startswith(signatures) or (suffix == ".webp" and contents[8:12] != b"WEBP"):
+        return JSONResponse({"error": "Image data does not match its type."}, status_code=415)
+
+    directory = Path(PASTED_IMAGE_DIR).resolve()
+    directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+    path = None
+    try:
+        with tempfile.NamedTemporaryFile(dir=directory, prefix="paste-", suffix=suffix, delete=False) as file:
+            path = Path(file.name)
+            file.write(contents)
+    except OSError:
+        if path is not None:
+            path.unlink(missing_ok=True)
+        raise
+    return {"path": str(path)}
 
 
 @app.post("/localfile/rename")

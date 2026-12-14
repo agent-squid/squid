@@ -4979,6 +4979,35 @@ button.fv-favorite-star:hover:not(:disabled) { color: var(--accent); }
   gap: 0.5rem;
 }
 #form.dimmed { opacity: 0.4; pointer-events: none; user-select: none; }
+#composer-images:not([hidden]) {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding: 4px 0;
+}
+#composer-images button {
+  position: relative;
+  padding: 0;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  cursor: pointer;
+}
+#composer-images img {
+  display: block;
+  width: 64px;
+  height: 48px;
+  object-fit: contain;
+}
+#composer-images button span {
+  position: absolute;
+  top: 0;
+  right: 0;
+  padding: 0 4px;
+  border-radius: 4px;
+  background: #222;
+  color: #fff;
+}
 #input-area {
   flex: 1;
   min-width: 0;
