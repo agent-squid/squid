@@ -2249,7 +2249,7 @@ test.describe('response bubble', () => {
     await page.setViewportSize({ width: 320, height: 800 });
     const longPath = 'tests/test_deal_2822_tipt_unplaced_security_claim_with_a_very_long_file_name.py';
     await page.route('**/chat/1/diff-revert-status**', route => route.fulfill({
-      json: { [longPath]: 'revertable' },
+      json: { [longPath]: 'revertable', 'ui/app.js': 'revertable' },
     }));
     await page.route('**/chat', r => r.fulfill({
       status: 200, headers: SSE_HEADERS,
@@ -2299,9 +2299,21 @@ test.describe('response bubble', () => {
     const [nameBox, countsBox, revertBox, viewBox] = await Promise.all(
       [name, counts, revert, view].map(el => el.boundingBox()),
     );
+    for (const action of [revert, view]) {
+      await expect(action).toHaveCSS('width', '24px');
+      expect(await action.evaluate(el => getComputedStyle(el, '::before').maskImage)).toContain('image/svg+xml');
+    }
+    expect(viewBox.height).toBe((await rows.last().boundingBox()).height);
     expect(nameBox.x + nameBox.width).toBeLessThanOrEqual(countsBox.x);
     expect(countsBox.x + countsBox.width).toBeLessThanOrEqual(revertBox.x);
     expect(revertBox.x + revertBox.width).toBeLessThanOrEqual(viewBox.x);
+    const viewOnly = page.locator('.gitdiff-file-row').nth(1).locator('.gitdiff-file-open');
+    expect((await viewOnly.boundingBox()).x).toBe(viewBox.x);
+    expect((await rows.nth(1).boundingBox()).width).toBe((await rows.last().boundingBox()).width + revertBox.width);
+    const revertAll = page.locator('.gitdiff-revert-all-btn');
+    for (const prop of ['color', 'opacity']) {
+      await expect(revertAll).toHaveCSS(prop, await revert.evaluate((el, key) => getComputedStyle(el)[key], prop));
+    }
     expect(Math.abs(countsBox.y + countsBox.height / 2 - (viewBox.y + viewBox.height / 2))).toBeLessThan(1);
   });
 
@@ -2797,6 +2809,18 @@ test.describe('response bubble', () => {
     await expect(page.locator('.tool-block-history')).toHaveCount(1);
     await expect.poll(() => statusRequests).toEqual(['1']);
 
+    const original = await page.locator('.gitdiff-revert-btn').elementHandle();
+    await page.route('**/chat', route => route.fulfill({
+      status: 200, headers: SSE_HEADERS,
+      body: sse(
+        { event: 'meta', data: { agent: 'claude', backend: 'claude', msg_id: 3, adhoc: false } },
+        { data: 'Text only response' }, DONE,
+      ),
+    }), { times: 1 });
+    await sendMsg(page, 'no edits');
+    await expect(page.getByText('Text only response', { exact: true })).toBeVisible();
+    expect(statusRequests).toEqual(['1']);
+
     // Second message completes with its own GitDiff tool block (msg_id 2).
     // Rendering it can retroactively change older blocks' eligibility, so the
     // existing block is rechecked along with the new one.
@@ -2812,6 +2836,8 @@ test.describe('response bubble', () => {
     await sendMsg(page, 'second');
     await expect(page.locator('.tool-block-history')).toHaveCount(2);
     await expect.poll(() => statusRequests).toEqual(['1', '1', '2']);
+    await expect(page.locator('.tool-block-history[data-revert-checked="1"]')).toHaveCount(2);
+    expect(await original.evaluate(btn => btn.isConnected)).toBe(true);
 
     // Reverting changes the working tree, so eligibility for every block -
     // including the already-checked one - needs a fresh check.

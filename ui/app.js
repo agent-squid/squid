@@ -3111,6 +3111,7 @@ async function resetHistoryToLatest({ data = null, followLatest = true } = {}) {
     return false;
   }
   if (generation !== historyGeneration) return false;
+  const previousDiffs = captureTranscriptReverts();
   const position = captureTranscriptPosition();
   invalidateHistoryLoad();
   historyWindowMode = false;
@@ -3167,7 +3168,7 @@ async function resetHistoryToLatest({ data = null, followLatest = true } = {}) {
 
   _updateFilterBadge();
   refreshContextIndicators({ force: true });
-  refreshAllRevertButtons();
+  refreshAllRevertButtons({ previousDiffs });
   evaluateAdvisory();
   refreshDateDividers();
   if (followLatest) scrollToBottom(true);
@@ -3375,6 +3376,7 @@ async function jumpToMessage(msgId, flowRunId = null, clearForJump = null) {
     }
     if (topSentinel) { topSentinel.remove(); topSentinel = null; }
     if (bottomSentinel) { bottomSentinel.remove(); bottomSentinel = null; }
+    const previousDiffs = captureTranscriptReverts();
     const preserveForLive = collectLiveGroupElements();
     rememberBootBannerPositions();
     document.querySelectorAll('.history-item, .search-result-item, .tool-block-history, #messages > .cmd-feedback').forEach(el => {
@@ -3399,7 +3401,7 @@ async function jumpToMessage(msgId, flowRunId = null, clearForJump = null) {
     initHistoryWindowScroll(jumpAnchor || null);
     _updateFilterBadge();
     refreshContextIndicators({ force: true });
-    refreshAllRevertButtons();
+    refreshAllRevertButtons({ previousDiffs });
     evaluateAdvisory();
     refreshDateDividers();
 
@@ -7301,13 +7303,9 @@ async function sendMessage(text, opts = {}) {
       anchor.after(block);
       anchor = block;
     }
-    // force: this message's own GitDiff block is new (would get checked
-    // regardless), but it can also retroactively flip earlier same-session
-    // blocks from revertable to conflicting (see get_diff_revert_eligibility)
-    // — those are already dataset.revertChecked='1' from their own render
-    // and would otherwise sit stale until a full history reload re-creates
-    // their DOM from scratch.
-    refreshAllRevertButtons({ force: true });
+    // Only a new GitDiff can invalidate earlier entries in its repository.
+    const repos = new Set(diffTools.filter(t => t.name === 'GitDiff').map(_gitDiffSourceRepo));
+    if (repos.size) refreshAllRevertButtons({ force: true, repos });
   }
 
   function renderWorktreeBlockers(worktrees) {
@@ -9359,29 +9357,44 @@ const _revertChecks = new Map();
 let _revertChecksActive = 0;
 const REVERT_CHECK_CONCURRENCY = 4;
 
+function _canCheckRevert(block) {
+  const status = block.dataset.worktreeStatus;
+  return block.isConnected && (!status || status === 'synced' || status === 'resolved');
+}
+
 function fetchRevertEligibility(block, { force = false } = {}) {
-  const { msgId, repo, worktreeStatus } = block.dataset;
+  const { msgId, repo } = block.dataset;
   if (!msgId || !repo) return;
-  block.dataset.revertChecked = '1';
-  if (worktreeStatus && worktreeStatus !== 'synced' && worktreeStatus !== 'resolved') return;
+  delete block.dataset.revertChecked;
+  if (!_canCheckRevert(block)) {
+    _renderRevertEligibility(block, {});
+    return;
+  }
   const key = JSON.stringify([msgId, repo]);
   const existing = _revertChecks.get(key);
   if (existing) {
     existing.blocks.add(block);
+    if (force && existing.retryTimer) {
+      clearTimeout(existing.retryTimer);
+      existing.retryTimer = null;
+      existing.retries = 0;
+      _drainRevertChecks();
+      return;
+    }
     // A revert during an in-flight read needs one fresh read afterward.
     if (force && existing.running) existing.dirty = true;
     return;
   }
-  _revertChecks.set(key, { msgId, repo, blocks: new Set([block]), running: false, dirty: false });
+  _revertChecks.set(key, { msgId, repo, blocks: new Set([block]), running: false, dirty: false, retries: 0 });
   _drainRevertChecks();
 }
 
 function _drainRevertChecks() {
   for (const [key, check] of _revertChecks) {
     if (_revertChecksActive >= REVERT_CHECK_CONCURRENCY) break;
-    if (check.running) continue;
+    if (check.running || check.retryTimer) continue;
     for (const block of check.blocks) {
-      if (!block.isConnected) check.blocks.delete(block);
+      if (!_canCheckRevert(block)) check.blocks.delete(block);
     }
     if (!check.blocks.size) {
       _revertChecks.delete(key);
@@ -9396,6 +9409,7 @@ function _drainRevertChecks() {
 async function _runRevertCheck(key, check) {
   const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(), 15000);
+  let retry = false;
   try {
     const res = await fetch(`/chat/${check.msgId}/diff-revert-status?repo=${encodeURIComponent(check.repo)}`,
       { signal: controller.signal });
@@ -9403,51 +9417,139 @@ async function _runRevertCheck(key, check) {
       const eligibility = await res.json();
       if (!check.dirty) {
         for (const block of check.blocks) {
-          if (block.isConnected) _renderRevertEligibility(block, eligibility);
+          if (!_canCheckRevert(block)) continue;
+          _renderRevertEligibility(block, eligibility);
+          block.dataset.revertChecked = '1';
         }
       }
+    } else {
+      // A live diff can reach the browser before its status is available.
+      retry = [404, 408, 429].includes(res.status) || res.status >= 500;
     }
-  } catch { /* A later explicit refresh can retry failed checks. */ }
+  } catch {
+    retry = true;
+  }
   finally {
     clearTimeout(timeout);
     _revertChecksActive--;
+    check.running = false;
     _revertChecks.delete(key);
     if (check.dirty) {
-      check.running = false;
+      check.retries = 0;
       check.dirty = false;
+      _revertChecks.set(key, check);
+    } else if (retry && check.retries < 2 && [...check.blocks].some(_canCheckRevert)) {
+      // Back off without occupying a request slot or duplicating reconnect reads.
+      check.retryTimer = setTimeout(() => {
+        check.retryTimer = null;
+        _drainRevertChecks();
+      }, check.retries++ === 0 ? 500 : 1500);
       _revertChecks.set(key, check);
     }
     _drainRevertChecks();
   }
 }
 
+const _lastRevertEligibility = new WeakMap();
+
+// Carry state only across a single synchronous transcript replacement.
+function rememberRevertControls(block, previous) {
+  const eligibility = _lastRevertEligibility.get(block);
+  if (eligibility && _canCheckRevert(block)) {
+    previous.set(JSON.stringify([block.dataset.msgId, block.dataset.repo]), eligibility);
+  }
+}
+
+function restoreRevertControls(block, previous) {
+  if (!_canCheckRevert(block) || _lastRevertEligibility.has(block)) return;
+  const eligibility = previous.get(JSON.stringify([block.dataset.msgId, block.dataset.repo]));
+  if (!eligibility) return;
+  const files = block.querySelectorAll('.gitdiff-file-row[data-file]');
+  if (files.length === Object.keys(eligibility).length &&
+      [...files].every(file => Object.hasOwn(eligibility, file.dataset.file))) {
+    _renderRevertEligibility(block, eligibility);
+  }
+}
+
+function captureTranscriptReverts() {
+  const previous = new Map();
+  for (const block of messages.querySelectorAll('.tool-block[data-repo]')) rememberRevertControls(block, previous);
+  return previous;
+}
+
+// A history refresh may replace the initiating button while the POST is in flight.
+const _pendingReverts = new Map();
+
+function _setRevertBusy(block, pendingPath) {
+  const busy = pendingPath !== undefined; // null means Revert all
+  for (const btn of block.querySelectorAll('.gitdiff-revert-btn, .gitdiff-revert-all-btn')) {
+    btn.disabled = busy;
+    const active = busy && (btn.dataset.count ? pendingPath === null
+      : btn.closest('.gitdiff-file-row').dataset.file === pendingPath);
+    if (active) {
+      btn.setAttribute('aria-busy', 'true');
+      btn.textContent = '…';
+    } else if (btn.hasAttribute('aria-busy')) {
+      btn.removeAttribute('aria-busy');
+      btn.textContent = btn.dataset.count ? `Revert all ${btn.dataset.count} files` : 'revert';
+    }
+  }
+}
+
+async function _submitRevert(block, filePath) {
+  const { msgId, repo } = block.dataset;
+  const key = JSON.stringify([msgId, repo]);
+  if (_pendingReverts.has(key)) return;
+  const matchingBlocks = () => document.querySelectorAll(
+    `.tool-block[data-msg-id="${CSS.escape(msgId)}"][data-repo="${CSS.escape(repo)}"]`);
+  _pendingReverts.set(key, filePath);
+  for (const current of matchingBlocks()) _setRevertBusy(current, filePath);
+  let data;
+  try {
+    data = await _doRevert(msgId, repo, filePath);
+  } catch {
+    // Restore the controls so a failed request can be retried.
+  } finally {
+    _pendingReverts.delete(key);
+    for (const current of matchingBlocks()) _setRevertBusy(current);
+  }
+  if (data?.ok && data.reverted?.length) {
+    for (const current of matchingBlocks()) {
+      if (!_canCheckRevert(current)) continue;
+      const updated = { ..._lastRevertEligibility.get(current) };
+      for (const path of data.reverted) updated[path] = 'reverted';
+      _renderRevertEligibility(current, updated);
+    }
+    refreshAllRevertButtons({ force: true, repos: new Set([repo]) });
+  } else if (data) {
+    const selector = filePath === null ? '.gitdiff-revert-all-btn'
+      : `.gitdiff-file-row[data-file="${CSS.escape(filePath)}"] .gitdiff-revert-btn`;
+    for (const current of matchingBlocks()) {
+      const btn = current.querySelector(selector);
+      if (btn) btn.title = _revertFailureText(data);
+    }
+  }
+}
+
 function _renderRevertEligibility(block, eligibility) {
+  _lastRevertEligibility.set(block, eligibility);
   const { msgId, repo } = block.dataset;
   // Update per-file rows
   for (const row of block.querySelectorAll('.gitdiff-file-row[data-file]')) {
     const fpath = row.dataset.file;
     const status = eligibility[fpath];
-    row.querySelector('.gitdiff-revert-btn')?.remove();
+    const existing = row.querySelector('.gitdiff-revert-btn');
+    if (status !== 'revertable') existing?.remove();
     row.classList.toggle('gitdiff-file-row--reverted', status === 'reverted');
 
-    if (status === 'revertable') {
+    if (status === 'revertable' && !existing) {
       const btn = document.createElement('button');
       btn.className = 'gitdiff-revert-btn';
       btn.textContent = 'revert';
       btn.addEventListener('click', async e => {
         e.stopPropagation();
         const confirmed = await confirmDiffRevert({ filePath: fpath });
-        if (!confirmed) return;
-        btn.disabled = true; btn.textContent = '…';
-        try {
-          const data = await _doRevert(msgId, repo, fpath);
-          if (data.ok && data.reverted?.length) {
-            refreshAllRevertButtons({ force: true });
-          } else {
-            btn.disabled = false; btn.textContent = 'revert';
-            btn.title = _revertFailureText(data);
-          }
-        } catch { btn.disabled = false; btn.textContent = 'revert'; }
+        if (confirmed && btn.isConnected) await _submitRevert(block, fpath);
       });
       const openBtn = row.querySelector('.gitdiff-file-open');
       if (openBtn) row.insertBefore(btn, openBtn);
@@ -9460,38 +9562,33 @@ function _renderRevertEligibility(block, eligibility) {
 
   // Update collection-level revert bar
   const bar = block.querySelector('.gitdiff-revert-bar');
+  const pendingPath = _pendingReverts.get(JSON.stringify([msgId, repo]));
+  if (pendingPath !== undefined) _setRevertBusy(block, pendingPath);
   if (!bar) return;
-  bar.innerHTML = '';
   const revertableFiles = Object.entries(eligibility).filter(([, s]) => s === 'revertable');
+  const existing = bar.querySelector('.gitdiff-revert-all-btn');
+  if (existing?.dataset.count === String(revertableFiles.length)) return;
+  existing?.remove();
   if (revertableFiles.length > 1) {
     const btn = document.createElement('button');
     btn.className = 'gitdiff-revert-all-btn';
+    btn.dataset.count = String(revertableFiles.length);
     btn.textContent = `Revert all ${revertableFiles.length} files`;
     btn.addEventListener('click', async e => {
       e.stopPropagation();
       const confirmed = await confirmDiffRevert({ count: revertableFiles.length });
-      if (!confirmed) return;
-      btn.disabled = true; btn.textContent = '…';
-      try {
-        const data = await _doRevert(msgId, repo, null);
-        if (data.ok && data.reverted?.length) { refreshAllRevertButtons({ force: true }); }
-        else {
-          btn.disabled = false;
-          btn.textContent = `Revert all ${revertableFiles.length} files`;
-          btn.title = _revertFailureText(data);
-        }
-      } catch { btn.disabled = false; btn.textContent = `Revert all ${revertableFiles.length} files`; }
+      if (confirmed && btn.isConnected) await _submitRevert(block, null);
     });
     bar.appendChild(btn);
+    if (pendingPath !== undefined) _setRevertBusy(block, pendingPath);
   }
 }
 
-// Revert-eligibility is per-block static info (does a git diff exist / is it
-// still revertable) except right after an actual revert, where the working
-// tree changed and every block's eligibility may have shifted - hence `force`.
-function refreshAllRevertButtons({ force = false } = {}) {
+function refreshAllRevertButtons({ force = false, repos = null, previousDiffs = null } = {}) {
   for (const block of document.querySelectorAll('.tool-block[data-msg-id][data-repo]')) {
+    if (repos && !repos.has(block.dataset.repo)) continue;
     if (!force && block.dataset.revertChecked === '1') continue;
+    if (previousDiffs) restoreRevertControls(block, previousDiffs);
     fetchRevertEligibility(block, { force });
   }
 }
@@ -9897,7 +9994,9 @@ function insertCompletedHistoryItem(item, { reconcile = false, followBottom = is
   const key = completedTurnKey(item);
   const anchor = historyInsertionAnchor(key, localCompletion);
   const anchorAboveViewport = !!anchor && anchor.getBoundingClientRect().top < messages.getBoundingClientRect().top;
+  const repos = new Set([...fragment.querySelectorAll('.tool-block[data-repo]')].map(block => block.dataset.repo));
   messages.insertBefore(fragment, anchor || null);
+  if (repos.size) refreshAllRevertButtons({ force: true, repos });
   restoreBootBannerPositions();
   // Snapshot rows reconcile the bounded HTTP history already on screen. They
   // are not newly completed responses, so revealing an older inserted row can
@@ -10573,6 +10672,7 @@ async function reconcileRenderedHistory({ retry = true } = {}) {
       // Capture after the await so a reader's intervening navigation wins.
       const position = captureTranscriptPosition();
       let changed = false;
+      const repos = new Set();
       for (const row of batch) {
         if (row.parentNode !== messages || row._historySnapshot !== snapshots.get(row)) continue;
         const item = items.get(Number(row.dataset.msgId));
@@ -10593,16 +10693,27 @@ async function reconcileRenderedHistory({ retry = true } = {}) {
         changed = true;
         // Only remove this response's ancillary rows, never its live prompt or
         // adjacent banners, date dividers, pagination edges, or another turn.
+        const previousDiffs = new Map();
         let next = row.nextElementSibling;
         while (next && next.matches('.stats, .msg-time, .tool-block-history')) {
           const following = next.nextElementSibling;
+          if (next.dataset.repo) {
+            repos.add(next.dataset.repo);
+            rememberRevertControls(next, previousDiffs);
+          }
           next.remove();
           next = following;
         }
         row.remove();
+        const newDiffs = replacement.querySelectorAll('.tool-block[data-repo]');
         messages.insertBefore(replacement, next);
+        for (const block of newDiffs) {
+          repos.add(block.dataset.repo);
+          restoreRevertControls(block, previousDiffs);
+        }
       }
       if (changed) {
+        if (repos.size) refreshAllRevertButtons({ force: true, repos });
         refreshContextIndicators({ force: true });
         refreshDateDividers();
         restoreTranscriptPosition(position);

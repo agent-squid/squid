@@ -962,3 +962,43 @@ test('an unsupported WS health query reports compatibility failure without HTTP 
   await expect(page.locator('#connection-status')).toContainText('Health check unavailable');
   expect(httpHealth).toBe(0);
 });
+
+test('snapshot and rebuilt history rows restore Revert without a reload', async ({ page }) => {
+  await setup(page);
+  await page.route('**/history?**', r => r.fulfill({ json: { items: [], has_more: false } }));
+  let checks = 0;
+  let release;
+  const delayed = new Promise(resolve => { release = resolve; });
+  await page.route('**/chat/77/diff-revert-status**', async r => {
+    const initial = ++checks === 1;
+    if (!initial) await delayed;
+    const status = initial ? 'revertable' : 'conflicting';
+    await r.fulfill({ json: { 'app.js': status, 'style.css': status } });
+  });
+  await page.goto('/');
+  await page.evaluate(() => Promise.all([initialHistoryReady, historyBootstrapSettled, bootBannerSettled]));
+  await expect.poll(() => page.evaluate(() => realtimeV1.isActive() && !renderedHistoryCheckBusy)).toBe(true);
+  const response = { ...item(77), timestamp: new Date().toISOString(), context: [
+    { name: 'GitDiff', repo: '/tmp/repo', files: [{ path: 'app.js', status: 'M' }, { path: 'style.css', status: 'M' }] },
+  ] };
+  await page.evaluate(data => { insertCompletedHistoryItem(data, { reconcile: true }); }, response);
+  const revert = page.locator('.gitdiff-revert-btn').first();
+  await expect(revert).toBeVisible();
+  await page.evaluate(async data => {
+    realtimeV1.checkHistory = async () => ({ ok: true, items: [data] });
+    await reconcileRenderedHistory();
+  }, { ...response, content: 'Recovered response' });
+  await expect(page.locator('.assistant[data-msg-id="77"]')).toContainText('Recovered response');
+  await expect.poll(() => checks).toBe(2);
+  try {
+    await expect(revert).toBeVisible();
+    await expect(page.locator('.gitdiff-revert-all-btn')).toBeVisible();
+    await page.evaluate(data => resetHistoryToLatest({ data: { items: [data], has_more: false } }), response);
+    await expect(page.locator('.assistant[data-msg-id="77"]')).toContainText('reply 77');
+    await expect(page.locator('.gitdiff-revert-btn')).toHaveCount(2);
+    await expect(page.locator('.gitdiff-revert-all-btn')).toBeVisible();
+  } finally {
+    release();
+  }
+  await expect(page.locator('.gitdiff-revert-btn, .gitdiff-revert-all-btn')).toHaveCount(0);
+});

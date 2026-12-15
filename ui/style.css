@@ -1570,6 +1570,32 @@ body {
 .gitdiff-file-open:focus-visible,
 .gitdiff-revert-btn:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 .gitdiff-revert-btn:disabled { opacity: 0.3; cursor: default; }
+@media (max-width: 600px) {
+  .gitdiff-file-open, .gitdiff-revert-btn {
+    width: 24px; align-self: stretch; margin: 0; padding: 0; border: 0;
+    display: flex; align-items: center; justify-content: center; opacity: 1;
+  }
+  .gitdiff-file-open { color: #aaaaca; margin-right: 4px; }
+  .gitdiff-revert-btn:not(:has(+ .gitdiff-file-open)) { margin-right: 4px; }
+  .gitdiff-revert-btn, .gitdiff-revert-bar .gitdiff-revert-all-btn {
+    color: var(--accent-light); opacity: 0.65;
+  }
+  .gitdiff-revert-btn:hover:not(:disabled),
+  .gitdiff-revert-bar .gitdiff-revert-all-btn:hover:not(:disabled) { color: var(--accent); }
+  .gitdiff-file-open, .gitdiff-revert-btn:not([aria-busy]) { font-size: 0; }
+  .gitdiff-file-open::before, .gitdiff-revert-btn:not([aria-busy])::before {
+    content: ''; width: 13px; height: 13px; background: currentColor;
+    mask: var(--action-icon) center / contain no-repeat;
+  }
+  .gitdiff-file-open {
+    --action-icon: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2'%3E%3Cpath d='M2 12Q12 -4 22 12Q12 28 2 12Z'/%3E%3Ccircle cx='12' cy='12' r='3'/%3E%3C/svg%3E");
+  }
+  .gitdiff-revert-btn {
+    --action-icon: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M3 4v6h6M3 10l3-3a8.5 8.5 0 1 1-1 10'/%3E%3C/svg%3E");
+  }
+  .gitdiff-file-open:active, .gitdiff-revert-btn:active { background: var(--surface-3); }
+}
+
 .gitdiff-revert-bar { padding: 0.3em 0.6em; }
 .gitdiff-revert-all-btn {
   background: none; border: 1px solid #3a3a55; border-radius: 3px;
