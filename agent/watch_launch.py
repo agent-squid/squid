@@ -89,6 +89,9 @@ async def run(runner, prompt, *, persistent=False, shell=False, request_text=Non
                 if inject_notice and route_settings()['enabled']:
                     prepend_notice('routes')
                 if plain_request and not await call(continuations.sequence_step, kwargs.get('msg_id')):
+                    from .dispatch import has_dispatch_hint
+                    if has_dispatch_hint(original_request):
+                        prepend_notice('dispatch')
                     prepend_notice('continuations', command=quote(str(executable)) if executable else None)
         if service is not None and _api_url and not persistent:
             policy = service.configuration.effective_policy(kwargs['topic'])

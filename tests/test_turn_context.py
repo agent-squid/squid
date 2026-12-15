@@ -329,6 +329,8 @@ async def test_launch_records_actual_cli_tool_exposure_before_runner(monkeypatch
 @pytest.mark.parametrize('resume,request_text,persistent,sequence,available,expected', [
     (None, 'Summarize history', False, False, True, ['continuations', 'routes', 'history']),
     ('existing-session', 'Summarize history', False, False, True, ['continuations']),
+    ('existing-session', 'Run this ad hoc', False, False, True, ['continuations', 'dispatch']),
+    (None, 'Ask #other@review!', False, False, True, ['continuations', 'dispatch', 'routes', 'history']),
     (None, '/status', False, False, True, []),
     (None, 'Summarize history', True, False, True, []),
     (None, 'Continue', False, True, True, ['routes']),

@@ -176,14 +176,23 @@ def validate(token, body):
     return dict(version=1, route=route, steps=plan, **effective)
 
 
+def dispatch(token, body):
+    return _launch(token, body, single=True)
+
+
 def launch(token, body):
-    if (not isinstance(body, dict) or set(body) != {'request_key', 'route', 'prompt'}
+    return _launch(token, body, single=False)
+
+
+def _launch(token, body, *, single):
+    target = 'destination' if single else 'route'
+    if (not isinstance(body, dict) or set(body) != {'request_key', target, 'prompt'}
             or not isinstance(body['request_key'], str) or not body['request_key'].strip()
             or len(body['request_key']) > 128 or not isinstance(body['prompt'], str)
             or not body['prompt'].strip() or len(body['prompt']) > 16000):
         raise ValueError('invalid_route_request')
     from .config import WORKTREE_ISOLATION_ENABLED
-    if not settings()['enabled'] or not WORKTREE_ISOLATION_ENABLED:
+    if not WORKTREE_ISOLATION_ENABLED or (not single and not settings()['enabled']):
         raise PermissionError('routes_disabled')
     encoded = json.dumps(body, sort_keys=True)
     with db._connection() as conn:
@@ -202,24 +211,40 @@ def launch(token, body):
             raise ValueError('parent_not_running')
         if conn.execute('SELECT 1 FROM continuations WHERE parent_id=?', (parent['id'],)).fetchone():
             raise ValueError('route_conflict')
-        route, plan, scopes, members = compile_route(body['route'], parent, credential)
+        if single:
+            from .dispatch import compile_dispatch
+            if owner['kind'] != 'human' or parent['source'] != 'human':
+                raise PermissionError('route_origin_unsupported')
+            route, plan, scopes, members = compile_dispatch(conn, body[target], owner)
+        else:
+            route, plan, scopes, members = compile_route(body[target], parent, credential)
         member = membership(conn, parent['id'])
         root_id, depth = (member['root_id'], member['depth'] + 1) if member else (parent['id'], 1)
         if not member:
+            # Charge concurrency to the receiving topic. The root owner retains
+            # inspection and cancellation rights in the issuing topic.
             conn.execute('INSERT INTO route_roots VALUES(?,?,?,?,0)',
-                (root_id, parent['topic'], credential['owner_json'], json.dumps(settings(), sort_keys=True)))
+                (root_id, plan[0]['topic'], credential['owner_json'], json.dumps(settings(), sort_keys=True)))
         reserve(conn, root_id, len(plan), depth)
         identifier = uuid4().hex
         conn.execute('''INSERT INTO route_requests(id,parent_id,root_id,depth,request_json,owner_json,
             scopes_json,members_json,created) VALUES(?,?,?,?,?,?,?,?,?)''',
             (identifier, parent['id'], root_id, depth, encoded, credential['owner_json'],
              json.dumps(scopes, sort_keys=True), json.dumps(members, sort_keys=True), time.time()))
-        db._insert_flow_run(conn, identifier, route, owner['request_id'], plan, execution_mode='durable')
+        # A dispatch carries only the delegated prompt into the receiving session.
+        db._insert_flow_run(conn, identifier, route, None if single else owner['request_id'],
+                            plan, execution_mode='durable')
         return public(conn.execute('SELECT * FROM route_requests WHERE id=?', (identifier,)).fetchone())
 
 
 def public(row):
-    return {key: row[key] for key in ('id', 'parent_id', 'root_id', 'depth', 'state', 'reason', 'created')}
+    result = {key: row[key] for key in ('id', 'parent_id', 'root_id', 'depth', 'state', 'reason', 'created')}
+    request = json.loads(row['request_json'])
+    if 'destination' in request:
+        from .dispatch import destination
+        topic, agent, fresh = destination(request['destination'], json.loads(row['owner_json']))
+        result['destination'] = f'#{topic}@{agent}' + ('!' if fresh else '')
+    return result
 
 
 def inspect(token, identifier=None, cancel=False):
@@ -228,7 +253,7 @@ def inspect(token, identifier=None, cancel=False):
             conn.execute('BEGIN IMMEDIATE')
         parent, _ = principal(conn, token)
         rows = conn.execute('''SELECT q.* FROM route_requests q JOIN route_roots r ON r.id=q.root_id
-            WHERE r.topic=? AND (? IS NULL OR q.id=?) ORDER BY created DESC LIMIT 100''',
+            WHERE json_extract(r.owner_json, '$.topic')=? AND (? IS NULL OR q.id=?) ORDER BY created DESC LIMIT 100''',
             (parent['topic'], identifier, identifier)).fetchall()
         if identifier and not rows:
             raise ValueError('route_not_found')
@@ -237,7 +262,12 @@ def inspect(token, identifier=None, cancel=False):
                 raise ValueError('invalid_route_request')
             conn.execute("UPDATE route_requests SET state='cancelled',reason='cancelled_by_user' WHERE id=? AND state IN ('waiting','active')", (identifier,))
             rows = conn.execute('SELECT * FROM route_requests WHERE id=?', (identifier,)).fetchall()
-        return [public(row) for row in rows]
+        results = [public(row) for row in rows]
+        if identifier and 'destination' in results[0]:
+            child = conn.execute('SELECT assistant_msg_id FROM flow_steps WHERE flow_run_id=?',
+                                 (identifier,)).fetchone()
+            results[0]['message_id'] = child['assistant_msg_id'] if child else None
+        return results
 
 
 def request_for_flow(conn, flow_id):
@@ -247,17 +277,25 @@ def request_for_flow(conn, flow_id):
 def authorization_error(conn, row):
     from .watch_runs import agent_revision
     from .config import WORKTREE_ISOLATION_ENABLED
-    if not settings()['enabled'] or not WORKTREE_ISOLATION_ENABLED:
+    request = json.loads(row['request_json'])
+    single = 'destination' in request
+    if not WORKTREE_ISOLATION_ENABLED or (not single and not settings()['enabled']):
         return 'routes_disabled'
     owner = json.loads(row['owner_json'])
     if not owners.valid(conn, row['owner_json'], topic=owner['topic'], agent=owner['agent']):
         return 'route_owner_changed'
     scopes = json.loads(row['scopes_json'])
     try:
+        if single:
+            from .dispatch import compile_dispatch
+            _, _, current, revisions = compile_dispatch(conn, request['destination'], owner)
+            if current != scopes or revisions != json.loads(row['members_json']):
+                return 'route_scope_changed'
+            return None
         for agent, revision in json.loads(row['members_json']).items():
             if agent_revision(agent, owner['topic']) != revision or c.current_scope(owner['topic'], agent) != scopes[agent]:
                 return 'route_scope_changed'
-    except (ValueError, KeyError):
+    except (ValueError, KeyError, PermissionError):
         return 'route_scope_changed'
     return None
 
@@ -272,7 +310,7 @@ def claim_flow(conn, flow_id, step_id):
     if error:
         conn.execute("UPDATE route_requests SET state='blocked',reason=? WHERE id=?", (error, row['id']))
         return False
-    topic = json.loads(row['owner_json'])['topic']
+    topic = conn.execute('SELECT topic FROM route_roots WHERE id=?', (row['root_id'],)).fetchone()['topic']
     if conn.execute("SELECT 1 FROM chat_messages WHERE topic=? AND role='assistant' AND source='human' AND status='pending' LIMIT 1", (topic,)).fetchone():
         return False
     try:
@@ -293,6 +331,8 @@ def capture_owner(conn, parent):
     row = request_for_flow(conn, parent['flow_run_id']) if parent['flow_run_id'] else None
     if not row:
         return None
+    if 'destination' in json.loads(row['request_json']):
+        return None  # Single-recipient turns cannot delegate again.
     if row['state'] not in {'active', 'completed'} or parent['source'] != 'workflow' or authorization_error(conn, row):
         return None
     proof = owners._flow_proof(conn, parent, watch_owned=False)
@@ -310,6 +350,15 @@ def execution_allowed(conn, msg_id, actual=None):
     message = conn.execute('SELECT * FROM chat_messages WHERE id=?', (msg_id,)).fetchone()
     if message is None:
         return False
+    row = request_for_flow(conn, message['flow_run_id'])
+    if row and 'destination' in json.loads(row['request_json']):
+        from .dispatch import destination
+        scopes = json.loads(row['scopes_json'])
+        expected = destination(json.loads(row['request_json'])['destination'], json.loads(row['owner_json']))
+        return (row['state'] == 'active' and message['source'] == 'workflow'
+                and (message['topic'], message['agent'], bool(message['adhoc'])) == expected
+                and message['agent'] in scopes and not authorization_error(conn, row)
+                and (actual is None or actual == scopes[message['agent']]))
     step = conn.execute('SELECT owner_json FROM continuations WHERE child_id=?', (msg_id,)).fetchone()
     owner = json.loads(step['owner_json']) if step else capture_owner(conn, message)
     if not owner or not settings()['enabled']:
@@ -384,6 +433,10 @@ def dispatch_context(flow_id):
         row = request_for_flow(conn, flow_id)
         if not row:
             return None
+        request = json.loads(row['request_json'])
+        if 'destination' in request:
+            return ('Squid delegated task. Perform local inspection, edits and checks only. '
+                    'No Git writes, external actions or further delegation.\n\n' + request['prompt'])
         root = conn.execute('SELECT owner_json FROM route_roots WHERE id=?', (row['root_id'],)).fetchone()
         original = conn.execute('SELECT content FROM chat_messages WHERE id=?',
                                 (json.loads(root['owner_json'])['request_id'],)).fetchone()

@@ -226,6 +226,10 @@ def test_api_cli_and_mcp_use_same_contract_and_issuing_instance(setup, monkeypat
     assert route_cli.main(['launch', '--input', str(path)]) == 0
     assert asyncio.run(shared_mcp.invoke('route_launch', BODY)) == dict(accepted=True)
     assert calls[0] == calls[1] == ('POST', '/routes', BODY)
+    single = dict(request_key='dispatch', destination='@review!', prompt='Review the fix')
+    assert route_cli.dispatch(['@review!', '--prompt', single['prompt']]) == 0
+    assert asyncio.run(shared_mcp.invoke('dispatch', single)) == dict(accepted=True)
+    assert calls[2] == calls[3] == ('POST', '/routes/dispatch', single)
     assert setup[1] not in capsys.readouterr().out
     async def request():
         async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url='http://localhost',
@@ -732,3 +736,155 @@ def test_topic_worker_exit_releases_prelaunch_rejection_without_success_evidence
         assert not conn.execute('SELECT 1 FROM turn_completion_gates WHERE parent_id=?', (child,)).fetchone()
     asyncio.run(flow.complete_durable_step(child, error='Preparation rejected'))
     assert db.claim_flow_step(row['id'], 'branch:0:target:0', db._utc_now_iso()) is None
+
+
+def dispatch_request(parent, content):
+    with db._connection() as conn:
+        conn.execute('UPDATE chat_messages SET content=? WHERE id=(SELECT reply_to FROM chat_messages WHERE id=?)',
+                     (content, parent))
+    return c.mint(parent)
+
+
+@pytest.mark.parametrize('request_text,destination,topic,agent,fresh', [
+    ('Run this in an adhoc session', '!', 'squid', 'codex', True),
+    ('Review issue #123 in a fresh session', '!', 'squid', 'codex', True),
+    ('Run this ad hoc in #squid.', '!', 'squid', 'codex', True),
+    ('Ask @review! to check this', '@review!', 'squid', 'review', True),
+    ('Send this to @review.', '@review', 'squid', 'review', False),
+    ('Please run in #other@review!', '#other@review!', 'other', 'review', True),
+    ('Send this to #other@review', '#other@review', 'other', 'review', False),
+])
+def test_dispatch_single_recipient(setup, monkeypatch, tmp_path, request_text, destination, topic, agent, fresh):
+    monkeypatch.setattr('agent.config.ROUTES', dict(enabled=False, **r.DEFAULTS))
+    monkeypatch.setattr('agent.dispatch.rule_for', lambda topic: None)
+    db.upsert_topic('other')
+    db.upsert_agent('review', 'codex', 'openai', None, cwd=str(tmp_path / 'review'))
+    parent, _ = setup
+    token = dispatch_request(parent, request_text)
+    body = dict(request_key='one', destination=destination, prompt='Inspect the tests')
+    row = r.dispatch(token, body)
+    assert r.dispatch(token, body) == row
+    assert row['state'] == 'waiting'
+    assert db.claim_flow_step(row['id'], 'origin:0', db._utc_now_iso()) is None
+    with pytest.raises(ValueError, match='continuation_conflict'):
+        c.create(token, dict(request_key='extra', mode='isolated', prompt='more'))
+    synced(parent)
+    r.reconcile()
+    step = db.claim_flow_step(row['id'], 'origin:0', db._utc_now_iso())
+    assert (step['topic'], step['agent'], bool(step['fresh'])) == (topic, agent, fresh)
+    assert db.get_flow_run(row['id'])['original_prompt_msg_id'] is None
+    assert request_text not in r.dispatch_context(row['id'])
+    assert 'Inspect the tests' in r.dispatch_context(row['id'])
+    kwargs = dict(source='workflow', flow_run_id=row['id'], flow_step_id='origin:0')
+    user = db.insert_user_message(topic, agent, 'Inspect the tests', **kwargs)
+    child = db.insert_assistant_message(topic, agent, user, adhoc=fresh, **kwargs)
+    assert db.link_flow_step_messages(row['id'], 'origin:0', user, child)
+    assert db.transition_flow_step(row['id'], 'origin:0', 'claimed', 'running', db._utc_now_iso())
+    assert flow.execution_allowed(child)
+    assert c.check_execution_scope(child, [], db.get_agent(agent)['cwd'])
+    assert c.mint(child) is None
+    synced(child)
+    assert asyncio.run(flow.complete_durable_step(child))
+    r.reconcile()
+    assert r.inspect(token, row['id'])[0]['state'] == 'completed'
+
+
+def test_dispatch_checks_original_request_and_target_policy(setup, monkeypatch):
+    from agent.topic_provider_policy import Rule
+    parent, token = setup
+    body = dict(request_key='one', destination='#other@review!', prompt='Ask #other@review! to inspect')
+    with pytest.raises(PermissionError, match='destination_not_requested'):
+        r.dispatch(token, body)
+    token = dispatch_request(parent, 'Send this to #other@review!')
+    with pytest.raises(ValueError, match='unknown_topic'):
+        r.dispatch(token, body)
+    db.upsert_topic('other')
+    monkeypatch.setattr('agent.dispatch.rule_for', lambda topic: Rule(None, frozenset({'openai'})))
+    with pytest.raises(PermissionError, match='dispatch_provider_blocked'):
+        r.dispatch(token, body)
+    assert not r.inspect(token)
+
+
+@pytest.mark.asyncio
+async def test_direct_dispatch_api_and_recipient_context(setup, monkeypatch):
+    from agent import server, turn_context, watch_launch
+    parent, _ = setup
+    token = dispatch_request(parent, 'Private sender detail. Ask @review! to review the tests.')
+    monkeypatch.setattr('agent.dispatch.rule_for', lambda topic: None)
+    monkeypatch.setattr('agent.topic_provider_policy.rule_for', lambda topic: None)
+    monkeypatch.setattr('agent.context_sync.maybe_sync', AsyncMock())
+    app = FastAPI()
+    app.include_router(router)
+    body = dict(destination='@review!', prompt='Review the tests', request_key='one')
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url='http://localhost',
+                                 headers={'Authorization': 'Bearer ' + token}) as client:
+        response = await client.post('/routes/dispatch', json=body)
+        assert response.status_code == 200
+        row = response.json()
+        assert row['destination'] == '#squid@review!'
+        assert (await client.post('/routes/dispatch', json=body)).json() == row
+        assert (await client.post('/routes/dispatch', json=body | {'prompt': 'Different'})).status_code == 409
+    synced(parent)
+    r.reconcile()
+    step = db.claim_flow_step(row['id'], 'origin:0', db._utc_now_iso())
+    delivered = []
+
+    async def stream(prompt, topic, agent, backend, model, cwd, history, child, timeout, **kwargs):
+        assert kwargs['adhoc'] and not kwargs['resume_session_id'] and not history
+        assert not turn_context.sources_for_turn(child)[0]
+        assert 'Private sender detail' not in prompt
+        assert 'Review the tests' in prompt
+        assert r.inspect(token, row['id'])[0]['message_id'] == child
+        delivered.append((topic, agent))
+        synced(child)
+        await flow.complete_durable_step(child)
+        yield 'done'
+
+    monkeypatch.setattr(server, 'stream_response', stream)
+    assert await flow._dispatch_claimed_durable_step(row['id'], step)
+    assert delivered == [('squid', 'review')]
+    assert 'dispatch --help' in watch_launch.launch_instruction('dispatch')['content']
+
+
+@pytest.mark.parametrize('text,expected', [
+    ('Review this', False), ('Email me@example.org', False), ('Run this ad hoc', True),
+    ('Ask @review!', True), ('Send to #other@review', True),
+])
+def test_dispatch_hint_is_selective(text, expected):
+    from agent.dispatch import has_dispatch_hint
+    assert has_dispatch_hint(text) is expected
+
+
+@pytest.mark.parametrize('stop', ['cancel', 'sync_failed', 'scope_changed', 'home_changed'])
+def test_dispatch_does_not_start_after_stop(setup, monkeypatch, stop):
+    monkeypatch.setattr('agent.dispatch.rule_for', lambda topic: None)
+    parent, _ = setup
+    token = dispatch_request(parent, 'Ask @review! to review')
+    row = r.dispatch(token, dict(destination='@review!', prompt='Review', request_key='one'))
+    if stop == 'cancel':
+        r.inspect(token, row['id'], cancel=True)
+    if stop == 'home_changed':
+        db.set_agent_home_mode('review', 'blank_home')
+    if stop == 'scope_changed':
+        db.upsert_agent('review', 'codex', 'openai', None, cwd='/changed')
+    synced(parent, success=stop != 'sync_failed')
+    r.reconcile()
+    assert r.inspect(token, row['id'])[0]['state'] in {'blocked', 'cancelled'}
+    assert db.claim_flow_step(row['id'], 'origin:0', db._utc_now_iso()) is None
+
+
+@pytest.mark.parametrize('message', [
+    'Run this ad hoc in #other',
+    'Run this in a fresh session in #other.subtopic',
+    'Run this ad hoc with @review!3',
+    'Run this ad hoc with #123@review!3',
+    'Run this ad hoc with #squid@review!3',
+    'Run this ad hoc in #other with @review',
+])
+def test_dispatch_does_not_fall_back_to_wrong_topic_or_agent(setup, message):
+    parent, _ = setup
+    token = dispatch_request(parent, message)
+    for target in ('!', '@review!'):
+        with pytest.raises(PermissionError, match='destination_not_requested'):
+            r.dispatch(token, dict(destination=target, prompt='Check the tests', request_key='one'))
+    assert not r.inspect(token)

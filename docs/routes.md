@@ -6,7 +6,40 @@ process does not remain alive. A launch returns a durable ID and `waiting`,
 not a completion claim. Successful parent completion **and every repository's
 successful sync** must be recorded before any route turn can be claimed.
 
-## Explicit rollout
+## Single-agent dispatch
+
+In a direct human one-shot turn with worktree isolation, ask the agent to send a
+self-contained task to one destination. The runner adds a short hint only for
+agent mentions or ad hoc and fresh-session language. The agent interprets intent.
+A mention alone does not automatically send a message.
+
+| Request in `#squid@cope` | Destination |
+| --- | --- |
+| Run these checks in an ad hoc session | `#squid@cope!` |
+| Ask @review! to check the changes | `#squid@review!` |
+| Send this to @review | `#squid@review` |
+| Run the tests in #shore@cope | `#shore@cope` |
+
+Use `agentsquid dispatch '@review!' --prompt 'Review the pending changes'` or
+the equivalent MCP `dispatch` tool with `destination`, `prompt` and `request_key`.
+Quote destinations in the shell. Use `!` for the current agent in a fresh turn.
+A session destination may resume its own history. Squid passes the delegated
+prompt without automatically copying the sender's transcript or original request.
+
+The server checks the destination against the human message, requires an existing
+topic and agent, applies both topics' provider policies, and snapshots the
+recipient's working directory, home mode, code roots and runtime. It rechecks them before
+execution. Dispatch shares the single successor slot with continuations and
+multi-agent routes. The destination can perform local work only and cannot
+delegate again. A dispatch uses the durable scheduler even when multi-agent
+routes are disabled. Ordinary Flow, Watch, task and continuation turns cannot
+initiate it.
+
+The initial result includes a dispatch ID and resolved destination. From the
+issuing topic, `agentsquid route show ID` includes the assistant message ID once
+linked. Use `agentsquid route cancel ID` to stop pending or active work.
+
+## Explicit rollout for multi-agent routes
 
 Both `worktree.enabled: true` and `routes.enabled: true` are required. Routes
 are disabled by default. No runtime configuration, harness registration, or

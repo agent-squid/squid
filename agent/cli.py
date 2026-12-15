@@ -9,6 +9,9 @@ def main():
     if len(sys.argv) > 1 and sys.argv[1] == 'search':
         from .history_cli import main as search_main
         raise SystemExit(search_main(sys.argv[2:]))
+    if len(sys.argv) > 1 and sys.argv[1] == 'dispatch':
+        from .route_cli import dispatch
+        raise SystemExit(dispatch(sys.argv[2:]))
     if len(sys.argv) > 1 and sys.argv[1] == 'route':
         from .route_cli import main as route_main
         raise SystemExit(route_main(sys.argv[2:]))

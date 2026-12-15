@@ -135,6 +135,8 @@ Session turns are queued per `#topic@agent` for the tasks with order matters. Ad
 
 This makes comparison easy. Ask the session with `#topic@agent`, then ask a limited-context version with `#topic@agent!3`, `#topic@agent!1`, or `#topic@agent!`. You can see whether the long session is helping, whether stale context is hurting, and how much token usage each path costs.
 
+You can also ask the current agent to delegate one local task. For example, “Run these checks in an ad hoc session”, “Ask @clarev! to review this change”, or “Send the test plan to #shore@cope”. The receiving turn starts after the sender succeeds and syncs. See [single-agent dispatch](docs/routes.md#single-agent-dispatch).
+
 Tags are created dynamically. If you send `#release@claude ...`, Squid creates or updates the `release` topic and remembers `claude` as its sticky agent. Later, `#release ...` continues that lane without retyping the agent. Topic autocomplete lets you browse existing tags, and old topics can be hidden or deleted when they are no longer useful.
 
 While an agent is running, Squid shows progress in a thought bubble instead of leaving you staring at a frozen terminal. You can see queue position, status output, tool activity, and streamed partial content. If the job is going in the wrong direction, stop it from the bubble’s UI control or type `/stop`, `/stopall`, or `deq` just like you would use CLI control commands, but with clearer scope and feedback.

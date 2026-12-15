@@ -9,6 +9,25 @@ import httpx
 from .shared_tools import request
 
 
+def dispatch(argv):
+    parser = argparse.ArgumentParser(prog='agentsquid dispatch', description=(
+        'Queue one explicitly requested local task after this human turn succeeds and syncs. '
+        'Use ! for this agent in a fresh session, @agent for this topic, or #topic@agent for an '
+        'existing topic. Append ! for a fresh session. Use only destinations requested by the user. '
+        'Send a self-contained prompt without private history. No further delegation, Git writes '
+        'or external actions. Shares the one successor slot with routes and continuations. '
+        'Report the returned ID as queued. Use agentsquid route show ID or route cancel ID.'),
+        epilog="Example: agentsquid dispatch '@clarev!' --prompt 'Review the pending changes'")
+    parser.add_argument('destination')
+    parser.add_argument('--prompt', required=True, help='Task text, or - to read stdin')
+    parser.add_argument('--request-key', default='dispatch')
+    parser.add_argument('--api-url')
+    args = parser.parse_args(argv)
+    prompt = sys.stdin.read() if args.prompt == '-' else args.prompt
+    return send('dispatch', dict(destination=args.destination, prompt=prompt,
+                                 request_key=args.request_key), args.api_url)
+
+
 def main(argv):
     parser = argparse.ArgumentParser(prog='agentsquid route', description=
         'Validate or schedule a bounded local-work route after successful completion and sync. '
@@ -31,7 +50,15 @@ def main(argv):
         elif args.action in {'show', 'cancel'}:
             body = dict(identifier=args.identifier)
         operation = 'capabilities' if args.action == 'capabilities' else 'route_' + args.action
-        result = request(operation, body, api_url=args.api_url)
+        return send(operation, body, args.api_url)
+    except (ValueError, OSError):
+        print('{"error":"shared_client_error"}', file=sys.stderr)
+        return 1
+
+
+def send(operation, body, api_url):
+    try:
+        result = request(operation, body, api_url=api_url)
         print(json.dumps(result), file=sys.stderr if isinstance(result, dict) and 'error' in result else sys.stdout)
         return int(isinstance(result, dict) and 'error' in result)
     except (ValueError, OSError, httpx.HTTPError):

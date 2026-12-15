@@ -9,7 +9,9 @@ from . import routes, shared_tools
 from .watch_api import bearer
 
 router = APIRouter()
-ERRORS = {'route_conflict': 409, 'parent_not_running': 409, 'route_not_found': 404,
+ERRORS = {'unsupported_destination': 400, 'destination_not_requested': 403, 'unknown_topic': 404,
+          'unknown_agent': 404, 'dispatch_provider_blocked': 403,
+          'route_conflict': 409, 'parent_not_running': 409, 'route_not_found': 404,
           'unsupported_route': 400, 'route_depth_exhausted': 409,
           'route_turns_exhausted': 409, 'invalid_route_request': 400}
 
@@ -19,7 +21,7 @@ async def invoke(request, action, identifier=None):
         token = bearer(request)
         if action == 'capabilities':
             return await asyncio.to_thread(shared_tools.discover, token)
-        if action in {'validate', 'launch'}:
+        if action in {'validate', 'launch', 'dispatch'}:
             raw = bytearray()
             async for chunk in request.stream():
                 if len(raw) + len(chunk) > 65536:
@@ -31,7 +33,9 @@ async def invoke(request, action, identifier=None):
             from .server import dispatcher
             await routes.maintain_stops(dispatcher)
         return result
-    except PermissionError:
+    except PermissionError as exc:
+        if action == 'dispatch' and str(exc) in {'dispatch_provider_blocked', 'destination_not_requested'}:
+            return JSONResponse(dict(error=str(exc)), status_code=403)
         return JSONResponse(dict(error='route_not_authorized'), status_code=403)
     except (ValueError, TypeError, UnicodeError, RecursionError) as exc:
         code = str(exc) if str(exc) in ERRORS else 'invalid_route_request'
@@ -41,6 +45,11 @@ async def invoke(request, action, identifier=None):
 @router.get('/capabilities')
 async def capabilities(request: Request):
     return await invoke(request, 'capabilities')
+
+
+@router.post('/routes/dispatch')
+async def dispatch(request: Request):
+    return await invoke(request, 'dispatch')
 
 
 @router.post('/routes/validate')

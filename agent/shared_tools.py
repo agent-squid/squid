@@ -35,6 +35,10 @@ OPERATIONS = {
     'history_fetch': ('POST', '/agent-history/fetch', obj(dict(message_id=dict(type='integer', minimum=1, maximum=2**63 - 1), offset=dict(type='integer', minimum=0), scope=dict(enum=['exact', 'subtree', 'all'])), ['message_id'])),
     'capabilities': ('GET', '/capabilities', obj()),
     'route_validate': ('POST', '/routes/validate', ROUTE),
+    'dispatch': ('POST', '/routes/dispatch', obj(dict(request_key=REQUEST_KEY,
+        destination=dict(type='string', minLength=1, maxLength=512,
+                         description='! for current agent fresh, @agent or #topic@agent, optionally ending in !'),
+        prompt=STEP['properties']['prompt']), ['request_key', 'destination', 'prompt'])),
     'route_launch': ('POST', '/routes', LAUNCH),
     'route_list': ('GET', '/routes', obj()),
     'route_show': ('GET', '/routes/{identifier}', IDENTIFIER),
@@ -82,7 +86,8 @@ def request(operation, arguments, *, api_url=None):
             code = response.json().get('error')
         except (ValueError, AttributeError):
             code = None
-        safe = {'invalid_history_request', 'history_not_found', 'invalid_route_request', 'route_conflict', 'parent_not_running', 'route_not_found',
+        safe = {'unsupported_destination', 'destination_not_requested', 'unknown_topic', 'unknown_agent',
+                'dispatch_provider_blocked', 'invalid_history_request', 'history_not_found', 'invalid_route_request', 'route_conflict', 'parent_not_running', 'route_not_found',
                 'route_not_authorized', 'unsupported_route', 'route_depth_exhausted', 'route_turns_exhausted',
                 'continuation_not_authorized', 'continuation_conflict', 'invalid_continuation_request',
                 'step_not_running', 'original_scope_unavailable', 'continuation_not_found'}
@@ -126,8 +131,14 @@ def discover(token):
             blockers.append('parent_not_running')
         if conn.execute('SELECT 1 FROM route_requests WHERE parent_id=? UNION ALL SELECT 1 FROM continuations WHERE parent_id=?', (parent['id'], parent['id'])).fetchone():
             blockers.append('successor_already_declared')
+        dispatch_blockers = [reason for reason in blockers if reason not in {
+            'routes_disabled', 'route_turns_exhausted', 'route_depth_exhausted'}]
+        if parent['source'] != 'human' and 'route_origin_unsupported' not in dispatch_blockers:
+            dispatch_blockers.append('route_origin_unsupported')
         return dict(version=1, topic=parent['topic'], agent=parent['agent'], operations=catalog(),
                     scope=json.loads(credential['scope_json']), continuation_enabled=c._enabled,
+                    dispatch=dict(executable=not dispatch_blockers, blockers=dispatch_blockers,
+                                  completion_gate='successful_completion_and_sync'),
                     routes=dict(supported=True, enabled=routes.settings()['enabled'], executable=not blockers,
                                 blockers=blockers, limits=bounds, budget=budget,
                                 subset='same_topic_immediate', execution_scope='local_work',

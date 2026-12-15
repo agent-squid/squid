@@ -547,7 +547,7 @@ _SCOPED_ENDPOINTS = {
         r"|task-publications/[^/]+)"
     ),
     "POST": re.compile(
-        r"/(?:routes(?:/validate|/[^/]+/cancel)?|agent-history/[^/]+"
+        r"/(?:routes(?:/validate|/dispatch|/[^/]+/cancel)?|agent-history/[^/]+"
         r"|continuations(?:/result|/[^/]+/cancel)?"
         r"|watches(?:/validate|/[^/]+/[^/]+)?"
         r"|watch-control/[^/]+/watches(?:/validate|/[^/]+/[^/]+)?"
