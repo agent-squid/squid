@@ -2570,11 +2570,12 @@ function collectLiveGroupElements() {
 // concurrent turns across topics, a completed message can sit chronologically
 // between two still-in-flight ones, and inserting every reload before all
 // live groups would push that message below one it actually precedes.
-function anchorBeforeNextLiveGroup(maxId) {
+function anchorBeforeNextLiveGroup(maxId, pageOrder = null) {
   const thinkings = document.querySelectorAll('#messages > .msg-thinking:not(.msg-thinking-done)');
   for (const thinking of thinkings) {
     const key = thinking.dataset.msgId ? parseInt(thinking.dataset.msgId, 10) : Infinity;
-    if (key <= maxId) continue;
+    // A lower ID can finish after a newer prompt was submitted.
+    if (pageOrder?.has(key) ? pageOrder.get(key) >= pageOrder.get(maxId) : key <= maxId) continue;
     return liveGroupElements(thinking)[0];
   }
   return null;
@@ -2905,9 +2906,16 @@ function appendHistoryItems(items, fragment, insertItem = null) {
 // A refresh may straddle live turns. Anchor each rendered turn separately so
 // older history cannot be moved below a newly submitted prompt with the batch.
 function insertHistoryAtLiveEdge(items, fragment) {
+  // The page is newest first. Use its order for preserved live rows and
+  // replace their provisional browser timestamps for later realtime inserts.
+  const pageOrder = new Map(items.map((item, index) => [Number(item.id), index]));
+  for (const row of messages.querySelectorAll(':scope > .msg-thinking[data-msg-id]')) {
+    const item = items[pageOrder.get(Number(row.dataset.msgId))];
+    if (item?.status === 'pending' && item.timestamp) row.dataset.orderAt = item.timestamp;
+  }
   let previous = null;
   appendHistoryItems(items, fragment, (item, group) => {
-    let anchor = anchorBeforeNextLiveGroup(Number(item.id));
+    let anchor = anchorBeforeNextLiveGroup(Number(item.id), pageOrder);
     // Live placement must preserve the server's completion-time order.
     if (previous && anchor && (previous === anchor ||
         (previous.compareDocumentPosition(anchor) & Node.DOCUMENT_POSITION_PRECEDING))) {
@@ -9860,23 +9868,34 @@ function completedTurnKey(item) {
 }
 
 function compareCompletedTurnKeys(left, right) {
-  const timeOrder = left[0].localeCompare(right[0]);
+  // Browser and server UTC timestamps use different fractional precision.
+  const normalized = value => value.replace(/(?:\.(\d+))?Z$/, (_, fraction = '') => '.' + fraction.padEnd(6, '0') + 'Z');
+  const timeOrder = normalized(left[0]).localeCompare(normalized(right[0]));
   return timeOrder || left[1] - right[1];
 }
 
-function insertCompletedHistoryItem(item, { reconcile = false, followBottom = isAtBottom() } = {}) {
+// Local prompts have a live thinking row before they become history items.
+// Insert older turns before the whole group, including its prompt and timestamp.
+function historyInsertionAnchor(key, localCompletion = false) {
+  const anchor = [...messages.querySelectorAll(':scope > .msg.assistant.history-item[data-msg-id], :scope > .prompt-only-history-item[data-msg-id], :scope > .msg-thinking:not(.msg-thinking-done)')]
+    // A local completion arrived after the prompts already on screen.
+    // Their provisional browser times may differ from the server clock.
+    .find(existing => !(localCompletion && !existing.classList.contains('history-item') &&
+      existing.classList.contains('msg-thinking')) && compareCompletedTurnKeys([
+      existing.dataset.orderAt || existing.dataset.completedAt || existing.dataset.ts || '',
+      Number(existing.dataset.msgId) || 0,
+    ], key) > 0) || bottomSentinel;
+  return anchor?.classList.contains('msg-thinking') ? liveGroupElements(anchor)[0] : anchor;
+}
+
+function insertCompletedHistoryItem(item, { reconcile = false, followBottom = isAtBottom(), localCompletion = false } = {}) {
   const wasAtBottom = followBottom;
   const previousHeight = messages.scrollHeight;
   const fragment = document.createDocumentFragment();
   const bubble = promptOnlyHistory ? appendPromptOnlyHistoryItem(item, fragment) : appendHistoryItem(item, fragment);
   if (!bubble) return null;
   const key = completedTurnKey(item);
-  let anchor = [...messages.querySelectorAll(':scope > .msg.assistant.history-item[data-msg-id], :scope > .prompt-only-history-item[data-msg-id]')]
-    .find(existing => compareCompletedTurnKeys([
-      existing.dataset.orderAt || existing.dataset.completedAt || existing.dataset.ts || '',
-      Number(existing.dataset.msgId) || 0,
-    ], key) > 0) || bottomSentinel;
-  if (anchor?.classList.contains('msg-thinking')) anchor = liveGroupElements(anchor)[0];
+  const anchor = historyInsertionAnchor(key, localCompletion);
   const anchorAboveViewport = !!anchor && anchor.getBoundingClientRect().top < messages.getBoundingClientRect().top;
   messages.insertBefore(fragment, anchor || null);
   restoreBootBannerPositions();
@@ -9965,12 +9984,7 @@ function insertPendingHistoryItem(item) {
   const previousHeight = messages.scrollHeight;
   const bubble = makeWipBubble(item);
   const key = [String(item.timestamp || ''), Number(item.id) || 0];
-  let anchor = [...messages.querySelectorAll(':scope > .msg.assistant.history-item[data-msg-id]')]
-    .find(existing => compareCompletedTurnKeys([
-      existing.dataset.orderAt || existing.dataset.completedAt || existing.dataset.ts || '',
-      Number(existing.dataset.msgId) || 0,
-    ], key) > 0) || bottomSentinel;
-  if (anchor?.classList.contains('msg-thinking')) anchor = liveGroupElements(anchor)[0];
+  const anchor = historyInsertionAnchor(key);
   const anchorAboveViewport = !!anchor && anchor.getBoundingClientRect().top < messages.getBoundingClientRect().top;
   messages.insertBefore(bubble, anchor || null);
   if (wasAtBottom) scrollToRevealBubble(bubble);
@@ -9996,7 +10010,10 @@ async function replacePendingWithStoredItem(item, wipBubble, onStored = null, on
       restoreTranscriptPosition(position);
       return;
     }
-    insertCompletedHistoryItem(data, { followBottom: position.atBottom });
+    insertCompletedHistoryItem(data, {
+      followBottom: position.atBottom,
+      localCompletion: !wipBubble.classList.contains('history-item'),
+    });
     if (!position.atBottom) restoreTranscriptPosition(position);
     if (data.agent && !data.adhoc) refreshComposerSessionCount(data.topic || item.topic || 'default', data.agent);
     refreshAllRevertButtons();

@@ -1460,6 +1460,43 @@ test.describe('response bubble', () => {
     expect(userTexts[0]).not.toContain("what's your model?");
   });
 
+  test('older global updates stay above a prompt submitted under a route filter', async ({ page }) => {
+    await mockBackend(page);
+    await page.route('**/chat', route => route.fulfill({
+      status: 200, headers: SSE_HEADERS,
+      body: sse({ event: 'meta', data: { agent: 'deepseek', backend: 'claude', msg_id: 83, adhoc: true } }),
+    }));
+    let globalHistory = false;
+    await page.route('**/history**', route => route.fulfill({ json: {
+      items: globalHistory ? [{
+        id: 80, topic: 'other', agent: 'deepseek', status: 'done', content: 'finished later',
+        timestamp: '2025-01-01T00:00:00Z', completed_at: '2025-01-01T00:00:02Z',
+      }] : [],
+      pending_items: globalHistory ? [{
+        id: 83, topic: 'squid', agent: 'deepseek', status: 'pending', prompt: 'running',
+        timestamp: '2025-01-01T00:00:01.500Z',
+      }] : [],
+      has_more: false,
+    }}));
+    await page.goto('/');
+    await page.evaluate(async () => {
+      applyHistoryFilter({ topic: 'squid' });
+      await firstHistoryPage;
+    });
+    await sendMsg(page, '#squid running');
+    await expect(page.locator('.msg-thinking[data-msg-id="83"]')).toBeAttached();
+    globalHistory = true;
+    const order = await page.evaluate(async () => {
+      clearFilter();
+      await firstHistoryPage;
+      const older = { topic: 'other', agent: 'deepseek', timestamp: '2025-01-01T00:00:01Z', prompt: 'older' };
+      insertCompletedHistoryItem({ ...older, id: 81, status: 'done', content: 'done' }, { reconcile: true });
+      insertPendingHistoryItem({ ...older, id: 82, status: 'pending' });
+      return [...messages.querySelectorAll(':scope > .msg')].map(row => row.classList.contains('user') ? 'prompt' : row.dataset.msgId);
+    });
+    expect(order).toEqual(['81', '82', 'prompt', '83', '80']);
+  });
+
   test('filter round-trip keeps the newest live prompt at the bottom when history includes it as pending', async ({ page }) => {
     // The real /history endpoint returns the still-running turn as a pending row
     // (its completed_at falls back to created_at, the newest timestamp), so it

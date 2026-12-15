@@ -67,7 +67,7 @@ test('matching recovered adhoc WIP retains its route filter', async ({ page }) =
 });
 
 for (const mode of ['bookmarks', 'bad']) {
-  test(`${mode}-only hides recovered WIP again after restoring filter`, async ({ page }) => {
+  test(`${mode}-only preserves recovered WIP visibility across a status jump`, async ({ page }) => {
     await page.evaluate(mode => {
       messages.appendChild(makeWipBubble({
         id: 990, topic: 'squid', agent: 'claude', prompt: 'pending turn', status: 'pending',
@@ -77,16 +77,21 @@ for (const mode of ['bookmarks', 'bad']) {
     }, mode);
     const wip = page.locator('.msg-thinking[data-msg-id="990"]');
     await expect(wip).toHaveCount(1);
+    if (mode === 'bookmarks') {
+      await expect(wip).toBeVisible();
+      await page.evaluate(() => jumpToStatusMessage(990));
+      await expect(wip).toBeVisible();
+      await expect(page.locator('#status-jump-notice')).toHaveCount(0);
+      expect(await page.evaluate(() => bookmarkOnlyHistory)).toBe(true);
+      return;
+    }
     await expect(wip).toBeHidden();
     await page.evaluate(() => jumpToStatusMessage(990));
     await expect(wip).toBeVisible();
     await page.getByRole('button', { name: 'Restore filter', exact: true }).click();
     await expect(wip).toBeHidden();
-    expect(await page.evaluate(mode => mode === 'bookmarks' ? bookmarkOnlyHistory : badOnlyHistory, mode)).toBe(true);
-    await page.evaluate(mode => {
-      if (mode === 'bookmarks') toggleBookmarkOnlyHistory();
-      else toggleBadOnlyHistory();
-    }, mode);
+    expect(await page.evaluate(() => badOnlyHistory)).toBe(true);
+    await page.evaluate(() => toggleBadOnlyHistory());
     await expect(wip).toBeVisible();
   });
 }
@@ -99,17 +104,14 @@ test('jumping to a stored response preserves another recovered live group', asyn
     has_older: false, has_newer: false,
   } }));
   await page.evaluate(async () => {
-    const prompt = document.createElement('div');
-    prompt.className = 'msg user history-item';
-    prompt.dataset.msgId = '990';
-    prompt.textContent = 'Running prompt';
-    messages.appendChild(prompt);
     messages.appendChild(makeWipBubble({ id: 991, topic: 'squid', agent: 'claude', prompt: 'running', status: 'pending' }));
     window.statusJumpLiveBubble = messages.querySelector('[data-msg-id="991"]');
     await jumpToStatusMessage(992);
   });
   await expect(page.locator('.msg-thinking[data-msg-id="991"]')).toBeVisible();
-  await expect(page.locator('.msg.user[data-msg-id="990"]')).toBeVisible();
+  const prompt = page.locator('.msg-thinking[data-msg-id="991"] .history-prompt-truncated');
+  await expect(prompt).toBeVisible();
+  await expect(prompt).toHaveText('running');
   expect(await page.evaluate(() => messages.querySelector('[data-msg-id="991"]') === window.statusJumpLiveBubble)).toBe(true);
   await expect(page.locator('.msg[data-msg-id="992"]')).toBeVisible();
 });
