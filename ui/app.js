@@ -21472,11 +21472,11 @@ const FV_MAX_DOCX_PREVIEW_BYTES = 16 * 1024 * 1024;
 const fileViewerLoads = new WeakMap();
 const fileDrafts = new WeakMap();
 const FV_SORT_KEY = 'squid_fv_sort';
-let fileViewerSort = { by: 'name', direction: 'asc' };
+let fileViewerSort = { by: 'name', direction: 'asc', nameView: 'start' };
 try {
   const saved = JSON.parse(localStorage.getItem(FV_SORT_KEY));
   if (['name', 'mtime', 'size'].includes(saved?.by) && ['asc', 'desc'].includes(saved.direction)) {
-    fileViewerSort = saved;
+    fileViewerSort = { ...saved, nameView: saved.nameView === 'end' ? 'end' : 'start' };
   }
 } catch {}
 
@@ -21581,7 +21581,7 @@ function openFileViewer(initialPath, initialLine, initialEndLine, inlineContaine
   homeBtn.className = isInline ? 'fv-nav-btn fv-favorites-nav' : 'fv-nav-btn';
   homeBtn.title = isInline ? 'Favorite Files' : 'File roots';
   homeBtn.setAttribute('aria-label', homeBtn.title);
-  homeBtn.innerHTML = isInline ? fvIcon('star') : FV_ICON_HOME;
+  homeBtn.innerHTML = FV_ICON_HOME;
   if (isInline) navBtns.append(homeBtn, backBtn, fwdBtn);
   else navBtns.append(backBtn, fwdBtn, homeBtn);
 
@@ -21591,6 +21591,33 @@ function openFileViewer(initialPath, initialLine, initialEndLine, inlineContaine
 
   const actions = document.createElement('div');
   actions.className = 'fv-header-actions';
+  const folderStar = document.createElement('button');
+  folderStar.type = 'button';
+  folderStar.className = 'fv-action-btn fv-folder-star';
+  folderStar.innerHTML = fvIcon('star');
+  folderStar.hidden = true;
+  function showFolderStar(folder, shortcut, signal, favoriteStatus) {
+    const favorite = !!shortcut;
+    folderStar.hidden = false;
+    folderStar.disabled = !!shortcut?.default;
+    folderStar.title = shortcut?.default ? 'Default shortcut' :
+      favorite ? 'Remove folder from favorites' : 'Add folder to favorites';
+    folderStar.setAttribute('aria-label', folderStar.title);
+    folderStar.setAttribute('aria-pressed', String(favorite));
+    folderStar.onclick = async () => {
+      favoriteStatus.hidden = true;
+      folderStar.disabled = true;
+      try {
+        await setFavoriteFile(folder, !favorite);
+        if (!signal.aborted) showFolderStar(folder, !favorite, signal, favoriteStatus);
+      } catch (err) {
+        if (signal.aborted) return;
+        folderStar.disabled = false;
+        favoriteStatus.textContent = err.message;
+        favoriteStatus.hidden = false;
+      }
+    };
+  }
   const sortBtn = document.createElement('button');
   sortBtn.type = 'button';
   sortBtn.className = 'fv-action-btn';
@@ -21613,6 +21640,7 @@ function openFileViewer(initialPath, initialLine, initialEndLine, inlineContaine
   for (const [key, heading, options] of [
     ['by', 'Sort by', [['name', 'Name'], ['mtime', 'Modified date'], ['size', 'Size']]],
     ['direction', 'Order', [['asc', 'Ascending'], ['desc', 'Descending']]],
+    ['nameView', 'Long file names', [['start', 'Show beginning'], ['end', 'Show end']]],
   ]) {
     const group = document.createElement('div');
     group.setAttribute('role', 'group');
@@ -21630,7 +21658,7 @@ function openFileViewer(initialPath, initialLine, initialEndLine, inlineContaine
       });
       button.addEventListener('click', () => {
         if (key === 'by' && dirSort.by !== value) {
-          dirSort = { by: value, direction: value === 'name' ? 'asc' : 'desc' };
+          dirSort = { ...dirSort, by: value, direction: value === 'name' ? 'asc' : 'desc' };
         } else {
           dirSort = { ...dirSort, [key]: value };
         }
@@ -21720,7 +21748,7 @@ function openFileViewer(initialPath, initialLine, initialEndLine, inlineContaine
   closeBtn.title = 'Close';
   closeBtn.setAttribute('aria-label', 'Close');
   closeBtn.innerHTML = FV_ICON_CLOSE;
-  actions.append(sortBtn, sortMenu, newFolderBtn, newFileBtn, uploadBtn, previewBtn, historyBtn, editBtn, renameBtn, deleteBtn, cancelBtn, saveBtn, copyBtn, closeBtn);
+  actions.append(folderStar, sortBtn, sortMenu, newFolderBtn, newFileBtn, uploadBtn, previewBtn, historyBtn, editBtn, renameBtn, deleteBtn, cancelBtn, saveBtn, copyBtn, closeBtn);
 
   // edit toolbar (shown only in edit mode, directly below the file viewer header)
   const editToolbar = document.createElement('div');
@@ -22741,7 +22769,7 @@ function openFileViewer(initialPath, initialLine, initialEndLine, inlineContaine
   // ── Content ──────────────────────────────────────────────────────────────────
   function renderFavoriteFiles(favorites) {
     body.classList.remove('fv-web-preview-body');
-    body.innerHTML = '<p class="fv-roots-hint">Use the ⋯ menu to add files and folders to favorites for quick access.</p>';
+    body.innerHTML = '<p class="fv-roots-hint">Star the current folder or use the ⋯ menu to add files and folders to favorites.</p>';
     const rootsLink = document.createElement('a');
     rootsLink.href = '#';
     rootsLink.textContent = 'Browse file roots';
@@ -22890,6 +22918,7 @@ function openFileViewer(initialPath, initialLine, initialEndLine, inlineContaine
     if (isInline) clearLoadError('files');
     if (sortMenu.matches(':is(:popover-open)')) sortMenu.hidePopover();
     sortDirEntries = null;
+    folderStar.hidden = true;
     sortBtn.hidden = true;
     body.textContent = 'Loading…';
     try {
@@ -22964,8 +22993,9 @@ function openFileViewer(initialPath, initialLine, initialEndLine, inlineContaine
             pathIsText = false;
             webPreview = false;
             if (data.path !== path) path = data.path;
+            let setFavorites, favoriteStatus;
             dirSort = fileViewerSort;
-            ({ sortDirEntries, setDirUploadStatus } = _renderDirListing(body, data, {
+            ({ sortDirEntries, setDirUploadStatus, setFavorites, favoriteStatus } = _renderDirListing(body, data, {
               sort: dirSort,
               renameIcon: FV_ICON_RENAME,
               deleteIcon: FV_ICON_DELETE,
@@ -22977,6 +23007,17 @@ function openFileViewer(initialPath, initialLine, initialEndLine, inlineContaine
               onPick: pickOpts ? entry => { pickOpts.onPick(entry.path); closeModal(); } : undefined,
             }));
             updateNav();
+            if (isInline) {
+              loadFavoriteFiles(signal).then(favorites => {
+                if (signal.aborted) return;
+                setFavorites(favorites);
+                showFolderStar(data.path, favorites.find(item => item.path === data.path), signal, favoriteStatus);
+              }).catch(() => {
+                if (signal.aborted) return;
+                favoriteStatus.textContent = 'Could not load favorites.';
+                favoriteStatus.hidden = false;
+              });
+            }
             return;
           }
         } catch {}
@@ -23090,6 +23131,11 @@ function _renderDirListing(container, data, opts) {
   uploadStatus.hidden = true;
   uploadStatus.setAttribute('role', 'status');
   filterWrap.appendChild(uploadStatus);
+  const favoriteStatus = document.createElement('div');
+  favoriteStatus.className = 'fv-favorite-status';
+  favoriteStatus.hidden = true;
+  favoriteStatus.setAttribute('role', 'status');
+  if (opts.showFavoriteAction) filterWrap.appendChild(favoriteStatus);
   container.appendChild(filterWrap);
 
   const list = document.createElement('div');
@@ -23131,7 +23177,19 @@ function _renderDirListing(container, data, opts) {
     container.ondrop = null;
   }
 
+  const favoriteState = new Map();
+  const folderLinks = new Map();
+  function setFavorites(favorites) {
+    for (const item of favorites) {
+      // A row menu may have fetched or changed this state while the list loaded.
+      if (favoriteState.has(item.path)) continue;
+      favoriteState.set(item.path, true);
+      folderLinks.get(item.path)?.classList.add('fv-starred-folder');
+    }
+  }
+
   function renderEntries(entries) {
+    folderLinks.clear();
     list.innerHTML = '';
     if (!entries.length) {
       const empty = document.createElement('div');
@@ -23154,9 +23212,15 @@ function _renderDirListing(container, data, opts) {
         else openFileViewer(entry.path);
       });
 
+      if (entry.is_dir && opts.showFavoriteAction) {
+        folderLinks.set(entry.path, a);
+        if (favoriteState.get(entry.path)) a.classList.add('fv-starred-folder');
+      }
       const nameSpan = document.createElement('span');
       nameSpan.className = 'fv-dir-name';
-      nameSpan.textContent = entry.is_dir ? entry.name + '/' : entry.name;
+      const label = document.createElement('span');
+      label.textContent = entry.is_dir ? entry.name + '/' : entry.name;
+      nameSpan.appendChild(label);
       a.title = nameSpan.textContent;
       a.appendChild(nameSpan);
       row.appendChild(a);
@@ -23249,6 +23313,8 @@ function _renderDirListing(container, data, opts) {
           let favorite = false;
           let busy = false;
           const updateFavoriteLabel = () => {
+            favoriteState.set(entry.path, favorite);
+            folderLinks.get(entry.path)?.classList.toggle('fv-starred-folder', favorite);
             favoriteButton.classList.toggle('fv-dir-favorite-active', favorite);
             favoriteLabel.textContent = favorite ? 'Remove from favorites' : 'Add to favorites';
           };
@@ -23329,6 +23395,7 @@ function _renderDirListing(container, data, opts) {
   }
 
   function sortDirEntries(sort) {
+    list.classList.toggle('fv-show-name-end', sort.nameView === 'end');
     sortedEntries = _sortDirEntries(data.entries, sort);
     renderFilteredEntries();
   }
@@ -23336,7 +23403,7 @@ function _renderDirListing(container, data, opts) {
   filterInput.addEventListener('input', renderFilteredEntries);
   sortDirEntries(opts.sort);
   if (!isMobileViewport()) requestAnimationFrame(() => filterInput.focus());
-  return { sortDirEntries, setDirUploadStatus: setUploadStatus };
+  return { sortDirEntries, setDirUploadStatus: setUploadStatus, setFavorites, favoriteStatus };
 }
 
 function _renderFileViewer(container, text, targetLine, endLine, path, changedLines = null) {

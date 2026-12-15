@@ -91,9 +91,18 @@ test('Files menu opens favorites and browses into files', async ({ page }) => {
   await expect(page.getByRole('button', { name: 'Back' })).toBeDisabled();
   await expect(page.locator('#file-modal-body')).toContainText('/tmp/work/project');
 
+  let releaseFavorites;
+  const pendingFavorites = new Promise(resolve => { releaseFavorites = resolve; });
+  await page.route('**/localfile/favorites', async route => {
+    await pendingFavorites;
+    await route.fallback();
+  }, { times: 1 });
   await page.getByRole('link', { name: '/tmp/work/project' }).click();
   await expect(page.locator('#file-modal-breadcrumb')).toContainText('tmp/work/project');
   await expect(page.getByRole('link', { name: 'README.md' })).toBeVisible();
+  await expect(page.locator('.fv-folder-star')).toBeHidden();
+  releaseFavorites();
+  await expect(page.locator('.fv-folder-star')).toHaveAttribute('aria-pressed', 'true');
   await expect(page.getByRole('button', { name: 'Back' })).toBeEnabled();
   await expect(page.getByRole('button', { name: 'Edit file' })).toBeHidden();
   await expect(page.getByRole('button', { name: 'Edit history' })).toBeHidden();
@@ -133,6 +142,18 @@ test('Files menu opens favorites and browses into files', async ({ page }) => {
   await expect(page.locator('#file-modal-header .fv-nav-btns button').first()).toHaveAccessibleName('Favorite Files');
   await page.getByRole('link', { name: '/tmp/work/project' }).click();
   await expect(page.locator('.fv-favorite-star')).toHaveCount(0);
+  await expect(page.locator('.fv-favorites-nav .material-symbols-outlined')).toHaveText('home');
+  const removeFolder = page.getByRole('button', { name: 'Remove folder from favorites' });
+  await expect(removeFolder).toBeEnabled();
+  await page.route('**/localfile/favorites', route => route.fulfill({
+    status: 500, json: { error: 'Favorite update failed' },
+  }), { times: 1 });
+  await removeFolder.click();
+  await expect(page.getByText('Favorite update failed')).toBeVisible();
+  await removeFolder.click();
+  await page.getByRole('button', { name: 'Add folder to favorites' }).click();
+  await expect(page.getByText('Favorite update failed')).toBeHidden();
+  await expect(page.locator('.fv-folder-star')).toHaveAttribute('aria-pressed', 'true');
   await page.getByRole('button', { name: 'Actions for README.md' }).click();
   await page.getByRole('button', { name: 'Add to favorites' }).click();
   await expect(page.getByRole('button', { name: 'Remove from favorites' })).toBeVisible();
@@ -153,6 +174,7 @@ test('Files menu opens favorites and browses into files', async ({ page }) => {
   await page.getByRole('button', { name: 'Add to favorites' }).click();
   await expect(page.getByRole('button', { name: 'Remove from favorites' })).toBeVisible();
   await page.keyboard.press('Escape');
+  await expect(page.locator('.fv-starred-folder')).toHaveText('src/');
   await page.getByRole('button', { name: 'Favorite Files' }).click();
   const removeFile = page.getByRole('button', { name: 'Remove /tmp/work/project/README.md from favorites' });
   await removeFile.click();
@@ -1545,7 +1567,19 @@ test('directory sorting preserves the filter and remembers the order', async ({ 
   };
 
   await expect(names).toHaveText(['folder/', 'alpha.txt', 'beta.txt', 'missing.txt', 'zeta.txt']);
+  await page.addStyleTag({ content: '.fv-dir-name { max-width: 6ch }' });
+  const alpha = names.filter({ hasText: 'alpha.txt' });
+  await expect(alpha).toHaveJSProperty('scrollLeft', 0);
+  await choose('Show end');
+  const atEnd = () => alpha.evaluate(el => el.scrollWidth > el.clientWidth &&
+    Math.abs(el.firstElementChild.getBoundingClientRect().right - el.getBoundingClientRect().right) <= 1);
+  expect(await atEnd()).toBe(true);
+  await alpha.evaluate(el => { el.style.maxWidth = '4ch'; });
+  expect(await atEnd()).toBe(true);
+  await alpha.evaluate(el => { el.scrollLeft = -el.scrollWidth; });
+  expect(await atEnd()).toBe(false);
   await choose('Modified date');
+  expect(await atEnd()).toBe(true);
   await expect(names).toHaveText(['folder/', 'zeta.txt', 'alpha.txt', 'beta.txt', 'missing.txt']);
   await filter.fill('.txt');
   await choose('Size');
@@ -1574,6 +1608,7 @@ test('directory sorting preserves the filter and remembers the order', async ({ 
   await page.getByRole('button', { name: 'Files', exact: true }).click();
   await expect(names).toHaveText(['folder/', 'beta.txt', 'zeta.txt', 'alpha.txt', 'missing.txt']);
   await sort.click();
+  await expect(page.getByRole('button', { name: 'Show end', exact: true })).toHaveAttribute('aria-pressed', 'true');
   await expect(page.getByRole('button', { name: 'Size', exact: true })).toHaveAttribute('aria-pressed', 'true');
   await expect(page.getByRole('button', { name: 'Ascending', exact: true })).toHaveAttribute('aria-pressed', 'true');
 });
