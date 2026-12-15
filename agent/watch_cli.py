@@ -24,12 +24,13 @@ def main(argv):
                'Use agentsquid watch --help for commands. SQUID_API_URL must name the issuing instance. '
                'Agent calls use SQUID_TURN_TOKEN; --human-topic uses SQUID_WATCH_CONTROL_TOKEN or ~/.squid/watch-control.token. '
                'Mutation input is a JSON object: create needs target, request_key and plan (or legacy adapter); '
-               'validate needs target and plan; tools --discover lists durable MCP read tools; '
+               'create accepts proposed_external_actions for display and later human approval; validate needs target and plan; tools --discover lists durable MCP read tools; '
                'lifecycle actions need version and optionally operation_key/grant_id; '
                'grant needs expires_at; revoke needs grant_id; execution-grant needs exactly one of agent/flow_route, instructions, '
                'max_runs, max_attempts, request_key; optional publication records repo scope with '
                'repository (canonical code-root repo path), remote, base_branch, push:true and pull_request:true. '
                'external_actions optionally describes explicitly authorized external actions and destinations (human control only). '
+               'use_proposed_external_actions:true accepts the saved proposal instead of supplying external_actions. '
                'enable_publication:true explicitly activates host task publication; existing intent-only grants stay disabled. '
                'execution-revoke needs grant_id. runs lists durable outcomes.')
     parser.add_argument('--api-url', help='Explicit Squid instance URL (overrides SQUID_API_URL)')

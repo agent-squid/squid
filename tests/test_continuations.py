@@ -287,7 +287,14 @@ async def test_api_auth_validation_and_topic_visibility(setup):
 
 
 @pytest.mark.asyncio
-async def test_launch_delivers_and_revokes_without_watches(setup, tmp_path):
+async def test_launch_delivers_and_revokes_without_watches(setup, tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    bin_dir = tmp_path / 'host environment'
+    bin_dir.mkdir()
+    cli = bin_dir / 'agentsquid'
+    cli.touch()
+    monkeypatch.setattr(watch_launch, 'sys', SimpleNamespace(executable=str(bin_dir / 'python')))
     parent, _ = setup
     watch_launch.configure(None, 'http://127.0.0.1:1234')
     observed = []
@@ -301,6 +308,7 @@ async def test_launch_delivers_and_revokes_without_watches(setup, tmp_path):
         assert json.loads(row['scope_json']) == expected_scope
         assert 'continuation_scope' not in kwargs
         assert 'agentsquid continue --help' in prompt
+        assert f"Use `'{cli}'` as the agentsquid command" in prompt
         yield 'ok'
     assert [x async for x in watch_launch.run(runner, 'fix', topic='test', msg_id=parent, continuation_scope=expected_scope)] == ['ok']
     with pytest.raises(PermissionError):
@@ -672,15 +680,28 @@ def test_migration_preserves_missing_scope_as_unknown(setup):
     ('runtime context\n/compact', '/compact', None),
     ('normal request', None, 'existing-session'),
 ])
-async def test_continuation_notice_preserves_commands_and_resumes(setup, prompt, original_request, resume):
+async def test_continuation_notice_preserves_commands_and_guides_resumes(setup, prompt, original_request, resume):
     parent, _ = setup
     watch_launch.configure(None, 'http://127.0.0.1:1234')
+    launches = []
+
+    async def record(snapshot):
+        launches.append(snapshot)
+
     async def runner(actual, **kwargs):
-        assert actual == prompt
+        instructions = launches[0]['instructions']
+        if resume:
+            assert [item['source'] for item in instructions] == ['agent/runtime/launch-continuations.md']
+            assert instructions[0]['delivery'] == 'injected'
+            assert 'same ordered sequence' in instructions[0]['content']
+            assert actual == instructions[0]['content'] + '\n\n' + prompt
+        else:
+            assert instructions == []
+            assert actual == prompt
         assert kwargs['backend_env']['SQUID_CONTINUE_TOKEN']
         yield 'ok'
     assert [x async for x in watch_launch.run(runner, prompt, request_text=original_request,
-        resume_session_id=resume, topic='test', msg_id=parent)] == ['ok']
+        resume_session_id=resume, topic='test', msg_id=parent, on_launch=record)] == ['ok']
 
 
 @pytest.mark.asyncio
@@ -1046,10 +1067,13 @@ async def test_real_edit_commit_edit_commit_push_sequence(setup, monkeypatch, tm
     assert (repo / 'app.txt').read_text() == 'first\n'
     assert git('rev-list', '--count', 'HEAD') == '1'
     prepared_paths = {}
+    cli = tmp_path / 'host venv' / 'bin' / 'agentsquid'
+    monkeypatch.setattr(watch_launch, 'bundled_cli_path', lambda: cli)
     async def prepare(**kwargs):
         prompt = kwargs['message']
         assert user_request not in prompt
         assert 'continue result --input -' in prompt
+        assert f"Use `'{cli}'` as the agentsquid command" in prompt
         assert row['prompt'] in prompt
         for step in json.loads(row['remaining_json']):
             assert step['prompt'] not in prompt
@@ -1107,7 +1131,8 @@ async def test_real_edit_commit_edit_commit_push_sequence(setup, monkeypatch, tm
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize('routes_enabled', [False, True])
-async def test_sequence_launch_provides_outcome_credential_only(setup, monkeypatch, routes_enabled):
+@pytest.mark.parametrize('resume', [None, 'existing-session'])
+async def test_sequence_launch_provides_outcome_credential_only(setup, monkeypatch, routes_enabled, resume):
     from agent.routes import DEFAULTS
 
     monkeypatch.setattr('agent.config.ROUTES', dict(enabled=routes_enabled, **DEFAULTS))
@@ -1117,7 +1142,7 @@ async def test_sequence_launch_provides_outcome_credential_only(setup, monkeypat
     watch_launch.configure(None, 'http://127.0.0.1:1234')
     observed = []
     async def runner(prompt, **kwargs):
-        if routes_enabled:
+        if routes_enabled and not resume:
             notice, prompt = prompt.split('\n\n', 1)
             assert '`agentsquid route capabilities`' in notice
         assert prompt == 'Execute predeclared step'
@@ -1127,7 +1152,7 @@ async def test_sequence_launch_provides_outcome_credential_only(setup, monkeypat
             store.create(credential, SEQUENCE)
         store.result(credential, {'success': True})
         yield 'Completed'
-    assert [x async for x in watch_launch.run(runner, 'Execute predeclared step', topic='test', msg_id=child)] == ['Completed']
+    assert [x async for x in watch_launch.run(runner, 'Execute predeclared step', topic='test', msg_id=child, resume_session_id=resume)] == ['Completed']
     with pytest.raises(PermissionError):
         store.result(observed[0], {'success': True})
 

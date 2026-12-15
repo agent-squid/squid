@@ -17,11 +17,13 @@ CONTINUATION_PROMPT_BYTE_LIMIT = 96 * 1024
 _TRUNCATION_NOTICE = b'\n[Source truncated]'
 
 
-def continuation_instruction(mode):
+def continuation_instruction(mode, *, direct_human=False):
     if mode not in {'backing_git', 'dependency_sync', 'task_review', 'isolated'}:
         raise ValueError('unsupported continuation instruction mode')
-    source = f'agent/runtime/continuation-{mode}.md'
-    content = files('agent').joinpath(f'runtime/continuation-{mode}.md').read_text(encoding='utf-8')
+    policy = 'isolated-human' if mode == 'isolated' and direct_human else mode
+    resource = f'runtime/continuation-{policy}.md'
+    source = f'agent/{resource}'
+    content = files('agent').joinpath(resource).read_text(encoding='utf-8')
     return dict(asdict(load_template(content, source).render({})), delivery='injected')
 
 
@@ -51,7 +53,7 @@ def sources_for_turn(msg_id):
                     {'instructions': grant['instructions'], 'scope': execution_scope(grant)})), delivery='injected'))
                 external_watch = bool(grant.get('external_actions'))
             if not host_step and (not external_watch or row['mode'] != 'isolated'):
-                instructions.append(continuation_instruction(row['mode']))
+                instructions.append(continuation_instruction(row['mode'], direct_human=owner['kind'] == 'human'))
             if origin and request_id == origin['reply_to']:
                 request_session = origin.get('session_id')
             else:

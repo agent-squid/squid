@@ -1013,6 +1013,46 @@ async def test_external_actions_require_human_control_and_survive_reload(setup):
     assert 'Do not post comments or mutate external services' in watch_runs.execution_scope(execution)
 
 
+@pytest.mark.asyncio
+async def test_human_grant_adopts_immutable_watch_setup_scope(setup):
+    from agent.watch_api import router
+
+    service, _, _, ordinary_watch, _, token = setup
+    app = FastAPI()
+    app.state.watch_service = service
+    app.state.watch_control_digest = hashlib.sha256(b'operator').digest()
+    app.include_router(router)
+    agent_headers = {'Authorization': 'Bearer ' + token}
+    human_headers = {'Authorization': 'Bearer operator'}
+    proposal = ('Request Sam’s Graphite re-review on owner/repo#42 after fixes reach a new '
+                'remote head. Skip pending requests and reviews of that head.')
+    create = dict(adapter='local', target='owner/repo#42', request_key='review-watch',
+                  proposed_external_actions=proposal)
+    grant = dict(agent='watch-agent', instructions='Monitor the PR', max_runs=3,
+                 max_attempts=1, request_key='review', use_proposed_external_actions=True)
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url='http://localhost') as client:
+        response = await client.post('/watches', json=create, headers=agent_headers)
+        assert response.status_code == 200
+        watch = response.json()
+        assert watch['proposed_external_actions'] == proposal
+        assert not any(row['watch_id'] == watch['id'] for row in rows('watch_execution_grants'))
+        assert (await client.post('/watches', json=create, headers=agent_headers)).json() == watch
+        changed = create | {'proposed_external_actions': 'Merge the pull request'}
+        assert (await client.post('/watches', json=changed, headers=agent_headers)).status_code == 409
+
+        path = '/watch-control/squid/watches/' + watch['id'] + '/execution-grant'
+        assert (await client.post(path, json=grant, headers=agent_headers)).status_code == 403
+        assert (await client.post(path, json=grant | {'external_actions': 'Merge'}, headers=human_headers)).status_code == 400
+        response = await client.post(path, json=grant, headers=human_headers)
+        assert response.status_code == 200
+        assert response.json()['external_actions'] == proposal
+        assert (await client.post(path, json=grant, headers=human_headers)).json() == response.json()
+        missing = '/watch-control/squid/watches/' + ordinary_watch['id'] + '/execution-grant'
+        assert (await client.post(missing, json=grant, headers=human_headers)).status_code == 400
+    saved = next(row for row in rows('watch_execution_grants') if row['watch_id'] == watch['id'])
+    assert proposal in watch_runs.execution_scope(saved)
+
+
 @pytest.mark.parametrize('scope', ['', ' ', True, [], 'x' * 8001])
 def test_invalid_external_scope_rejected(setup, scope):
     service, _, _, row, _, _ = setup

@@ -4,6 +4,7 @@ from dataclasses import asdict
 from importlib.resources import files
 import os
 from pathlib import Path
+from shlex import quote
 import shutil
 import sys
 from contextlib import aclosing
@@ -24,6 +25,11 @@ def launch_instruction(name):
     source = f'agent/runtime/launch-{name}.md'
     content = files('agent').joinpath(f'runtime/launch-{name}.md').read_text(encoding='utf-8')
     return dict(asdict(load_template(content, source).render({})), delivery='injected')
+
+
+def bundled_cli_path():
+    path = Path(sys.executable).parent / 'agentsquid'
+    return path if path.is_file() else None
 
 
 def configure(service, api_url=None):
@@ -48,15 +54,22 @@ async def run(runner, prompt, *, persistent=False, shell=False, request_text=Non
     env.update(SQUID_WATCH_CONTROL_TOKEN=None, SQUID_INTERNAL_WATCH_CONTROL_DIGEST=None,
                SQUID_TURN_TOKEN=None, SQUID_API_URL=None, SQUID_CONTINUE_TOKEN=None, SQUID_HISTORY_TOKEN=None)
     instructions = []
+    executable = bundled_cli_path()
 
-    def prepend_notice(name):
+    def prepend_notice(name, *, command=None):
         nonlocal prompt
         instruction = launch_instruction(name)
+        if command:
+            instruction['content'] += (
+                f'\n\nUse `{command}` as the agentsquid command for this turn. '
+                'A login shell may resolve another installation through PATH.'
+            )
         prompt = instruction['content'] + '\n\n' + prompt
         instructions.insert(0, instruction)
 
     original_request = prompt if request_text is None else request_text
-    inject_notice = not shell and not kwargs.get('resume_session_id') and not original_request.lstrip().startswith('/')
+    plain_request = not shell and not original_request.lstrip().startswith('/')
+    inject_notice = plain_request and not kwargs.get('resume_session_id')
     try:
         if _api_url and not persistent and not shell:
             from . import continuations
@@ -75,8 +88,8 @@ async def run(runner, prompt, *, persistent=False, shell=False, request_text=Non
                 from .routes import settings as route_settings
                 if inject_notice and route_settings()['enabled']:
                     prepend_notice('routes')
-                if inject_notice and not await call(continuations.sequence_step, kwargs.get('msg_id')):
-                    prepend_notice('continuations')
+                if plain_request and not await call(continuations.sequence_step, kwargs.get('msg_id')):
+                    prepend_notice('continuations', command=quote(str(executable)) if executable else None)
         if service is not None and _api_url and not persistent:
             policy = service.configuration.effective_policy(kwargs['topic'])
             if policy.enabled:
@@ -88,9 +101,8 @@ async def run(runner, prompt, *, persistent=False, shell=False, request_text=Non
                     prepend_notice('watch-dispatch' if service.dispatch_enabled and policy.execution_enabled else
                                    'watch-monitoring' if service.monitoring_enabled else 'watch-proposals')
         if continuation_token or history_token or turn:
-            executable = Path(sys.executable).parent / 'agentsquid'
-            if not executable.is_file():
-                executable = Path(shutil.which('agentsquid') or executable)
+            if executable is None:
+                executable = Path(shutil.which('agentsquid') or sys.executable)
             env['PATH'] = str(executable.parent) + os.pathsep + (env.get('PATH') or os.environ.get('PATH', ''))
         if on_launch is not None:
             from .shared_tools import HISTORY_OPERATIONS, catalog

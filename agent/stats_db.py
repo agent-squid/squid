@@ -1146,6 +1146,8 @@ def init_db() -> None:
             conn.execute("ALTER TABLE watches ADD COLUMN quiet_polls INTEGER NOT NULL DEFAULT 0")
         if "observation_plan" not in _table_columns(conn, "watches"):
             conn.execute("ALTER TABLE watches ADD COLUMN observation_plan TEXT")
+        if "proposed_external_actions" not in _table_columns(conn, "watches"):
+            conn.execute("ALTER TABLE watches ADD COLUMN proposed_external_actions TEXT")
         if "flow_route" not in _table_columns(conn, "watch_execution_grants"):
             conn.execute("ALTER TABLE watch_execution_grants ADD COLUMN flow_route TEXT")
         if "publication_json" not in _table_columns(conn, "watch_execution_grants"):

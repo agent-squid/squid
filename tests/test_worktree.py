@@ -413,6 +413,22 @@ def test_sync_after_turn_promotes_without_source_commit(tmp_path):
     assert git(repo, "rev-parse", "HEAD").stdout.strip() == head_before
 
 
+def test_sync_after_turn_preserves_crlf_in_promoted_patch(tmp_path):
+    repo = init_repo(tmp_path / "repo")
+    git(repo, "config", "core.autocrlf", "false")
+    csv = repo / "routes.csv"
+    csv.write_bytes(b"route,access\r\n/example,private\r\n")
+    git(repo, "add", "routes.csv")
+    git(repo, "commit", "-m", "Add generated CSV")
+    wt = ensure_worktree(repo, "t", "415")
+
+    updated = b"route,access\r\n/example,public\r\n"
+    (wt / "routes.csv").write_bytes(updated)
+
+    assert sync_after_turn(repo, "t", "415", msg_id=415) == []
+    assert csv.read_bytes() == updated
+
+
 def test_sync_after_turn_seeds_from_dirty_code_root_when_enabled(tmp_path, monkeypatch):
     monkeypatch.setattr(worktree_mod.config, "WORKTREE_TRACK_DIRTY_CHANGES", True)
     repo = init_repo(tmp_path / "repo")

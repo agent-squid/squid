@@ -108,6 +108,10 @@ async def test_discovery_validation_and_persisted_polling(source):
 @pytest.mark.asyncio
 async def test_validation_failures_are_specific_and_do_not_create(source):
     service, _, token, state, schema, calls, _ = source
+    with pytest.raises(ValueError, match='invalid proposed external actions'):
+        await service.create_plan(token, target='I-1', plan=plan(), request_key='r',
+                                  proposed_external_actions=' ')
+    assert not calls
     invalid = plan()
     invalid['steps'][0]['arguments'] = {'target': 'wrong shape'}
     with pytest.raises(PlanError, match='plan_arguments_invalid'):

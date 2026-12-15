@@ -455,7 +455,18 @@ change the quiet baseline. No per-poll chat messages are appended.
 
 ## Explicitly requested external actions
 
-The authenticated human `execution-grant` request accepts optional
+Watch setup can extract an explicitly requested action, destination, recipient
+and conditions from the original human request into `proposed_external_actions`
+when creating a watch. The setup response shows the scope. After reviewing it,
+use `"use_proposed_external_actions": true` in the existing authenticated human
+`execution-grant` request to copy the saved proposal into the grant. Proposal
+text carries no authority on its own. Creation retries cannot change it.
+
+For Graphite re-review, identify the PR and reviewer, require the fixes to be on
+a new remote PR head, skip an existing request or a completed review for that
+head, and verify any new request.
+
+The authenticated human `execution-grant` request also accepts optional
 `external_actions`: nonempty text of at most 4096 characters describing the
 requested actions and destinations. For example, add this field to the grant:
 

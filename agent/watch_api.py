@@ -172,15 +172,15 @@ async def invoke(request, operation, watch_id=None, *, human_topic=None):
             return {k: v for k, v in result.items() if k != 'validated'}
         if operation == 'create':
             if isinstance(body, dict) and 'plan' in body:
-                fields(body, ('target', 'plan', 'request_key'), ('poll_interval', 'expires_at'))
+                fields(body, ('target', 'plan', 'request_key'), ('poll_interval', 'expires_at', 'proposed_external_actions'))
                 return await service.create_plan(token, **body)
-            fields(body, ('adapter', 'target', 'request_key'), ('poll_interval', 'expires_at'))
+            fields(body, ('adapter', 'target', 'request_key'), ('poll_interval', 'expires_at', 'proposed_external_actions'))
             return await call(service.create, token, **body)
         if operation == 'execution-grant' and human_topic is not None:
-            fields(body, ('instructions', 'max_runs', 'max_attempts', 'request_key'), ('agent', 'flow_route', 'publication', 'enable_publication', 'external_actions'))
+            fields(body, ('instructions', 'max_runs', 'max_attempts', 'request_key'), ('agent', 'flow_route', 'publication', 'enable_publication', 'external_actions', 'use_proposed_external_actions'))
             from .watch_runs import execution_grant
             audit = json.dumps(dict(id=turn, principal='host-control:' + expected.hex()[:16],
-                                    action='grant_task_publication' if body.get('enable_publication') else 'grant_publication_intent' if body.get('publication') is not None else 'grant_external_actions' if body.get('external_actions') else 'grant_local_work',
+                                    action='grant_task_publication' if body.get('enable_publication') else 'grant_publication_intent' if body.get('publication') is not None else 'grant_external_actions' if body.get('external_actions') or body.get('use_proposed_external_actions') else 'grant_local_work',
                                     topic=human_topic, watch_id=watch_id))
             grant = await call(execution_grant, service, topic=human_topic, watch_id=watch_id,
                                user_action=audit, **body)

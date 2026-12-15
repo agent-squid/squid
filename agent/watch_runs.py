@@ -69,7 +69,8 @@ def agent_revision(agent, topic, *, verify_claude=True):
 
 
 def execution_grant(service, *, topic, watch_id, agent=None, flow_route=None, instructions, max_runs, max_attempts,
-                    request_key, user_action, publication=None, enable_publication=False, external_actions=None):
+                    request_key, user_action, publication=None, enable_publication=False, external_actions=None,
+                    use_proposed_external_actions=False):
     from .stats_db import get_agent
     if (agent is None) == (flow_route is None):
         raise ValueError('select exactly one execution agent or flow route')
@@ -88,6 +89,8 @@ def execution_grant(service, *, topic, watch_id, agent=None, flow_route=None, in
         raise ValueError('unknown execution agent')
     if external_actions is not None and not _text(external_actions):
         raise ValueError('external_actions must describe explicitly authorized actions and destinations (1–4096 characters)')
+    if type(use_proposed_external_actions) is not bool or (use_proposed_external_actions and external_actions is not None):
+        raise ValueError('select either proposed or explicit external actions')
     publication_json = None
     if type(enable_publication) is not bool or (enable_publication and publication is None):
         raise ValueError('invalid publication activation')
@@ -107,6 +110,10 @@ def execution_grant(service, *, topic, watch_id, agent=None, flow_route=None, in
                         or row['expires_at'] <= service.clock() or row['adapter'] not in policy.adapters
                         or max_runs > policy.max_runs or max_attempts > policy.max_attempts):
                     raise WatchDenied()
+                if use_proposed_external_actions:
+                    external_actions = row['proposed_external_actions']
+                    if not _text(external_actions):
+                        raise ValueError('watch has no proposed external actions')
                 existing = conn.execute('SELECT * FROM watch_execution_grants WHERE watch_id=? AND request_key=?',
                                         (watch_id, request_key)).fetchone()
                 if existing is not None:

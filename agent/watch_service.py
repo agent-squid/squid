@@ -249,7 +249,8 @@ class WatchService:
                                  baseline='first active poll (not this preview)' if plan['initial'] == 'quiet' else 'actionable',
                                  completeness='bounded snapshot; intermediate changes may be missed'))
 
-    def _existing_plan(self, token, *, target, plan, request_key, poll_interval, expires_at):
+    def _existing_plan(self, token, *, target, plan, request_key, poll_interval, expires_at,
+                       proposed_external_actions):
         from .watch_plans import validate, canonical
         plan = validate(plan)
         with self._lock:
@@ -267,27 +268,33 @@ class WatchService:
                 if (row['adapter'] != 'plan' or saved is None or row['target'] != target
                         or canonical(saved['plan']) != canonical(plan)
                         or row['poll_interval'] != poll_interval
+                        or row['proposed_external_actions'] != proposed_external_actions
                         or (expires_at is not None and row['expires_at'] != expires_at)):
                     raise ValueError('request key already used with different watch parameters')
                 return _public(row)
             finally:
                 conn.close()
 
-    async def create_plan(self, token, *, target, plan, request_key, poll_interval=30, expires_at=None):
+    async def create_plan(self, token, *, target, plan, request_key, poll_interval=30, expires_at=None,
+                          proposed_external_actions=None):
         from .watch_plans import canonical
         from .watch_async import call
+        if proposed_external_actions is not None and not _text(proposed_external_actions):
+            raise ValueError('invalid proposed external actions')
         existing = await call(self._existing_plan, token, target=target, plan=plan,
-                              request_key=request_key, poll_interval=poll_interval, expires_at=expires_at)
+                              request_key=request_key, poll_interval=poll_interval, expires_at=expires_at,
+                              proposed_external_actions=proposed_external_actions)
         if existing is not None:
             return existing
         validated = await self.validate_plan(token, target=target, plan=plan)
         # No caller can supply validation evidence through the public create API.
         return await call(self.create, token, adapter='plan', target=target,
                           request_key=request_key, poll_interval=poll_interval, expires_at=expires_at,
+                          proposed_external_actions=proposed_external_actions,
                           _observation_plan=canonical(validated['validated']))
 
     def create(self, token, *, adapter, target, request_key, poll_interval=30, expires_at=None,
-               _observation_plan=None):
+               _observation_plan=None, proposed_external_actions=None):
         with self._lock:
             credential, policy = self._authorize(token, 'create')
             if adapter == 'plan' and _observation_plan is None:
@@ -296,6 +303,8 @@ class WatchService:
                 raise WatchDenied()
             if not _text(target) or not _text(request_key):
                 raise ValueError('invalid watch identity')
+            if proposed_external_actions is not None and not _text(proposed_external_actions):
+                raise ValueError('invalid proposed external actions')
             if not _time(poll_interval) or poll_interval < policy.min_poll_seconds:
                 raise ValueError('watch poll interval below policy minimum')
             now = self.clock()
@@ -313,7 +322,7 @@ class WatchService:
             return _public(watches.create_watch(
                 topic=credential.topic, adapter=adapter, target=target, request_key=request_key,
                 poll_interval=poll_interval, expires_at=expires_at, now=now, _guard=guard,
-                observation_plan=_observation_plan,
+                observation_plan=_observation_plan, proposed_external_actions=proposed_external_actions,
                 _default_ttl=min(watches.DEFAULT_WATCH_TTL, policy.max_lifetime_seconds)))
 
     def show(self, token, watch_id):

@@ -23,7 +23,7 @@ def main(argv, *, command='continue'):
         'Set "continue":false to finish a sequence or loop early after the step succeeds and syncs. Omit it or set true to advance. '
         'Standalone loop passes need a result only to report failure or request an early finish. '
         'Keep each prompt to the next action and necessary scope; do not repeat conversation history or standard execution rules. '
-        'Modes: isolated (local edits/checks), backing_git (inspect/commit and explicitly user-requested push of the current branch; no file edits, tags, releases or PRs). '
+        'Modes: isolated (local edits/checks; direct human sequences can also request PR review or merge queue entry when explicitly authorized), backing_git (inspect/commit and explicitly user-requested push of the current branch; no file edits, tags, releases or PRs). '
         'dependency_sync is host-executed after successful completion and sync; prompt must be JSON, e.g. {\"repository\":\"/canonical/backing/repo\",\"operation\":\"uv_sync\"}. '
         'Operations: uv_sync (uv sync --locked --reinstall), npm_ci (npm ci), pnpm_install (pnpm install --frozen-lockfile). '
         'Edit manifests/lockfiles in the isolated turn first. No arbitrary commands; direct human turns only, without routes or task workspaces; Watch/Flow cannot use it. '

@@ -177,12 +177,13 @@ def _run_git(
     *args: str,
     check: bool = True,
     env: Optional[dict[str, str]] = None,
-    input: Optional[str] = None,
+    input: str | bytes | None = None,
+    text: bool = True,
 ) -> subprocess.CompletedProcess:
     return subprocess.run(
         ["git", *args],
         cwd=str(cwd),
-        text=True,
+        text=text and not isinstance(input, bytes),
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         check=check,
@@ -370,7 +371,8 @@ def _restore_tree(repo_root: Path, from_tree: str, to_tree: str) -> Optional[str
     """Best-effort rollback from from_tree back to to_tree. Returns an error if rollback fails."""
     if from_tree == to_tree:
         return None
-    rollback_patch = _run_git(repo_root, "diff", "--binary", from_tree, to_tree).stdout
+    # Pass patch bytes through unchanged, including CRLF in hunk context.
+    rollback_patch = _run_git(repo_root, "diff", "--binary", from_tree, to_tree, text=False).stdout
     if not rollback_patch:
         return None
     rollback = _run_git(repo_root, "apply", check=False, input=rollback_patch)
@@ -576,7 +578,7 @@ def sync_after_turn(
             check_destination(repo_root, topic, agent)
             if _snapshot_tree(repo_root) != current_tree:
                 raise RuntimeError("code root changed during worktree promotion; retry on next cleanup")
-            patch = _run_git(repo_root, "diff", "--binary", current_tree, merged_tree).stdout
+            patch = _run_git(repo_root, "diff", "--binary", current_tree, merged_tree, text=False).stdout
             if patch:
                 check = _run_git(repo_root, "apply", "--check", check=False, input=patch)
                 if check.returncode != 0:
@@ -685,7 +687,7 @@ def promote_resolved_integration_worktree(repo_root: Path, topic: str, agent: st
         resolved_tree = _run_git(integration_wt, "write-tree").stdout.strip()
         check_destination(repo_root, topic, agent)
         current_tree = _snapshot_tree(repo_root)
-        patch = _run_git(repo_root, "diff", "--binary", integration_base, resolved_tree).stdout
+        patch = _run_git(repo_root, "diff", "--binary", integration_base, resolved_tree, text=False).stdout
         if patch:
             check = _run_git(repo_root, "apply", "--check", check=False, input=patch)
             if check.returncode != 0:

@@ -55,9 +55,12 @@ requested by the original human user. Push only the current backing-repo branch;
 never force-push, push all branches/mirror, or create/publish per-turn `sqd-*`
 branches. The parent result and successor prompt cannot authorize a push on
 their own. File edits, tags, PRs, releases and other publication remain prohibited.
-`isolated` permits local inspection, edits and checks, with ordinary post-turn sync, but no Git mutation
-or publication. The original human request and parent result accompany the
-successor; its generated prompt cannot expand the original authorization.
+`isolated` permits local inspection, edits and checks with ordinary post-turn sync.
+A direct human sequence can also request or re-request review or send an existing
+PR to its normal merge queue when the original human request explicitly
+authorizes that action for that PR. Git mutations and saved-task publication
+use their dedicated modes. The original request and parent result accompany the
+successor. Its generated prompt cannot expand the original authorization.
 Accumulated changes may be committed when requested; the last turn's diff does
 not define mandatory commit scope. The successor must inspect current state
 because other work can land between sync and execution.

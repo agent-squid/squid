@@ -1483,12 +1483,14 @@ test('Squid usage gauge shows daily tokens for the selected provider', async ({ 
   await page.getByRole('button', { name: 'View provider token stats' }).click();
   const query = new URL((await request).url()).searchParams;
   expect(query.get('provider')).toBe('work');
-  expect(query.get('period')).toBe('daily');
-  expect(query.get('days')).toBe('7');
-  expect(query.get('chart_metrics')).toBe('tokens_total');
+  expect(query.get('period')).toBe('turn');
+  expect(query.get('days')).toBe('0');
+  expect(query.get('hours')).toBe('3');
+  expect(query.get('status')).toBe('done');
+  expect(query.get('chart_metrics')).toBe('tokens_in,cache_hit_rate');
   releasePresets();
   await expect(page.locator('#stats-preset-select option[value="41"]')).toHaveCount(1);
-  await expect(page.locator('#stats-preset-select')).toHaveValue('__overall');
+  await expect(page.locator('#stats-preset-select')).toHaveValue('__deepdive');
   const providerFilter = page.locator('#sf-provider-toggle');
   await expect(providerFilter).toHaveText('Work');
   await providerFilter.click();
@@ -1506,4 +1508,13 @@ test('Squid usage gauge shows daily tokens for the selected provider', async ({ 
   await page.getByRole('checkbox', { name: 'Work (work)' }).uncheck();
   expect(new URL((await clearedRequest).url()).searchParams.has('provider')).toBe(false);
   await expect(providerFilter).toHaveText('All Providers');
+
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.evaluate(() => navigateView('chat'));
+  await page.locator('#squid-usage-display').click();
+  const popup = page.locator('#squid-usage-details');
+  await expect(popup).toHaveCSS('position', 'fixed');
+  await expect(popup).toHaveCSS('left', '12px');
+  await expect(popup).toHaveCSS('right', '12px');
+  await expect(popup.locator('p')).toHaveCSS('max-width', 'none');
 });

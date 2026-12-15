@@ -8,6 +8,7 @@ from pathlib import Path
 import logging
 import math
 import secrets
+from shlex import quote
 import time
 from uuid import uuid4
 
@@ -955,6 +956,11 @@ async def dispatch(row, dispatcher):
     )
     if json.loads(row['remaining_json']):
         prompt += "\nRun only this step. Later steps depend on successful completion and sync."
+    if row['loop_passes'] or row['requires_result']:
+        from .watch_launch import bundled_cli_path
+        executable = bundled_cli_path()
+        if executable:
+            prompt += f'\nUse `{quote(str(executable))}` as the agentsquid command for this turn.'
     if row['loop_passes']:
         prompt += '\n' + LOOP_INSTRUCTIONS
     elif row['requires_result']:

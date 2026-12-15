@@ -62,7 +62,7 @@ DEFAULT_WATCH_TTL = 24 * 60 * 60
 
 
 def create_watch(*, topic, adapter, target, request_key, poll_interval, now, expires_at=None, _guard=None,
-                 _default_ttl=DEFAULT_WATCH_TTL, observation_plan=None):
+                 _default_ttl=DEFAULT_WATCH_TTL, observation_plan=None, proposed_external_actions=None):
     """Creation keys are permanent per topic; a new watch needs a new key.
 
     The internal service guard runs under the write transaction before mutation.
@@ -92,16 +92,18 @@ def create_watch(*, topic, adapter, target, request_key, poll_interval, now, exp
                 if expires_at <= now:
                     raise ValueError('watch requires future expiry')
                 conn.execute("""INSERT INTO watches
-                    (id,topic,adapter,target,request_key,poll_interval,expires_at,next_poll,observation_plan)
-                    VALUES (?,?,?,?,?,?,?,?,?)""",
-                    (uuid4().hex, topic, adapter, target, request_key, poll_interval, expires_at, now, observation_plan))
+                    (id,topic,adapter,target,request_key,poll_interval,expires_at,next_poll,observation_plan,proposed_external_actions)
+                    VALUES (?,?,?,?,?,?,?,?,?,?)""",
+                    (uuid4().hex, topic, adapter, target, request_key, poll_interval, expires_at, now, observation_plan,
+                     proposed_external_actions))
                 existing = conn.execute('SELECT * FROM watches WHERE topic=? AND request_key=?',
                                         (topic, request_key)).fetchone()
             row = dict(existing)
             if default_expiry:
                 expires_at = row['expires_at']  # Retries never extend the original window.
             if any(row[k] != v for k, v in dict(adapter=adapter, target=target,
-                                               poll_interval=poll_interval, expires_at=expires_at, observation_plan=observation_plan).items()):
+                                               poll_interval=poll_interval, expires_at=expires_at, observation_plan=observation_plan,
+                                               proposed_external_actions=proposed_external_actions).items()):
                 raise ValueError('request key already used with different watch parameters')
             from .watch_messages import ensure
             ensure(conn, row)

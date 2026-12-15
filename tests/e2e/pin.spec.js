@@ -337,7 +337,9 @@ test('attached files lock in the receiving session and stay selectable elsewhere
 
   await page.evaluate(() => setTopicChip('unrelated', 'claude'));
   await page.click('#pin-btn');
-  await expect(checkbox).toHaveCount(0);
+  await expect(status).toHaveText('Used');
+  await expect(checkbox).toBeEnabled();
+  await expect(checkbox).not.toBeChecked();
   await page.click('#pin-btn');
 
   await page.evaluate(() => setTopicChip('squid', 'codex'));

@@ -530,25 +530,55 @@ test('bookmark search clear does not restore filter removed during search', asyn
   await expect(page.locator('#chip-bookmark-btn')).toHaveAttribute('aria-pressed', 'true');
 });
 
-test('submitting outside the search scope shows the new prompt and reply', async ({ page }) => {
+test('submitting from search restores the latest history before rendering the new turn', async ({ page }) => {
   await mockBackend(page);
+  const older = { id: 10, topic: 'squid', agent: 'codex', content: 'Older needle result' };
+  const latest = { id: 11, topic: 'default', agent: 'claude', content: 'Latest history reply' };
+  let releaseHistory;
+  const historyGate = new Promise(resolve => { releaseHistory = resolve; });
+  let delayHistory = false;
+  await page.route('**/history?**', async route => {
+    if (delayHistory) await historyGate;
+    await route.fulfill({ json: { items: [latest, older], has_more: false } });
+  });
+  await page.route('**/search?**', route => route.fulfill({ json: { items: [older] } }));
   await page.route('**/config/realtime', route => route.fulfill({ json: { transport: 'sse' } }));
-  await page.route('**/chat', route => route.fulfill({
-    contentType: 'text/event-stream',
-    body: 'event: meta\ndata: {"agent":"claude","backend":"claude","msg_id":1,"adhoc":false}\n\n' +
-      'data: Fresh reply\n\nevent: done\ndata: \n\n',
-  }));
+  let sentBody;
+  await page.route('**/chat', route => {
+    sentBody = route.request().postDataJSON();
+    return route.fulfill({
+      contentType: 'text/event-stream',
+      body: 'event: meta\ndata: {"agent":"claude","backend":"claude","msg_id":12,"adhoc":false}\n\n' +
+        'data: Fresh reply\n\nevent: done\ndata: \n\n',
+    });
+  });
   await page.goto('/');
+  await expect(page.getByText('Latest history reply')).toBeVisible();
 
   await page.locator('#input').fill('/s #squid needle');
   await page.locator('#input').press('Enter');
-  await expect(page.locator('#chip-search-btn')).toHaveAttribute('aria-pressed', 'true');
+  await expect(page.locator('.search-result-item').filter({ hasText: 'Older needle result' })).toBeVisible();
+  await expect(page.getByText('Latest history reply')).toHaveCount(0);
 
+  delayHistory = true;
   await page.locator('#input').fill('Fresh prompt');
   await page.locator('#input').press('Enter');
-  await expect(page.locator('#chip-search-btn')).toHaveAttribute('aria-pressed', 'false');
+  try {
+    await expect(page.locator('#chip-search-btn')).toHaveAttribute('aria-pressed', 'false');
+    await expect(page.locator('#messages .msg.user').filter({ hasText: 'Fresh prompt' })).toHaveCount(0);
+    expect(sentBody).toBeUndefined();
+    await page.evaluate(() => {
+      setAttachedFiles([{ id: 'next-file', path: '/tmp/next.txt', name: 'next.txt', selected: true }]);
+    });
+  } finally {
+    releaseHistory();
+  }
+  await expect(page.locator('#messages .msg').filter({
+    hasText: /Latest history reply|Fresh prompt/,
+  }).filter({ hasNot: page.locator('.msg-thinking') }).first()).toContainText('Latest history reply');
   await expect(page.locator('#messages .msg.user').filter({ hasText: 'Fresh prompt' })).toBeVisible();
   await expect(page.locator('#messages .msg.assistant').filter({ hasText: 'Fresh reply' })).toBeVisible();
+  expect(sentBody.attached_paths).toBeUndefined();
 });
 
 test('cancelled code roots setup preserves the active search', async ({ page }) => {

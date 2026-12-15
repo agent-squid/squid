@@ -62,7 +62,7 @@ turn, topic, original request, and parent Flow/watch lineage from its credential
 caller-provided IDs cannot substitute another origin. The response returns a
 durable ID and state, not a claim that execution already happened.
 
-The delivered continuation slice supports one predeclared sequence of up to eight
+The delivered continuation slice supports one predeclared sequence of up to 30
 follow-on steps per human turn. Sequence members cannot extend or change it.
 The opt-in bounded route slice shares root execution budgets across nested
 routes and isolated continuation sequences.
@@ -144,6 +144,15 @@ continuation. YOLO approval behavior does not bypass sync gates or budgets.
 Descendants retain the original request's scope and provenance; a model-authored
 continuation cannot manufacture a new human request or increase permissions.
 
+An isolated continuation in a direct human sequence can request or re-request
+review or enqueue an existing PR in its normal merge queue when the original
+human request explicitly authorizes that action for that PR. The launch policy
+uses recorded ownership to select the instructions for the agent. Those
+instructions govern the action through the agent's existing tools. Commit,
+push, and saved-task publication use their dedicated modes. Watch and Flow
+retain their existing authority rules, including the recorded Watch
+`external_actions` grant described below.
+
 Watch local-work grants continue excluding commit, push, and publication.
 Watch-triggered Flow descendants keep that restriction. The separately delivered
 recorded-grant task publication path requires explicit activation and review;
@@ -199,7 +208,7 @@ must not be described as prevention of arbitrary shell side effects. Any
 stronger mode enforcement requires an actual execution boundary.
 
 This ADR remains proposed. An opt-in [first CLI/HTTP slice](../continuations.md)
-implements one predeclared sequence of up to eight follow-on steps per human turn,
+implements one predeclared sequence of up to 30 follow-on steps per human turn,
 enabled automatically by
 `worktree.enabled` without a separate continuation option. An explicitly opt-in
 [bounded route slice](../routes.md) adds same-topic immediate routes, shared
@@ -255,6 +264,10 @@ workflow actions or per-send confirmation. Omitted scope retains local-only
 behavior; external observations cannot grant or expand authority. Existing
 budgets, expiry, revocation, and descendant authority checks still apply.
 Git/publication restrictions and separate task review remain unchanged.
+
+Watch setup can propose a scope extracted from the original request and show it
+alongside the watch proposal. The existing authenticated execution-grant action
+can adopt that exact scope. Only the recorded grant authorizes later execution.
 
 The scope is delivered as agent instructions, not an enforced tool allowlist.
 Outgoing message-ID tracking and deterministic self-event suppression are not

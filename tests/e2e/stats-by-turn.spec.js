@@ -74,8 +74,15 @@ test('By Turn shows one row per response with its own completion time, no bucket
   await expect(page.locator('.sc-extra-row .sc-extra-agg option')).toHaveText(['RAW']);
   await expect.poll(() => page.evaluate(() => {
     const chart = window.Chart?.getChart(document.getElementById('stats-chart'));
-    return chart?.data?.datasets?.[0]?.label;
-  })).toBe('RAW Tokens In');
+    return chart && {
+      label: chart.data.datasets[0].label,
+      tokensMin: chart.scales.y1.min,
+      cacheMin: chart.scales.y2.min,
+      cacheMax: chart.scales.y2.max,
+    };
+  })).toEqual({ label: 'RAW Tokens In', tokensMin: 0, cacheMin: 0, cacheMax: 100 });
+  await page.locator('.sc-series-pill').first().click();
+  await expect(page.locator('.sc-extra-row')).toBeHidden();
 
   const rows = page.locator('#stats-content tbody tr');
   await expect(rows).toHaveCount(2);
@@ -171,7 +178,8 @@ test('By Turn default table fits mobile width', async ({ page }) => {
   });
 
   await page.goto('/');
-  await page.evaluate(() => switchView('stats'));
+  await page.getByRole('button', { name: 'Menu' }).click();
+  await page.getByRole('button', { name: 'Stats' }).click();
   await page.locator('#sf-period').selectOption('turn');
   await page.waitForSelector('.stats-turn-link');
 
@@ -208,7 +216,7 @@ test('By Turn table scrolls horizontally on desktop when columns exceed viewport
   });
 
   await page.goto('/');
-  await page.evaluate(() => switchView('stats'));
+  await page.getByRole('button', { name: 'Stats' }).click();
   await page.locator('#sf-period').selectOption('turn');
   await page.waitForSelector('.stats-turn-link');
 
@@ -253,7 +261,7 @@ test('By Turn footer has no colspan, so the frozen rail matches the body columns
   });
 
   await page.goto('/');
-  await page.evaluate(() => switchView('stats'));
+  await page.getByRole('button', { name: 'Stats' }).click();
   await page.locator('#sf-period').selectOption('turn');
   await page.waitForSelector('.stats-turn-link');
 

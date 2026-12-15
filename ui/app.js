@@ -4847,7 +4847,7 @@ input.addEventListener('input', () => reportComposerError(''));
 
 const composerImages = document.getElementById('composer-images');
 const composerSendButton = document.getElementById('send-btn');
-const pastedImages = new Map();
+const pastedImages = new Set();
 const pasteImageTypes = new Set(['image/png', 'image/jpeg', 'image/gif', 'image/webp']);
 const pasteImageLimit = 10 * 1024 * 1024;
 let uploadingPastedImages = false;
@@ -4855,8 +4855,14 @@ let uploadingPastedImages = false;
 function removePastedImage(image) {
   URL.revokeObjectURL(image.preview);
   image.button.remove();
-  pastedImages.delete(image.button);
+  pastedImages.delete(image);
   composerImages.hidden = !pastedImages.size;
+}
+
+function removePastedImageFromDraft(image) {
+  removePastedImage(image);
+  refreshContextCartUi();
+  input.focus();
 }
 
 input.addEventListener('paste', e => {
@@ -4878,12 +4884,8 @@ input.addEventListener('paste', e => {
     close.setAttribute('aria-hidden', 'true');
     button.append(thumbnail, close);
     const image = { file, preview, button, attachment: null };
-    pastedImages.set(button, image);
-    button.addEventListener('click', () => {
-      removePastedImage(image);
-      refreshContextCartUi();
-      input.focus();
-    });
+    pastedImages.add(image);
+    button.addEventListener('click', () => removePastedImageFromDraft(image));
     composerImages.append(button);
   }
   composerImages.hidden = !pastedImages.size;
@@ -4919,7 +4921,7 @@ form.addEventListener('submit', async (e) => {
   // Resolve command availability before parseInput/parseCommand classify /pair.
   await featureFlags;
   const draft = input.value.trim();
-  const images = [...pastedImages.values()];
+  const images = [...pastedImages];
   let text = draft;
   let parsed = parseInput(text);
   if (images.length && !parsed.message && !parsed.loopError) {
@@ -4968,8 +4970,8 @@ form.addEventListener('submit', async (e) => {
   }
   const origins = broadcastAgents || flowOrigins;
   const targetTopics = origins?.map(origin => origin.topic) || [topic];
-  const rootTopics = [...new Set(targetTopics.map(_memoryRootTopic))]
-    .filter(root => !hasCodeRootsDecision(_knownMemoryMeta(root)));
+  const targetRoots = new Set(targetTopics.map(_memoryRootTopic));
+  const rootTopics = [...targetRoots].filter(root => !hasCodeRootsDecision(_knownMemoryMeta(root)));
   if (rootTopics.some(root => pendingCodeRoots.has(root))) return;
   const submittedChip = stickyChip;
   const submissionSearch = searchState;
@@ -4978,7 +4980,7 @@ form.addEventListener('submit', async (e) => {
     : null;
   const loopLookbackSelection = parsed.loopPasses && lookback > 0
     ? (_lookbackSelections.get(_lookbackSelectionKey(topic, lookback, agent)) ?? null) : undefined;
-  const cartSnapshots = rootTopics.length || parsed.loopPasses || images.length
+  const cartSnapshots = rootTopics.length || parsed.loopPasses || images.length || searchActive
     ? new Map(targetTopics.map(target => [target, contextCartSnapshot(target)]))
     : null;
   // Record what was literally typed, not the canonical/reduced route —
@@ -4990,7 +4992,6 @@ form.addEventListener('submit', async (e) => {
   const historyEntry = parsed.loopRoute ? `${parsed.loopRoute} ${message}`
     : !stickyChip ? text : (route ? `${route} ${message}` : formatPromptHistoryEntry(topic, agent, adhoc, lookback, message));
   const exitSearchForSubmission = () => {
-    if (!searchActive) return;
     const flowRoute = canonicalFlowRoute(route);
     const turns = origins?.map(origin => ({
       topic: origin.topic, agent: origin.agent, adhoc: !!origin.fresh, flow_route: flowRoute,
@@ -5012,16 +5013,16 @@ form.addEventListener('submit', async (e) => {
     }
   }
   const sameComposerDraft = () => stickyChip === submittedChip && input.value.trim() === draft;
-  const sameImages = () => images.length === pastedImages.size
-    && images.every(image => pastedImages.has(image.button));
   if (images.length) {
-    if (uploadingPastedImages || !sameComposerDraft() || !sameImages()) return;
+    const draftIsCurrent = () => sameComposerDraft()
+      && images.length === pastedImages.size
+      && images.every(image => pastedImages.has(image));
+    if (uploadingPastedImages || !draftIsCurrent()) return;
     uploadingPastedImages = true;
     composerSendButton.disabled = true;
     composerImages.setAttribute('aria-busy', 'true');
     refreshContextCartUi();
     try {
-      const draftIsCurrent = () => sameComposerDraft() && sameImages();
       await uploadPastedImages(images, topic, draftIsCurrent);
       if (!draftIsCurrent()) return;
       const attachments = images.map(image => image.attachment);
@@ -5032,11 +5033,12 @@ form.addEventListener('submit', async (e) => {
         snapshot.stagedFiles = [...stagedFiles.filter(file => !uploadedPaths.has(file.path)), ...attachments];
       }
       const byRoot = getStagedAttachments();
-      for (const root of new Set(targetTopics.map(_memoryRootTopic))) {
+      const unselectedAttachments = attachments.map(file => ({ ...file, selected: false }));
+      for (const root of targetRoots) {
         const current = getAttachedFiles(root).filter(file => !uploadedPaths.has(file.path));
-        byRoot[root] = [...current, ...attachments.map(file => ({ ...file, selected: false }))];
+        byRoot[root] = [...current, ...unselectedAttachments];
       }
-      sessionStorage.setItem('attachedFiles', JSON.stringify({ byRoot }));
+      saveStagedAttachments(byRoot);
       images.forEach(removePastedImage);
     } catch (error) {
       reportComposerError(error.message || 'Image upload failed.');
@@ -5054,7 +5056,11 @@ form.addEventListener('submit', async (e) => {
     resizeComposer();
     hideAutocomplete();
   }
-  if (searchState === submissionSearch) exitSearchForSubmission();
+  let submissionHistoryPage;
+  if (searchActive && searchState === submissionSearch) {
+    exitSearchForSubmission();
+    submissionHistoryPage = firstHistoryPage;
+  }
   invalidateTopicsCache();
   invalidateTopicsManageCache();
   try {
@@ -5063,12 +5069,15 @@ form.addEventListener('submit', async (e) => {
   } catch (error) {
     if (!(error instanceof DOMException) || !['QuotaExceededError', 'SecurityError'].includes(error.name)) throw error;
   }
+  // Restore the latest page before a fast turn can finish and lose its live history anchor.
+  if (submissionHistoryPage) await submissionHistoryPage;
+  const updateComposerRoute = sameComposer && (!submissionHistoryPage || (stickyChip === submittedChip && !input.value));
   if (broadcastAgents || (flowOrigins && flowOrigins.length > 1)) {
-    sendOriginBroadcast(text, { parsedInput: parsed, cartSnapshots, updateComposerRoute: sameComposer });
+    sendOriginBroadcast(text, { parsedInput: parsed, cartSnapshots, updateComposerRoute });
   } else {
     sendMessage(text, {
       parsedInput: parsed, searchLookbackItems, loopLookbackSelection, cartSnapshot: cartSnapshots?.get(topic),
-      updateComposerRoute: sameComposer,
+      updateComposerRoute,
     });
   }
 });
@@ -14468,10 +14477,18 @@ function _renderChart(rows) {
   });
   const scales = {
     x: { ticks: { color: '#555', font: { size: 10 }, maxRotation: 0, autoSkip: true, maxTicksLimit: 12 }, grid: { color: '#1a1a24' } },
-    y1: { type: 'linear', position: 'left', ticks: { color: '#555', font: { size: 10 }, callback: fmtAxisNum }, grid: { color: '#1a1a24' } },
+    y1: { type: 'linear', position: 'left', beginAtZero: true, ticks: { color: '#555', font: { size: 10 }, callback: fmtAxisNum }, grid: { color: '#1a1a24' } },
   };
   if (series.some(s => s.axis === 'y2')) {
-    scales.y2 = { type: 'linear', position: 'right', ticks: { color: '#555', font: { size: 10 }, callback: fmtAxisNum }, grid: { display: false } };
+    scales.y2 = { type: 'linear', position: 'right', beginAtZero: true, ticks: { color: '#555', font: { size: 10 }, callback: fmtAxisNum }, grid: { display: false } };
+  }
+  for (const axis of ['y1', 'y2']) {
+    const axisSeries = series.filter(s => s.axis === axis);
+    if (axisSeries.length && axisSeries.every(s => s.metric === 'cache_hit_rate')) {
+      scales[axis].min = 0;
+      scales[axis].max = 100;
+      scales[axis].ticks.callback = value => `${value}%`;
+    }
   }
   _destroyChart();
   statsChartInstance = new Chart(document.getElementById('stats-chart'), {
@@ -14532,7 +14549,7 @@ function _renderBreakdownChart(rows) {
       },
       scales: {
         x: { ticks: { color: '#555', font: { size: 10 }, maxRotation: 0, autoSkip: true, maxTicksLimit: 12 }, grid: { color: '#1a1a24' } },
-        y1: { type: 'linear', position: 'left', ticks: { color: '#555', font: { size: 10 }, callback: fmtAxisNum }, grid: { color: '#1a1a24' } },
+        y1: { type: 'linear', position: 'left', beginAtZero: true, ticks: { color: '#555', font: { size: 10 }, callback: fmtAxisNum }, grid: { color: '#1a1a24' } },
       },
     },
   });
@@ -19448,9 +19465,12 @@ function getCartFiles(topic = _currentContextTarget().topic) {
   for (const file of getAttachedFiles(topic)) files.set(file.path, file);
   return [...files.values()];
 }
-function setAttachedFiles(items, topic = _currentContextTarget().topic) {
-  const byRoot = { ...getStagedAttachments(), [_memoryRootTopic(topic)]: items };
+function saveStagedAttachments(byRoot) {
   sessionStorage.setItem('attachedFiles', JSON.stringify({ byRoot }));
+}
+
+function setAttachedFiles(items, topic = _currentContextTarget().topic) {
+  saveStagedAttachments({ ...getStagedAttachments(), [_memoryRootTopic(topic)]: items });
 }
 function newAttachmentId() {
   return globalThis.crypto?.randomUUID?.() || Math.random().toString(36).slice(2);
@@ -19581,8 +19601,8 @@ function openFileUploadPicker() {
 }
 function clearAttachedFiles() {
   sessionStorage.removeItem('attachedFiles');
-  updatePinCount();
-  if (pinPanel.classList.contains('open')) renderPinPanel();
+  pastedImages.forEach(removePastedImage);
+  refreshContextCartUi();
 }
 function clearPinnedItems() {
   setPinnedItems([]);
@@ -19593,8 +19613,8 @@ function clearPinnedItems() {
     _lookbackSelections.set(_lookbackSelectionKey(topic, lookback, routeAgent), { cleared: true, ids: new Set() });
   }
   updateInContextMarkers();
-  pastedImages.forEach(removePastedImage);
-  refreshContextCartUi();
+  updatePinCount();
+  if (pinPanel.classList.contains('open')) renderPinPanel();
 }
 function getInjectedInto() {
   try { return JSON.parse(localStorage.getItem('injectedInto') || '{}'); } catch { return {}; }
@@ -20079,6 +20099,8 @@ function updatePinCount() {
   const sendingRoutes = targets.map(destination => pendingAttachmentsByRoute.get(contextCartRouteKey(destination)));
   sending += files.filter(file => sendingRoutes.some(counts => counts?.has(file.id))).length;
   ready += attached.selected.length;
+  if (uploadingPastedImages) sending += pastedImages.size;
+  else ready += pastedImages.size;
   available += attached.available.length;
   const count = ready || sending || available;
   const label = ready ? `${ready} ready to send`
@@ -20087,8 +20109,6 @@ function updatePinCount() {
   pinCountEl.textContent = count || '';
   pinCountEl.classList.toggle('visible', count > 0);
   pinBtn.classList.toggle('has-context', ready > 0);
-  if (uploadingPastedImages) sending += pastedImages.size;
-  else ready += pastedImages.size;
   pinBtn.classList.toggle('has-context-pending', !ready && sending > 0);
   pinBtn.title = label ? `Pinned context · ${label}` : 'Pinned context';
   pinBtn.setAttribute('aria-label', pinBtn.title);
@@ -20201,7 +20221,7 @@ function renderPinPanel() {
   }
 
   const attachedFiles = getCartFiles();
-  const draftImages = [...pastedImages.values()];
+  const draftImages = [...pastedImages];
   const hasFiles = attachedFiles.length > 0 || draftImages.length > 0;
   if (clearFilesBtn) clearFilesBtn.disabled = !hasFiles;
   if (hasFiles) html += '<div class="pin-section-label">Files</div>';
@@ -20285,6 +20305,9 @@ function renderPinPanel() {
       listEl.querySelector(`[data-file-select="${CSS.escape(path)}"]`)?.focus({ preventScroll: true });
     });
   });
+  listEl.querySelectorAll('[data-pasted-image-remove]').forEach(btn => {
+    btn.addEventListener('click', () => removePastedImageFromDraft(draftImages[Number(btn.dataset.pastedImageRemove)]));
+  });
   listEl.querySelectorAll('[data-file-remove]').forEach(btn => {
     btn.addEventListener('click', () => removeAttachedFilePath(btn.dataset.fileRemove));
   });
@@ -20293,13 +20316,6 @@ function renderPinPanel() {
       const id = Number(btn.dataset.id);
       setPinnedItems(getPinnedItems().filter(i => i.id !== id));
     });
-  listEl.querySelectorAll('[data-pasted-image-remove]').forEach(btn => {
-    btn.addEventListener('click', () => {
-      removePastedImage(draftImages[Number(btn.dataset.pastedImageRemove)]);
-      refreshContextCartUi();
-      input.focus();
-    });
-  });
   });
 }
 
@@ -20726,14 +20742,8 @@ async function replyToMessage(bubbleEl, topic, agent, adhoc) {
 }
 
 async function _navigateToProviderStats(provider) {
-  const state = _overallStatsState();
-  state.time = { period: 'daily', days: 7 };
+  const state = _deepDiveStatsState();
   state.dimensions.provider = { mode: 'selected', values: [provider] };
-  state.measure = {
-    primary: { metric: 'tokens_total', agg: 'sum' },
-    series: [],
-    visible: ['tokens_in', 'tokens_out', 'tokens_total'],
-  };
   _activeStatsPresetId = null;
   _applyStatsState(state);
 
