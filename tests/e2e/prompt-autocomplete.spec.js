@@ -227,6 +227,161 @@ test('route and prompt history use the same typography and row height', async ({
   }
 });
 
+test.describe('touch composer history', () => {
+  test.use({ hasTouch: true, viewport: { width: 390, height: 844 } });
+
+  test('vertical swipes keep browsing a recalled prompt and restore the empty input', async ({ page, browserName }) => {
+    test.skip(browserName !== 'chromium', 'Uses Chromium touch injection');
+    await mockBackend(page);
+    await page.unroute('**/prompts/recent**');
+    await page.route('**/prompts/recent**', r => r.fulfill({ json: { items: [
+      '#other@codex latest prompt',
+      '#squid@codex latest prompt',
+      '#squid@haiku! older\r\nprompt',
+      ...Array.from({ length: 8 }, (_, i) => '#squid@codex archive ' + i),
+    ] } }));
+    await page.goto('/');
+    await page.waitForFunction(() => typeof promptHistoryLoaded !== 'undefined' && promptHistoryLoaded);
+    await page.evaluate(() => setTopicChip('squid', 'codex'));
+
+    const composer = page.locator('#input');
+    const chip = page.locator('#topic-chip');
+    const client = await page.context().newCDPSession(page);
+    async function swipe(dy, finish = 'touchEnd', dx = 0, target = composer) {
+      const box = await target.boundingBox();
+      const x = box.x + box.width / 2;
+      const y = dy > 0 ? box.y + box.height - 4 : box.y + 10;
+      await client.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [{ x, y }] });
+      await client.send('Input.dispatchTouchEvent', { type: 'touchMove', touchPoints: [{ x: x + dx, y: y + dy }] });
+      await client.send('Input.dispatchTouchEvent', { type: finish, touchPoints: [] });
+    }
+
+    for (const [direction, prompt, finish, drift] of [
+      [-40, 'latest prompt'],
+      [-40, 'older\nprompt'],
+      ...Array.from({ length: 8 }, (_, i) => [-40, 'archive ' + i]),
+      [-40, 'archive 7'],
+      ...Array.from({ length: 7 }, (_, i) => [18, 'archive ' + (6 - i)]),
+      [18, 'older\nprompt'],
+      [14, 'latest prompt', 'touchCancel', 9],
+      [18, ''],
+    ]) {
+      await swipe(direction, finish, drift);
+      await expect(composer).toHaveValue(prompt);
+      await expect(chip).toHaveText('#squid@codex');
+    }
+    await expect(composer).not.toBeFocused();
+    await expect(page.locator('#autocomplete')).toBeHidden();
+
+    await swipe(-40);
+    await swipe(8);
+    await expect(composer).toHaveValue('latest prompt');
+    await swipe(36, 'touchEnd', 0, chip);
+    await expect(composer).toHaveValue('');
+    await expect(chip).toHaveText('#squid@codex');
+
+    await swipe(-40);
+    await page.locator('#chip-stash-btn').tap();
+    await expect(composer).toHaveValue('');
+    await expect(composer).not.toHaveClass(/browsing-prompt-history/);
+    await page.getByRole('button', { name: 'Close suggestions' }).click();
+    await swipe(-40);
+    await expect(composer).toHaveValue('latest prompt');
+    await composer.fill('my edited draft');
+    await swipe(-40);
+    await swipe(32);
+    await expect(composer).toHaveValue('my edited draft');
+  });
+
+  test('a second finger outside the composer cancels route navigation', async ({ page }) => {
+    await mockBackend(page);
+    await page.goto('/');
+    await page.evaluate(() => setTopicChip('squid', 'codex'));
+    const chip = page.locator('#topic-chip');
+    await expect(chip).toContainText('#squid@codex');
+    const swipe = multi => page.locator('#input').evaluate((input, multi) => {
+      const first = { identifier: 1, target: input, clientX: 200, clientY: 700 };
+      const second = { identifier: 2, target: document.body, clientX: 150, clientY: 300 };
+      // WebKit doesn't expose a constructible Touch.
+      const fire = (type, point, touches) => point.target.dispatchEvent(Object.assign(
+        new Event(type, { bubbles: true, cancelable: true }), { touches, changedTouches: [point] },
+      ));
+      fire('touchstart', first, [first]);
+      if (multi) {
+        fire('touchstart', second, [first, second]);
+        fire('touchend', second, [first]);
+      }
+      fire('touchend', { ...first, clientX: 300 }, []);
+    }, multi);
+    await swipe(true);
+    await expect(chip).toContainText('#squid@codex');
+    await swipe(false);
+    await expect(chip).toContainText('#other@codex');
+  });
+
+  test('horizontal swipes browse routes only in an empty composer', async ({ page, browserName }) => {
+    test.skip(browserName !== 'chromium', 'Uses Chromium touch injection');
+    await mockBackend(page);
+    await page.addInitScript(() => localStorage.setItem('squid_sticky_chip', JSON.stringify({
+      topic: 'squid', agent: 'codex', adhoc: false, lookback: 0,
+    })));
+    await page.goto('/');
+    const composer = page.locator('#input');
+    const chip = page.locator('#topic-chip');
+    const client = await page.context().newCDPSession(page);
+    async function swipe(dx, dy = 0, target = composer) {
+      const box = await target.boundingBox();
+      const x = box.x + box.width / 2;
+      const y = box.y + box.height / 2;
+      const touch = (type, touchPoints) => client.send('Input.dispatchTouchEvent', { type, touchPoints });
+      await touch('touchStart', [{ x, y }]);
+      await touch('touchMove', [{ x: x + dx, y: y + dy }]);
+      await touch('touchEnd', []);
+    }
+    await expect(chip).toContainText('#squid@codex');
+    await composer.focus();
+    // Simulate a browser taking over the pointer stream during a touch.
+    await composer.evaluate(el => el.addEventListener('touchstart', () => {
+      el.dispatchEvent(new PointerEvent('pointercancel', { bubbles: true, pointerType: 'touch' }));
+    }, { once: true }));
+    await swipe(80);
+    await expect(chip).toContainText('#other@codex');
+    await swipe(-80);
+    await expect(chip).toContainText('#squid@codex');
+    await expect(composer).toHaveValue('');
+    await expect(composer).toBeFocused();
+    await swipe(80);
+    await expect(chip).toContainText('#other@codex');
+    await composer.blur();
+    await swipe(-80);
+    await expect(chip).toContainText('#squid@codex');
+    await expect(composer).not.toBeFocused();
+    await swipe(80, 0, chip);
+    await expect(chip).toContainText('#other@codex');
+    await swipe(-80, 0, page.locator('#chip-search-btn'));
+    await expect(chip).toContainText('#squid@codex');
+    await expect(page.locator('#search-bar')).toBeHidden();
+    await expect(composer).not.toBeFocused();
+    await swipe(15);
+    await swipe(60, -95);
+    await expect(chip).toContainText('#squid@codex');
+    const longTopic = 'long-topic-'.repeat(5);
+    await page.evaluate(topic => setTopicChip(topic, 'codex'), longTopic);
+    await expect.poll(() => chip.evaluate(el => el.scrollWidth > el.clientWidth)).toBe(true);
+    await swipe(-80, 0, chip);
+    await expect.poll(() => chip.evaluate(el => el.scrollLeft)).toBeGreaterThan(0);
+    await expect(chip).toContainText(longTopic);
+    await swipe(80, 0, chip);
+    await expect(chip).toContainText(longTopic);
+    await page.evaluate(() => setTopicChip('squid', 'codex'));
+    await composer.fill('keep my draft');
+    await swipe(80, 0, chip);
+    await swipe(80);
+    await expect(chip).toContainText('#squid@codex');
+    await expect(composer).toHaveValue('keep my draft');
+  });
+});
+
 test('left and right browse recent routes from an empty composer', async ({ page }) => {
   await mockBackend(page);
   await page.addInitScript(() => localStorage.setItem('squid_sticky_chip', JSON.stringify({
@@ -237,28 +392,17 @@ test('left and right browse recent routes from an empty composer', async ({ page
   const composer = page.locator('#input');
   await composer.focus();
   await composer.press('ArrowLeft');
+  await expect(page.locator('#autocomplete')).toBeHidden();
 
-  await expect(page.locator('#autocomplete')).toHaveClass(/open/);
-  await expect(page.locator('#autocomplete .ac-title')).toHaveText('Routes');
-  await expect(page.locator('#autocomplete .ac-item.selected')).toContainText('#other@codex');
-  await expect(page.locator('#autocomplete .ac-route-switch-icon')).toHaveCount(0);
   await expect(page.locator('#topic-chip')).toContainText('#other@codex');
   await expect(composer).toHaveValue('');
 
-  await composer.press('ArrowUp');
-  await expect(page.locator('#autocomplete .ac-item.selected')).toContainText('#squid@haiku!');
-  await expect(page.locator('#topic-chip')).toContainText('#squid@haiku!');
-
-  await composer.press('ArrowDown');
-  await expect(page.locator('#autocomplete .ac-item.selected')).toContainText('#other@codex');
-  await expect(page.locator('#topic-chip')).toContainText('#other@codex');
-
   await composer.press('ArrowLeft');
-  await expect(page.locator('#autocomplete .ac-item.selected')).toContainText('#squid@haiku!');
+  await expect(page.locator('#autocomplete')).toBeHidden();
   await expect(page.locator('#topic-chip')).toContainText('#squid@haiku!');
 
   await composer.press('ArrowRight');
-  await expect(page.locator('#autocomplete .ac-item.selected')).toContainText('#other@codex');
+  await expect(page.locator('#autocomplete')).toBeHidden();
   await expect(page.locator('#topic-chip')).toContainText('#other@codex');
 
   await composer.press('Escape');
@@ -266,6 +410,42 @@ test('left and right browse recent routes from an empty composer', async ({ page
   await expect(page.locator('#topic-chip')).toContainText('#other@codex');
   await expect(composer).toHaveValue('');
   await expect.poll(() => page.evaluate(() => JSON.parse(localStorage.getItem('squid_sticky_chip')).topic)).toBe('other');
+});
+
+test('keyboard traversal follows a matching history filter without covering chat', async ({ page }) => {
+  await mockBackend(page);
+  await page.goto('/');
+  await page.waitForFunction(() => promptHistoryLoaded);
+  await page.evaluate(() => filterByAgent('squid', 'codex'));
+  const composer = page.locator('#input');
+  for (const [key, scope] of [['ArrowLeft', '#other@codex'], ['ArrowRight', '#squid@codex']]) {
+    await composer.press(key);
+    await expect(page.locator('#search-bar-scope')).toHaveValue(scope);
+    await expect(page.locator('#autocomplete')).toBeHidden();
+    await expect(page.locator('#messages')).toHaveClass(/history-filtered/);
+    await expect(composer).toBeFocused();
+  }
+});
+
+test('empty composer starts at the newest route and skips routes hidden during traversal', async ({ page }) => {
+  await mockBackend(page);
+  const history = [];
+  await page.route('**/prompts/recent**', r => r.fulfill({ json: {
+    items: ['#first@codex one', '#second@codex two', '#third@codex three'], history,
+  } }));
+  await page.goto('/');
+  await page.waitForFunction(() => promptHistoryLoaded);
+  await page.evaluate(() => clearTopicChip());
+  const composer = page.locator('#input');
+  await composer.press('ArrowLeft');
+  await expect(page.locator('#topic-chip')).toContainText('#first@codex');
+  history.push({ kind: 'route', key: '#second@codex', hidden: true, updated_at: Date.now() });
+  await page.evaluate(() => loadPromptHistory());
+  await composer.press('ArrowLeft');
+  await expect(page.locator('#topic-chip')).toContainText('#third@codex');
+  await composer.press('ArrowRight');
+  await expect(page.locator('#topic-chip')).toContainText('#first@codex');
+  await expect(page.locator('#autocomplete')).toBeHidden();
 });
 
 test('route history includes older database routes alongside saved and recent routes', async ({ page }) => {
@@ -292,6 +472,7 @@ test('route history includes older database routes alongside saved and recent ro
   })));
   await page.goto('/');
   await page.waitForFunction(() => typeof promptHistoryLoaded !== 'undefined' && promptHistoryLoaded);
+  await page.locator('#input').fill('#squid@codex');
   await page.locator('#input').press('ArrowLeft');
   const rows = page.locator('#autocomplete .ac-item');
   await expect(rows).toHaveCount(12);
@@ -321,14 +502,16 @@ test('deleting a recent route persists without removing its prompts', async ({ p
   const rows = page.locator('#autocomplete .ac-item');
   const removed = rows.filter({ hasText: '#squid@haiku!' });
   const other = rows.filter({ hasText: '#other@codex' });
-  await composer.press('ArrowLeft');
+  await page.locator('#input').fill('#squid@codex');
+  await page.locator('#input').press('ArrowLeft');
   await expect(other).toHaveClass(/selected/);
   await removed.getByRole('button', { name: 'Remove from history' }).click();
   await expect(removed).toHaveCount(0);
   await expect(other).toHaveClass(/selected/);
 
   await page.reload();
-  await composer.press('ArrowLeft');
+  await page.locator('#input').fill('#squid@codex');
+  await page.locator('#input').press('ArrowLeft');
   await expect(other).toBeVisible();
   await expect(removed).toHaveCount(0);
   await composer.press('Escape');
@@ -372,7 +555,8 @@ test('server history refresh updates the open route picker and preserves the dra
 
   await composer.fill('');
   await composer.press('Escape');
-  await composer.press('ArrowLeft');
+  await page.locator('#input').fill('#squid@codex');
+  await page.locator('#input').press('ArrowLeft');
   await expect(chip).toContainText('#newer@codex');
   history.push({ kind: 'route', key: '#newer@codex', value: '', hidden: true, updated_at: Date.now() });
   await page.evaluate(() => loadPromptHistory());
@@ -406,7 +590,8 @@ test('route autocomplete includes multi-head flow routes from prompt history', a
 
   const composer = page.locator('#input');
   await composer.focus();
-  await composer.press('ArrowLeft');
+  await page.locator('#input').fill('#squid@codex');
+  await page.locator('#input').press('ArrowLeft');
 
   await expect(page.locator('#autocomplete')).toHaveClass(/open/);
   await expect(page.locator('#autocomplete .ac-title')).toHaveText('Routes');
@@ -459,7 +644,7 @@ test('complex repeated-agent flow routes keep agent colors in chip and autocompl
   await expect(page.locator('#topic-chip')).toContainText('#squid');
 
   await composer.focus();
-  await composer.press('ArrowLeft');
+  await page.locator('#topic-chip').click();
 
   const routeItem = page.locator('#autocomplete .ac-item', { hasText: '#debug@qwen,@qwen!>#squid' });
   await expect(routeItem).toBeVisible();
@@ -481,7 +666,8 @@ test('route autocomplete opens for a non-fresh duplicate-head broadcast route', 
 
   const composer = page.locator('#input');
   await composer.focus();
-  await composer.press('ArrowLeft');
+  await page.locator('#input').fill('#squid@codex');
+  await page.locator('#input').press('ArrowLeft');
 
   await expect(page.locator('#autocomplete')).toHaveClass(/open/);
   await expect(page.locator('#autocomplete .ac-title')).toHaveText('Routes');
@@ -611,6 +797,9 @@ test('help menu documents route history arrow shortcuts', async ({ page }) => {
   await page.locator('#help-btn').click();
 
   await expect(page.locator('#help-panel')).toHaveClass(/open/);
+  await expect(page.locator('#help-content .help-mobile-only')).toContainText('swipe right for older routes and left for newer routes');
+  await expect(page.locator('#help-content')).toContainText('Swipe up in the empty message box to recall a prompt');
+  await expect(page.locator('#help-content')).toContainText('use short downward swipes to move to newer prompts');
   await expect(page.locator('#help-content')).toContainText('with empty input or only a route: browse recent routes');
   await expect(page.locator('#help-content')).toContainText('navigate autocomplete, route history, or prompt history');
   await expect(page.locator('#help-content')).toContainText('/bookmarks, /bm');
@@ -680,6 +869,34 @@ test('clicking a different-route item body inserts prompt only without changing 
   await expect(page.locator('#topic-chip')).toContainText('#squid@codex');
 });
 
+test('route history collapses loop counts from saved routes and prompts', async ({ page }) => {
+  await mockBackend(page);
+  await page.route('**/prompts/recent**', r => r.fulfill({ json: {
+    items: ['#other@codex*3 review', '#other@codex inspect'],
+    routes: [{ route: '#other@codex*5', prompt: 'retry' }],
+    history: [{ kind: 'route', key: '#other@codex*7', value: '#other@codex*7', updated_at: Date.now() }],
+  } }));
+  await page.addInitScript(() => localStorage.setItem('squid_sticky_chip', JSON.stringify({
+    topic: 'squid', agent: 'codex', adhoc: false, lookback: 0,
+  })));
+  await page.goto('/');
+  await page.waitForFunction(() => promptHistoryLoaded);
+  const chip = page.locator('#topic-chip');
+  const composer = page.locator('#input');
+  await composer.press('ArrowLeft');
+  await expect(chip).toContainText('#other@codex');
+  await expect(chip).not.toContainText('*');
+  await composer.press('ArrowRight');
+  await expect(chip).toContainText('#squid@codex');
+  await chip.click();
+  const routes = page.locator('#autocomplete .ac-route-btn').filter({ hasText: '#other@codex' });
+  await expect(routes).toHaveCount(1);
+  await expect(routes).toHaveText('#other@codex');
+  await composer.fill('#oth');
+  await expect(routes).toHaveCount(1);
+  await expect(routes).toHaveText('#other@codex');
+});
+
 test('loop prompt completion changes the route only when its route badge is clicked', async ({ page }) => {
   await mockBackend(page);
   await page.route('**/prompts/recent**', route => route.fulfill({ json: { items: [
@@ -702,6 +919,17 @@ test('loop prompt completion changes the route only when its route badge is clic
   await suggestion.getByRole('button', { name: 'Use prompt and switch to #other@codex!2*3' }).click();
   await expect(composer).toHaveValue('review the changes');
   await expect(chip).toContainText('#other@codex!2*3');
+  expect(await page.evaluate(() => recentRoutes.map(item => item.value))).toEqual(['#other@codex!']);
+  await chip.click();
+  await expect(composer).toHaveValue('#other@codex!2*3 review the changes');
+  await expect(page.locator('#autocomplete .ac-route-btn')).toHaveText(['#other@codex!']);
+  await composer.press('Enter');
+  await expect(chip).toContainText('#other@codex!2*3');
+  await expect(composer).toHaveValue('review the changes');
+  await chip.click();
+  await page.locator('#autocomplete .ac-route-btn').click();
+  await expect(chip).not.toContainText('*');
+  await expect(composer).toHaveValue('review the changes');
 });
 
 test('Tab completion inserts the prompt and preserves the current route', async ({ page }) => {

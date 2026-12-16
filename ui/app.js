@@ -18,6 +18,7 @@ const featureFlags = checkInstanceAccess()
 const messages     = document.getElementById('messages');
 const form         = document.getElementById('form');
 const input        = document.getElementById('input');
+let promptSwipeHistory = null;
 const scrollBtn    = document.getElementById('scroll-btn');
 const statsContent = document.getElementById('stats-content');
 const helpBtn      = document.getElementById('help-btn');
@@ -91,13 +92,18 @@ if ('serviceWorker' in navigator) {
 // isAtBottom() is strict, so a shrinking viewport (keyboard, composer growth)
 // would otherwise unpin a reader who was at the bottom.
 let messagesPinnedToBottom = true;
+let pendingBottomScrollTop = null;
 messages.addEventListener('scroll', () => {
-  messagesPinnedToBottom = isAtBottom();
+  // Content may grow between a bottom write and its queued scroll event.
+  // Only follow that write if the reader hasn't moved away from its offset.
+  const followsWrite = messagesPinnedToBottom && messages.scrollTop === pendingBottomScrollTop;
+  pendingBottomScrollTop = null;
+  messagesPinnedToBottom = isAtBottom() || followsWrite;
   updateScrollButtonVisibility();
 });
 // Follow the transcript edge as search, panels, and the composer change height.
 const scrollButtonLayoutObserver = new ResizeObserver(() => {
-  if (messagesPinnedToBottom) messages.scrollTop = messages.scrollHeight;
+  if (messagesPinnedToBottom) scrollToBottom(true);
   const chat = scrollBtn.parentElement;
   if (!chat.clientHeight) return;
   scrollBtn.style.bottom = `${chat.clientHeight - messages.offsetTop - messages.offsetHeight + 12}px`;
@@ -2637,6 +2643,7 @@ function _updateFilterBadge() {
   const badge = document.getElementById('filter-badge');
   const labelEl = document.getElementById('filter-badge-label');
   const scoped = hasHistoryFilterScope();
+  messages.classList.toggle('history-filtered', scoped || hasResponseOnlyFilter() || promptOnlyHistory || searchActive);
   document.getElementById('filter-scope-picker').hidden = !scoped;
   document.getElementById('filter-bar-clear').hidden = !scoped;
   document.getElementById('filter-bar-scope').value = searchScopeText(historyFilter);
@@ -2974,6 +2981,7 @@ async function loadHistory() {
   }
   const prevHeight = messages.scrollHeight;
   const fragment = document.createDocumentFragment();
+  const followFilteredPage = historyOffset === 0 && (hasHistoryFilterScope() || hasResponseOnlyFilter() || promptOnlyHistory) && isAtBottom();
   const bookmarkPage = historyOffset !== 0 && bookmarkOnlyHistory;
   const position = bookmarkPage ? captureTranscriptPosition() : null;
   if (historyOffset === 0) {
@@ -3025,6 +3033,7 @@ async function loadHistory() {
   } else {
     markHistoryBootstrapSettled();
   }
+  if (followFilteredPage) scrollToBottom(true);
   updateScrollButtonVisibility();
 }
 
@@ -3971,17 +3980,23 @@ function applyRouteTarget(routeTarget, prompt = '') {
   resizeComposer();
 }
 
+// A pass count belongs to a prompt, not to the route used for browsing.
+function historyRouteBase(route) {
+  const loop = parseLoopRoute(route);
+  return loop ? promptHistoryRoute(loop.topic, loop.agent, loop.adhoc) : route;
+}
+
 function recentRouteHistoryEntries() {
   const promptRoutes = serverRouteEntries.map(entry => {
     const key = `${normalizePromptHistoryRoute(entry.route).toLowerCase()}\0${entry.prompt}`;
-    return hiddenPromptKeys.has(key) ? { ...entry, prompt: '' } : entry;
+    return { ...entry, route: historyRouteBase(entry.route), prompt: hiddenPromptKeys.has(key) ? '' : entry.prompt };
   });
   for (const entry of promptHistory) {
     const { route, prompt } = splitPromptHistoryEntry(entry);
     if (!route) continue;
     const key = `${normalizePromptHistoryRoute(route).toLowerCase()}\0${prompt}`;
     if (hiddenPromptKeys.has(key)) continue;
-    promptRoutes.push({ route, prompt, time: promptHistoryTimes.get(key) || 0 });
+    promptRoutes.push({ route: historyRouteBase(route), prompt, time: promptHistoryTimes.get(key) || 0 });
   }
   const promptsByRoute = new Map();
   promptRoutes.sort((a, b) => b.time - a.time);
@@ -3990,14 +4005,15 @@ function recentRouteHistoryEntries() {
     const key = normalizePromptHistoryRoute(route).toLowerCase();
     if (!promptsByRoute.has(key)) promptsByRoute.set(key, prompt);
   }
-  const entries = recentRoutes.map(({ key, value, updated_at }) => ({
-    route: value, prompt: promptsByRoute.get(key) || '', time: updated_at,
-  }));
+  const entries = recentRoutes.map(({ value, updated_at }) => {
+    const route = historyRouteBase(value);
+    return { route, prompt: promptsByRoute.get(route.toLowerCase()) || '', time: updated_at };
+  });
   return entries.concat(promptRoutes).sort((a, b) => b.time - a.time);
 }
 
-function routeHistoryAutocompleteItems(currentRoute = '', lookback = 0) {
-  const normalizedCurrent = normalizePromptHistoryRoute(currentRoute);
+function routeHistoryTargets(currentRoute = '', lookback = 0) {
+  const normalizedCurrent = normalizePromptHistoryRoute(historyRouteBase(currentRoute));
   const items = [];
   const seen = new Set();
 
@@ -4009,20 +4025,7 @@ function routeHistoryAutocompleteItems(currentRoute = '', lookback = 0) {
     if (!current && hiddenRouteKeys.has(dedupeKey)) return;
     seen.add(dedupeKey);
     if (current && routeTarget.adhoc && !routeTarget.loopRoute) routeTarget.lookback = lookback;
-    items.push({
-      routeHtml: _acRouteHtml(routeKey),
-      routeSwitchIcon: false,
-      label: prompt ? `<span class="ac-history-prompt">${_acLastPrompt(prompt)}</span>` : '',
-      labelClass: 'ac-prompt-label',
-      rowClass: 'ac-prompt-row',
-      insert: '',
-      trail: false,
-      routeTarget,
-      routeHistory: true,
-      routeKey,
-      currentRoute: current,
-      deleteRouteKey: current ? null : dedupeKey,
-    });
+    items.push({ routeKey, routeTarget, prompt, currentRoute: current });
   };
 
   addRoute(normalizedCurrent, '', true);
@@ -4030,6 +4033,23 @@ function routeHistoryAutocompleteItems(currentRoute = '', lookback = 0) {
     addRoute(route, prompt);
   }
   return items;
+}
+
+function routeHistoryAutocompleteItems(currentRoute, lookback) {
+  return routeHistoryTargets(currentRoute, lookback).map(({ routeKey, routeTarget, prompt, currentRoute }) => ({
+    routeHtml: _acRouteHtml(routeKey),
+    routeSwitchIcon: false,
+    label: prompt ? `<span class="ac-history-prompt">${_acLastPrompt(prompt)}</span>` : '',
+    labelClass: 'ac-prompt-label',
+    rowClass: 'ac-prompt-row',
+    insert: '',
+    trail: false,
+    routeTarget,
+    routeHistory: true,
+    routeKey,
+    currentRoute,
+    deleteRouteKey: currentRoute ? null : routeKey.toLowerCase(),
+  }));
 }
 
 function appendMatchingRouteHistoryItems(items, prefix, seenRoutes = null) {
@@ -4086,6 +4106,23 @@ function composerRouteForRouteHistory() {
     return routeFromParsedInput(parseInput(value));
   }
   return currentPromptHistoryRoute();
+}
+
+// Keep the starting route first so reversing direction retraces the same list.
+let routeTraversal = null;
+function traverseRouteHistory(direction, source = 'keyboard') {
+  if (!routeTraversal || routeTraversal.chip !== stickyChip) {
+    routeTraversal = { start: historyRouteBase(currentPromptHistoryRoute()), lookback: stickyChip?.lookback, chip: stickyChip };
+  }
+  const { start, lookback, selected = normalizePromptHistoryRoute(start) } = routeTraversal;
+  const items = routeHistoryTargets(start, lookback);
+  if (!items.length) return false;
+  const index = items.findIndex(item => item.routeKey === selected);
+  const next = direction === 'previous' ? Math.min(index + 1, items.length - 1) : Math.max(index - 1, 0);
+  if (next === index) return true;
+  applyRouteTarget(items[next].routeTarget);
+  routeTraversal = { start, lookback, selected: items[next].routeKey, chip: stickyChip, source };
+  return true;
 }
 
 function openRouteHistoryAutocomplete(direction, currentRoute = composerRouteForRouteHistory(), lookback = 0) {
@@ -4155,7 +4192,7 @@ function queueComposerHistory(kind, key, value, hidden, { submitted = false, imp
 }
 
 function recordHistoryRoute(route) {
-  const value = normalizePromptHistoryRoute(route);
+  const value = normalizePromptHistoryRoute(historyRouteBase(route));
   if (!value) return;
   const key = value.toLowerCase();
   if (hiddenRouteKeys.has(key)) forgetLocalHistoryHide(HIDDEN_ROUTES_KEY, key);
@@ -4841,6 +4878,9 @@ function showCmdFeedback(text) {
 }
 
 function resizeComposer() {
+  if (promptSwipeHistory && input.value !== promptSwipeHistory.prompts[promptSwipeHistory.index]) {
+    endPromptSwipeHistory();
+  }
   if (currentView !== 'chat') return;
   input.style.height = '';
   if (input.value) input.style.height = `${input.scrollHeight}px`;
@@ -4927,6 +4967,7 @@ const pendingCodeRoots = new Set();
 form.addEventListener('submit', async (e) => {
   e.preventDefault();
   if (uploadingPastedImages) return;
+  endPromptSwipeHistory();
   reportComposerError('');
   // Resolve command availability before parseInput/parseCommand classify /pair.
   await featureFlags;
@@ -5523,12 +5564,121 @@ window.addEventListener('storage', event => {
 window.addEventListener('pagehide', saveComposerDraft);
 window.addEventListener('resize', resizeComposer);
 window.visualViewport?.addEventListener('resize', resizeComposer);
-input.addEventListener('input', () => handleComposerInput());
+const inputArea = document.getElementById('input-area');
+// Touch-action must be set before pointerdown for native chip scrolling.
+function updateChipOverflow() {
+  topicChipEl.classList.toggle('is-overflowing', topicChipEl.scrollWidth > topicChipEl.clientWidth);
+}
+new ResizeObserver(updateChipOverflow).observe(topicChipEl);
+new MutationObserver(updateChipOverflow).observe(topicChipEl, {
+  childList: true, subtree: true, characterData: true,
+});
+
+let composerSwipe = null;
+
+function endPromptSwipeHistory() {
+  promptSwipeHistory = null;
+  input.classList.remove('browsing-prompt-history');
+}
+
+function canSwipePromptHistory() {
+  return !input.value ||
+    input.value === promptSwipeHistory?.prompts[promptSwipeHistory.index];
+}
+
+function swipePromptHistory(older) {
+  if (!promptSwipeHistory || !input.value) {
+    if (!older) return false;
+    // Swipe recall keeps the current route, so equal prompt text is one stop.
+    const recent = matchingPromptHistory('', Infinity);
+    // Match textarea.value so CRLF prompts remain swipeable after recall.
+    const prompts = [...new Set(recent.map(entry => splitPromptHistoryEntry(entry).prompt.replace(/\r\n?/g, '\n')))];
+    if (!prompts.length) return false;
+    promptSwipeHistory = { prompts, index: -1, draft: input.value };
+  }
+
+  const history = promptSwipeHistory;
+  history.index = Math.min(history.index + (older ? 1 : -1), history.prompts.length - 1);
+  if (history.index < 0) {
+    input.value = history.draft;
+    endPromptSwipeHistory();
+  } else {
+    input.value = history.prompts[history.index];
+    input.classList.add('browsing-prompt-history');
+  }
+  input.setSelectionRange(input.value.length, input.value.length);
+  resizeComposer();
+  return true;
+}
+
+function handleDownwardPromptSwipe(event, start, touch) {
+  if (start.handled) {
+    if (event.cancelable) event.preventDefault();
+    return true;
+  }
+  if (!start.canBrowsePrompts || !promptSwipeHistory || !canSwipePromptHistory()) return false;
+  const dx = touch.clientX - start.clientX;
+  const dy = touch.clientY - start.clientY;
+  if (dy < 6 || dy < Math.abs(dx) * 1.4) return false;
+
+  // Claim the downward pan before the browser takes over at the bottom edge.
+  if (event.cancelable) event.preventDefault();
+  if (dy < 12) return false;
+  start.handled = swipePromptHistory(false);
+  return start.handled;
+}
+
+// Native scrolling can cancel pointer events before a touch ends.
+// A second finger can land outside the composer and lift before the first.
+document.addEventListener('touchstart', e => {
+  if (e.touches.length > 1) composerSwipe = null;
+}, { capture: true, passive: true });
+inputArea.addEventListener('touchstart', e => {
+  composerSwipe = null;
+  if (e.touches.length !== 1 || pastedImages.size || acOpen) return;
+  const canBrowsePrompts = (e.target === input || !!promptSwipeHistory) && canSwipePromptHistory();
+  if (input.value && !canBrowsePrompts) return;
+  if (!promptSwipeHistory && topicChipEl.contains(e.target) && topicChipEl.classList.contains('is-overflowing')) return;
+  const touch = e.touches[0];
+  if (touch.clientX < 24 || touch.clientX > window.innerWidth - 24) return;
+  composerSwipe = { identifier: touch.identifier, clientX: touch.clientX, clientY: touch.clientY, canBrowsePrompts };
+}, { passive: true });
+inputArea.addEventListener('touchmove', e => {
+  const start = composerSwipe;
+  const touch = e.changedTouches[0];
+  if (!start || e.touches.length !== 1 || !touch || touch.identifier !== start.identifier || pastedImages.size || acOpen) return;
+  handleDownwardPromptSwipe(e, start, touch);
+}, { passive: false });
+inputArea.addEventListener('touchcancel', () => { composerSwipe = null; });
+inputArea.addEventListener('touchend', e => {
+  const start = composerSwipe;
+  composerSwipe = null;
+  if (!start || e.touches.length || pastedImages.size || acOpen) return;
+  const end = e.changedTouches[0];
+  if (!end || end.identifier !== start.identifier) return;
+  if (handleDownwardPromptSwipe(e, start, end)) return;
+  const dx = end.clientX - start.clientX;
+  const dy = end.clientY - start.clientY;
+  if (e.target === input && start.canBrowsePrompts && canSwipePromptHistory() && -dy >= 28 && -dy >= Math.abs(dx) * 1.75) {
+    if (swipePromptHistory(true) && e.cancelable) e.preventDefault();
+  } else if (!input.value && Math.abs(dx) >= 48 && Math.abs(dx) >= Math.abs(dy) * 1.5) {
+    if (e.cancelable) e.preventDefault();
+    traverseRouteHistory(dx > 0 ? 'previous' : 'next', 'touch');
+  }
+}, { passive: false });
+
+input.addEventListener('input', () => {
+  routeTraversal = null;
+  endPromptSwipeHistory();
+  handleComposerInput();
+});
 document.addEventListener('selectionchange', () => {
   if (document.activeElement === input) _maybeCollapseExpandedSlug();
 });
 
 input.addEventListener('blur', () => {
+  // Dismissing the keyboard between swipes must preserve the return path.
+  if (routeTraversal?.source !== 'touch') routeTraversal = null;
   _maybeCollapseExpandedSlug(true);
 });
 
@@ -5695,7 +5845,7 @@ input.addEventListener('keydown', (e) => {
   }
   if (!acOpen && composerHasOnlyRoute() && (e.key === 'ArrowLeft' || e.key === 'ArrowRight')) {
     const direction = e.key === 'ArrowLeft' ? 'previous' : 'next';
-    if (openRouteHistoryAutocomplete(direction)) {
+    if (input.value ? openRouteHistoryAutocomplete(direction) : traverseRouteHistory(direction)) {
       e.preventDefault();
       return;
     }
@@ -5715,7 +5865,11 @@ input.addEventListener('keydown', (e) => {
   if (e.key === 'Enter' && !e.shiftKey && !e.isComposing && !window.matchMedia('(pointer: coarse)').matches) {
     e.preventDefault();
     if (editingExpandedSlug && acOpen && acItems[acSel]?.routeHistory) {
-      _acSelect(acSel);
+      // Enter confirms an unchanged expanded loop. Picking its history row uses the base route.
+      const tag = input.value.split(' ', 1)[0];
+      const loop = acItems[acSel].currentRoute && tag === originalExpandedRoute?.tag
+        ? parseLoopRoute(tag) : null;
+      _acSelect(acSel, loop);
       return;
     }
     form.requestSubmit();
@@ -11651,6 +11805,7 @@ function isAtBottom() {
 function scrollToBottom(force = false) {
   if (force || isAtBottom()) {
     messages.scrollTop = messages.scrollHeight;
+    pendingBottomScrollTop = messages.scrollTop;
     messagesPinnedToBottom = true;
   }
 }
@@ -17613,7 +17768,7 @@ function _acRender(items, title = 'Suggestions', selectedIndex = 0, stashTab = n
   }
 }
 
-function _acSelect(idx) {
+function _acSelect(idx, confirmedLoop = null) {
   if (idx < 0 || idx >= acItems.length) return;
   const item = acItems[idx];
   hideAutocomplete();
@@ -17643,8 +17798,8 @@ function _acSelect(idx) {
   }
   if (item.routeTarget) {
     const separator = editingExpandedSlug ? input.value.indexOf(' ') : -1;
-    applyRouteTarget(item.routeTarget, separator >= 0 ? input.value.slice(separator + 1) : '');
-    recordHistoryRoute(item.routeTarget.loopRoute || currentPromptHistoryRoute());
+    applyRouteTarget(confirmedLoop || item.routeTarget, separator >= 0 ? input.value.slice(separator + 1) : '');
+    recordHistoryRoute(currentPromptHistoryRoute());
     input.focus();
     return;
   }
@@ -24144,6 +24299,15 @@ window.addEventListener('message', event => {
   _navigateDocumentLink(event.data.href, params.get('path'));
 });
 
+// Keep the loaded history and reading position alive across external visits.
+messages.addEventListener('click', e => {
+  const link = e.target.closest('a[href]');
+  if (e.defaultPrevented || !link || link.hasAttribute('download')) return;
+  if (!['http:', 'https:'].includes(link.protocol) || link.origin === location.origin) return;
+  link.target = '_blank';
+  link.relList.add('noopener', 'noreferrer');
+});
+
 document.addEventListener('click', e => {
   const a = e.target.closest('a');
   if (e.defaultPrevented || !a || a.hasAttribute('download') || a.target === '_blank') return;
@@ -24243,9 +24407,20 @@ document.querySelectorAll('.creds-bookmarklet').forEach(a => {
 // ── tab visibility recovery ───────────────────────────────────────────────────
 // When the user switches away and back, keep following the current streaming
 // state only if the user was already reading at the bottom.
-let _messagesAtBottomBeforeHide = true;
+let hiddenTranscript = null;
+function rememberTranscript() {
+  if (hiddenTranscript || currentView !== 'chat' || !messages.clientHeight) return;
+  hiddenTranscript = { generation: historyGeneration, position: captureTranscriptPosition(), paneTop: messages.getBoundingClientRect().top };
+}
 function recoverForegroundState() {
   if (!document.hidden) {
+    const saved = hiddenTranscript;
+    hiddenTranscript = null;
+    if (saved && saved.generation === historyGeneration && currentView === 'chat') {
+      // On return, keep the row at the same offset within the resized chat pane.
+      if (saved.position.anchor) saved.position.anchorTop += messages.getBoundingClientRect().top - saved.paneTop;
+      restoreTranscriptPosition(saved.position);
+    }
     void checkInstanceAccess();
     scheduleComposerHistoryRefresh();
   }
@@ -24263,15 +24438,10 @@ function recoverForegroundState() {
   }
 }
 document.addEventListener('visibilitychange', () => {
-  if (document.hidden) {
-    _messagesAtBottomBeforeHide = isAtBottom();
-  } else {
-    if (_messagesAtBottomBeforeHide) {
-      messages.scrollTop = messages.scrollHeight;
-    }
-    recoverForegroundState();
-  }
+  if (document.hidden) rememberTranscript();
+  else recoverForegroundState();
 });
+window.addEventListener('pagehide', rememberTranscript);
 window.addEventListener('pageshow', recoverForegroundState);
 
 // ── bookmarklet credential import ─────────────────────────────────────────────

@@ -13,6 +13,39 @@ async function setup(page) {
   await routeHealth(page, r => r.fulfill({ json: { status: 'ok', backends: {} } }));
   await installConnectionSocket(page);
 }
+for (const width of [390, 1280]) {
+  test(`filtered history follows late row growth until the reader scrolls up at ${width}px`, async ({ page }) => {
+    await page.setViewportSize({ width, height: 740 });
+    await setup(page);
+    await page.route('**/history?**', r => r.fulfill({ json: {
+      items: Array.from({ length: 12 }, (_, i) => item(50 - i)), has_more: false,
+    } }));
+    await page.goto('/');
+    await page.evaluate(() => Promise.all([historyBootstrapSettled, bootBannerSettled]));
+    const gaps = await page.evaluate(async () => {
+      const settle = () => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+      const gap = () => messages.scrollHeight - messages.clientHeight - messages.scrollTop;
+      filterByAgent('squid', 'claude');
+      await firstHistoryPage;
+      const row = messages.querySelector('.assistant');
+      // Grow before the scroll event from inserting the first page is delivered.
+      row.style.paddingBottom = '60px';
+      const growth = gap();
+      await settle();
+      const settled = gap();
+      messages.scrollTop -= 20;
+      const reading = messages.scrollTop;
+      await settle();
+      row.style.paddingBottom = '100px';
+      await settle();
+      return { growth, settled, reading, after: messages.scrollTop };
+    });
+    expect(gaps.growth).toBeGreaterThan(10);
+    expect(gaps.settled).toBeLessThanOrEqual(1);
+    expect(gaps.after).toBe(gaps.reading);
+  });
+}
+
 test('failed history sync preserves messages and recovery displays latest without duplicates', async ({ page }) => {
   await setup(page);
   let latest = 1, fail = false;

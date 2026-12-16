@@ -162,11 +162,20 @@ test('response images open a zoomable viewer and return focus on close', async (
   await expect(canvas).toHaveCSS('transform', 'none');
   await page.setViewportSize({ width: 390, height: 844 });
   await expect.poll(() => viewer.boundingBox()).toEqual({ x: 0, y: 0, width: 390, height: 844 });
+  const closeBounds = await close.boundingBox();
+  expect(390 - closeBounds.x - closeBounds.width).toBeLessThan(16);
+  expect(closeBounds.y).toBeLessThan(16);
   const imageBounds = await viewer.getByRole('img', { name: 'Example image' }).boundingBox();
   expect(imageBounds.x * 2 + imageBounds.width).toBeCloseTo(390, 0);
   const previewBounds = await viewport.boundingBox();
   expect(imageBounds.y * 2 + imageBounds.height).toBeCloseTo(previewBounds.y * 2 + previewBounds.height, 0);
-  await viewer.getByRole('button', { name: 'Close', exact: true }).click();
+  await viewer.getByRole('button', { name: 'Zoom in' }).click();
+  await expect(close).toBeVisible();
+  expect(await close.boundingBox()).toEqual(closeBounds);
+  await viewport.press('ArrowRight');
+  await expect(canvas).toHaveCSS('transform', 'matrix(1.25, 0, 0, 1.25, 32, 0)');
+  expect(await close.boundingBox()).toEqual(closeBounds);
+  await close.click();
   await expect(viewer).toHaveCount(0);
 });
 
@@ -1892,6 +1901,24 @@ test.describe('response bubble', () => {
     expect(href).not.toContain('/localfile?path=');
   });
 
+  test('external links leave the loaded transcript open at the reading position', async ({ page }) => {
+    await page.context().route('https://example.org/article', route => route.fulfill({ body: 'Article' }));
+    await page.evaluate(() => {
+      messages.innerHTML = '<div style="min-height: 120px"></div><a href="https://example.org/article">Article</a><div style="min-height: 2000px"></div>';
+      messages.scrollTop = 80;
+      messages.dispatchEvent(new Event('scroll'));
+    });
+    const popup = page.waitForEvent('popup');
+    await page.getByRole('link', { name: 'Article' }).click();
+    const article = await popup;
+    await expect(article).toHaveURL('https://example.org/article');
+    await article.close();
+    const pane = page.locator('#messages');
+    expect(await pane.evaluate(el => el.scrollTop)).toBe(80);
+    await pane.evaluate(el => { el.scrollTop -= 40; });
+    expect(await pane.evaluate(el => el.scrollTop)).toBe(40);
+  });
+
   test('returning from another tab preserves scrolled-up chat position', async ({ page }) => {
     await page.evaluate(() => {
       const messages = document.getElementById('messages');
@@ -1908,9 +1935,23 @@ test.describe('response bubble', () => {
 
     const before = await page.locator('#messages').evaluate(el => el.scrollTop);
     await setPageHidden(page, true);
+    const growth = await page.locator('#messages').evaluate(el => {
+      const height = el.scrollHeight;
+      const row = document.createElement('div');
+      row.style.minHeight = '90px';
+      el.prepend(row);
+      // The chat header can change height while the page is hidden.
+      el.style.marginTop = '36px';
+      el.scrollTop = el.scrollHeight;
+      return el.scrollHeight - height;
+    });
     await setPageHidden(page, false);
 
-    await expect.poll(() => page.locator('#messages').evaluate(el => el.scrollTop)).toBe(before);
+    const pane = page.locator('#messages');
+    await expect.poll(() => pane.evaluate(el => el.scrollTop)).toBe(before + growth);
+    await pane.evaluate(el => { el.scrollTop -= 60; });
+    await page.evaluate(() => window.dispatchEvent(new Event('pageshow')));
+    await expect.poll(() => pane.evaluate(el => el.scrollTop)).toBe(before + growth - 60);
   });
 
   test('mobile scroll-to-bottom button stays above composer controls', async ({ page }) => {

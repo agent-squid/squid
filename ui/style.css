@@ -1605,6 +1605,7 @@ body {
 .gitdiff-revert-all-btn:hover:not(:disabled) { color: #c0a060; border-color: #c0a060; opacity: 1; }
 .gitdiff-revert-all-btn:disabled { opacity: 0.3; cursor: default; }
 .tool-block-history { align-self: flex-start; max-width: 90%; width: 90%; }
+#messages.history-filtered > .boot-banner { display: none; }
 .boot-banner {
   align-self: center;
   text-align: center;
@@ -3822,6 +3823,7 @@ button.fv-favorite-star:hover:not(:disabled) { color: var(--accent); }
     padding: 0.3rem 0.45rem;
   }
   #file-modal-header .fv-header-actions {
+    grid-area: 1 / 2;
     justify-content: flex-end;
     flex-wrap: wrap;
     min-width: 0;
@@ -5332,6 +5334,12 @@ button.fv-favorite-star:hover:not(:disabled) { color: var(--accent); }
   font-variation-settings: 'FILL' 0, 'wght' 400, 'GRAD' 0, 'opsz' 20;
   flex-shrink: 0;
 }
+#input-area:has(#input:placeholder-shown),
+#input-area:has(#input:placeholder-shown) #topic-chip:not(.is-overflowing) { touch-action: pan-y pinch-zoom; }
+#input-area:has(#input.browsing-prompt-history),
+#input-area:has(#input.browsing-prompt-history) #topic-chip { touch-action: pan-x pinch-zoom; }
+#input:placeholder-shown,
+#input.browsing-prompt-history { touch-action: pinch-zoom; }
 #input {
   align-self: stretch;
   background: none;

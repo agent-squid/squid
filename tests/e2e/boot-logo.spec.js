@@ -99,6 +99,32 @@ test('boot logo variants: art, squid-only, talking-squid', async ({ page }) => {
   await expect(page.locator('.boot-logo-talking-squid .boot-logo-bubble')).toHaveText('More Done, Less Tokens.');
 });
 
+test('filtered history hides the boot banner until the filter clears', async ({ page }) => {
+  await mockBoot(page, 2);
+  await page.goto('/');
+  const banner = page.locator('#messages > .boot-banner');
+  await expect(banner).toBeVisible();
+  await page.evaluate(() => reloadHistory({ topic: 'squid' }));
+  await expect(banner).toBeHidden();
+  await page.evaluate(() => clearFilter());
+  await expect(banner).toBeVisible();
+});
+
+test('prompts-only and keyword searches hide the banner without a route scope', async ({ page }) => {
+  await mockBoot(page, 2);
+  await page.goto('/');
+  const banner = page.locator('#messages > .boot-banner');
+  await expect(banner).toBeVisible();
+  await page.evaluate(() => togglePromptOnlyHistory());
+  await expect(banner).toBeHidden();
+  await page.evaluate(() => togglePromptOnlyHistory());
+  await expect(banner).toBeVisible();
+  await page.evaluate(() => startSearch('needle'));
+  await expect(banner).toBeHidden();
+  await page.evaluate(() => clearSearch());
+  await expect(banner).toBeVisible();
+});
+
 test('narrow load settles at the bottom of the boot banner', async ({ page }) => {
   await page.setViewportSize({ width: 390, height: 700 });
   await mockBoot(page, 2);
