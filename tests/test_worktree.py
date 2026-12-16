@@ -6,6 +6,7 @@ Each test gets a fresh temp Git repo so there's no shared state.
 import asyncio
 import os
 import subprocess
+import threading
 from pathlib import Path
 
 import pytest
@@ -732,6 +733,43 @@ def test_cleanup_worktrees_marks_promotion_failures_and_skips_later(tmp_path, mo
 # admission settlement
 # ---------------------------------------------------------------------------
 
+def test_resubmit_during_cleanup_settles_cancelled_turn_once(tmp_path, monkeypatch):
+    monkeypatch.setattr("agent.runners.get_active_msg_ids", lambda: set())
+    monkeypatch.setattr(worktree_mod, "_CLEANUP_GRACE_SECONDS", 0)
+    stats_db.init_db()
+    repo = init_repo(tmp_path / "repo")
+    wt = ensure_worktree(repo, "admit", "901")
+    stats_db.save_worktree("admit", "901", str(repo), str(wt), branch_name("admit", "901"))
+    (wt / "turn.txt").write_text("ready\n")
+
+    # Force both workers to see the same pending record before either settles it.
+    barrier = threading.Barrier(2, timeout=5)
+    read_records = stats_db.get_all_worktrees_for_topic
+
+    def simultaneous_read(topic):
+        records = read_records(topic)
+        barrier.wait()
+        return records
+
+    calls = []
+
+    def count_sync(*args):
+        calls.append(args)
+        return sync_after_turn(*args)
+
+    monkeypatch.setattr(stats_db, "get_all_worktrees_for_topic", simultaneous_read)
+    monkeypatch.setattr(worktree_mod, "sync_after_turn", count_sync)
+
+    async def race():
+        return await asyncio.gather(cleanup_worktrees("admit"), settle_worktrees_before_turn("admit", [repo]))
+
+    assert asyncio.run(race()) == [{}, []]
+    assert len(calls) == 1
+    assert (repo / "turn.txt").read_text() == "ready\n"
+    assert not wt.exists()
+    assert stats_db.get_worktrees("admit", "901") == []
+
+
 def test_settle_worktrees_before_turn_promotes_pending_without_grace(tmp_path, monkeypatch):
     monkeypatch.setattr("agent.runners.get_active_msg_ids", lambda: set())
     monkeypatch.setattr("agent.worktree._CLEANUP_GRACE_SECONDS", 0)
@@ -780,6 +818,25 @@ def test_settle_worktrees_before_turn_skips_active_prior_turn(tmp_path, monkeypa
     assert not (repo / "turn.txt").exists()
     assert wt.exists()
     assert stats_db.get_worktrees("admit", "902")
+
+
+@pytest.mark.parametrize("status", ["conflict", "promotion_failed"])
+def test_admission_rechecks_blocker_after_topic_scan(tmp_path, monkeypatch, status):
+    monkeypatch.setattr("agent.runners.get_active_msg_ids", lambda: set())
+    stats_db.init_db()
+    repo = init_repo(tmp_path / "repo")
+    wt = ensure_worktree(repo, "admit", "904")
+    stats_db.save_worktree("admit", "904", str(repo), str(wt), branch_name("admit", "904"), status=status)
+    snapshot = stats_db.get_all_worktrees_for_topic("admit")
+    monkeypatch.setattr(stats_db, "get_all_worktrees_for_topic", lambda topic: snapshot)
+
+    blockers = asyncio.run(settle_worktrees_before_turn("admit", [repo]))
+    assert [blocker["status"] for blocker in blockers] == [status]
+
+    remove_worktree(repo, "admit", "904")
+    stats_db.mark_worktree_status("admit", "904", str(repo), "discarded")
+    assert asyncio.run(settle_worktrees_before_turn("admit", [repo])) == []
+    assert stats_db.get_worktrees("admit", "904")[0]["status"] == "discarded"
 
 
 def test_settle_worktrees_before_turn_surfaces_conflict(tmp_path, monkeypatch):

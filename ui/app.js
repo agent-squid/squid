@@ -6731,6 +6731,7 @@ async function sendMessage(text, opts = {}) {
   thinkingContent.className = 'thinking-live';
   thinkingBubble.appendChild(thinkingContent);
   messages.appendChild(thinkingBubble);
+  if (!liveHiddenByScope) refreshDateDividers();
   const thinkingLoader = addLoader(thinkingContent);
   let statusBuf = '';
   let raw = '';
@@ -9996,6 +9997,7 @@ function insertCompletedHistoryItem(item, { reconcile = false, followBottom = is
   const anchorAboveViewport = !!anchor && anchor.getBoundingClientRect().top < messages.getBoundingClientRect().top;
   const repos = new Set([...fragment.querySelectorAll('.tool-block[data-repo]')].map(block => block.dataset.repo));
   messages.insertBefore(fragment, anchor || null);
+  refreshDateDividers();
   if (repos.size) refreshAllRevertButtons({ force: true, repos });
   restoreBootBannerPositions();
   // Snapshot rows reconcile the bounded HTTP history already on screen. They
@@ -10086,6 +10088,7 @@ function insertPendingHistoryItem(item) {
   const anchor = historyInsertionAnchor(key);
   const anchorAboveViewport = !!anchor && anchor.getBoundingClientRect().top < messages.getBoundingClientRect().top;
   messages.insertBefore(bubble, anchor || null);
+  refreshDateDividers();
   if (wasAtBottom) scrollToRevealBubble(bubble);
   else if (anchorAboveViewport) messages.scrollTop += messages.scrollHeight - previousHeight;
   return bubble;
@@ -10106,6 +10109,7 @@ async function replacePendingWithStoredItem(item, wipBubble, onStored = null, on
     const rows = bookmarkOnlyHistory ? liveGroupElements(wipBubble) : [wipBubble];
     rows.forEach(row => row.remove());
     if (!shouldShowNewResponse(data)) {
+      refreshDateDividers();
       restoreTranscriptPosition(position);
       return;
     }
@@ -11852,16 +11856,25 @@ function fmtDate(d) {
 
 function refreshDateDividers() {
   document.querySelectorAll('#messages .date-divider').forEach(el => el.remove());
-  const bubbles = [...document.querySelectorAll('#messages .history-item[data-ts]')];
+  // A live prompt may remain on screen after its thinking row is replaced.
+  const bubbles = messages.querySelectorAll(
+    ':scope > :is(.history-item[data-ts], .msg.user[data-ts], .msg-thinking[data-order-at]):not(.live-hidden)'
+  );
   let lastKey = null;
   for (const el of bubbles) {
-    const d = new Date(el.dataset.ts);
+    // A server timestamp can cross midnight relative to the local prompt.
+    // Keep the group together under the date shown on the prompt.
+    if (el.classList.contains('msg-thinking') &&
+        liveGroupElements(el).some(row => row.matches('.msg.user[data-ts]'))) continue;
+    const d = new Date(el.dataset.ts || el.dataset.orderAt);
     const key = `${d.getFullYear()}-${d.getMonth()}-${d.getDate()}`;
     if (key !== lastKey) {
       const div = document.createElement('div');
       div.className = 'date-divider history-item';
       div.textContent = fmtDate(d);
-      el.before(div);
+      const previous = el.previousElementSibling;
+      const anchor = previous?.classList.contains('route-chain-marker') ? previous : el;
+      anchor.before(div);
       lastKey = key;
     }
   }
@@ -11870,6 +11883,7 @@ function refreshDateDividers() {
 function addTimestamp(afterEl, isoStr, alignRight = false) {
   if (!isoStr) return null;
   const el = document.createElement('div');
+  if (alignRight) afterEl.dataset.ts = isoStr;
   el.className = 'msg-time' + (alignRight ? ' right' : '');
   el.textContent = fmtTime(isoStr);
   afterEl.after(el);

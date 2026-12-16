@@ -23,6 +23,8 @@ function setup(initial = {}, localStorage = makeStorage(initial)) {
     _sessionIds: {},
     _memoryCache: {},
     pendingCartContextByRoute: new Map(),
+    pastedImages: new Set(),
+    uploadingPastedImages: false,
     pendingAttachmentCounts: new Map(),
     pendingAttachmentsByRoute: new Map(),
     pinPanel: { classList: { contains: () => false } },

@@ -46,15 +46,16 @@ _CLEANUP_GRACE_SECONDS = 30
 # shared mutable state across every turn (including parallel adhoc turns) of
 # a topic, unlike the per-turn worktrees which never overlap.
 _repo_locks_guard = threading.Lock()
-_repo_locks: dict[str, threading.Lock] = {}
+_repo_locks: dict[str, threading.RLock] = {}
 
 
-def _lock_for(repo_root: Path) -> threading.Lock:
+def _lock_for(repo_root: Path) -> threading.RLock:
     key = str(repo_root.resolve())
     with _repo_locks_guard:
         lock = _repo_locks.get(key)
         if lock is None:
-            lock = threading.Lock()
+            # Settlement calls sync and removal while holding this same lock.
+            lock = threading.RLock()
             _repo_locks[key] = lock
         return lock
 
@@ -456,14 +457,15 @@ def remove_worktree(repo_root: Path, topic: str, agent: str) -> None:
     `git worktree remove`. The integration worktree used for conflict
     resolution is still a real, disposable, Squid-internal git worktree.
     """
-    from .task_workspaces import check_destination
-    check_destination(repo_root, topic, agent)
-    wt = worktree_path(repo_root, topic, agent)
-    integration_wt = integration_worktree_path(repo_root, topic, agent)
-    _run_git(repo_root, "worktree", "remove", "--force", str(integration_wt), check=False)
-    shutil.rmtree(wt, ignore_errors=True)
-    _run_git(repo_root, "update-ref", "-d", base_ref_name(topic, agent), check=False)
-    log.info("worktree removed: %s", wt)
+    with _lock_for(repo_root):
+        from .task_workspaces import check_destination
+        check_destination(repo_root, topic, agent)
+        wt = worktree_path(repo_root, topic, agent)
+        integration_wt = integration_worktree_path(repo_root, topic, agent)
+        _run_git(repo_root, "worktree", "remove", "--force", str(integration_wt), check=False)
+        shutil.rmtree(wt, ignore_errors=True)
+        _run_git(repo_root, "update-ref", "-d", base_ref_name(topic, agent), check=False)
+        log.info("worktree removed: %s", wt)
 
 
 def _build_commit_message(
@@ -773,6 +775,37 @@ def _seconds_since(iso_ts: str) -> float:
     return (datetime.now(timezone.utc) - dt).total_seconds()
 
 
+def _settle_record(topic: str, rec: dict, *, admission: bool) -> tuple[str, list[str]]:
+    """Serialize competing sweeps and admissions through the registry update."""
+    from .stats_db import delete_worktree, get_worktrees, mark_worktree_status
+
+    root, key = rec["repo_root"], rec["agent"]
+    repo = Path(root)
+    with _lock_for(repo):
+        current = next((row for row in get_worktrees(topic, key) if row["repo_root"] == root), None)
+        if current is None:
+            return "removed", []
+        status = current.get("status") or "pending"
+        if status in {"conflict", "promotion_failed", "discarded", "resolved"}:
+            return status, []
+        if admission and status == "synced":
+            return status, []
+        if (not admission or status == "active") and _seconds_since(current["last_used_at"]) < _CLEANUP_GRACE_SECONDS:
+            return status, []
+        try:
+            conflicts = [] if status == "synced" else sync_after_turn(repo, topic, key, None)
+            if conflicts:
+                mark_worktree_status(topic, key, root, "conflict")
+                return "conflict", conflicts
+            remove_worktree(repo, topic, key)
+            delete_worktree(topic, key, root)
+            return "removed", []
+        except Exception:
+            mark_worktree_status(topic, key, root, "promotion_failed")
+            log.exception("worktree settlement failed for %s topic=%s key=%s", root, topic, key)
+            return "promotion_failed", []
+
+
 async def cleanup_worktrees(topic: str) -> dict[str, list[str]]:
     """
     Best-effort sweep: sync and remove worktrees left over from finished turns.
@@ -785,14 +818,12 @@ async def cleanup_worktrees(topic: str) -> dict[str, list[str]]:
     has wound down. Worktrees with unresolved merge conflicts are kept alive.
     """
     from .runners import get_active_msg_ids
-    from .stats_db import get_all_worktrees_for_topic, delete_worktree, mark_worktree_status
+    from .stats_db import get_all_worktrees_for_topic
 
-    active = get_active_msg_ids()
     records = await asyncio.to_thread(get_all_worktrees_for_topic, topic)
     conflicts: dict[str, list[str]] = {}
 
     for rec in records:
-        repo_root = Path(rec["repo_root"])
         wt_key = rec["agent"]
         if rec.get("status") in {"conflict", "promotion_failed", "discarded", "resolved"}:
             log.debug(
@@ -801,31 +832,16 @@ async def cleanup_worktrees(topic: str) -> dict[str, list[str]]:
             )
             continue
         try:
-            if int(wt_key) in active:
+            if int(wt_key) in get_active_msg_ids():
                 log.debug("worktree skip — turn still active: topic=%s key=%s", topic, wt_key)
                 continue
         except (ValueError, TypeError):
             pass  # non-numeric wt_key: pre-dates per-turn keying, treat as orphan
         if _seconds_since(rec["last_used_at"]) < _CLEANUP_GRACE_SECONDS:
             continue
-        try:
-            if rec.get("status") == "synced":
-                await asyncio.to_thread(remove_worktree, repo_root, topic, wt_key)
-                await asyncio.to_thread(delete_worktree, topic, wt_key, rec["repo_root"])
-                continue
-
-            conflict_files = await asyncio.to_thread(
-                sync_after_turn, repo_root, topic, wt_key, None
-            )
-            if conflict_files:
-                await asyncio.to_thread(mark_worktree_status, topic, wt_key, rec["repo_root"], "conflict")
-                conflicts[rec["repo_root"]] = conflict_files
-            else:
-                await asyncio.to_thread(remove_worktree, repo_root, topic, wt_key)
-                await asyncio.to_thread(delete_worktree, topic, wt_key, rec["repo_root"])
-        except Exception:
-            await asyncio.to_thread(mark_worktree_status, topic, wt_key, rec["repo_root"], "promotion_failed")
-            log.exception("worktree cleanup failed for %s topic=%s key=%s", repo_root, topic, wt_key)
+        _, files = await asyncio.to_thread(_settle_record, topic, rec, admission=False)
+        if files:
+            conflicts[rec["repo_root"]] = files
 
     return conflicts
 
@@ -841,13 +857,12 @@ async def settle_worktrees_before_turn(topic: str, repo_roots: list[Path]) -> li
     pending worktrees are removed from the registry before this returns.
     """
     from .runners import get_active_msg_ids
-    from .stats_db import get_all_worktrees_for_topic, delete_worktree, mark_worktree_status
+    from .stats_db import get_all_worktrees_for_topic
 
     wanted = {str(p.resolve()) for p in repo_roots}
     if not wanted:
         return []
 
-    active = get_active_msg_ids()
     blockers: list[dict] = []
     records = await asyncio.to_thread(get_all_worktrees_for_topic, topic)
     for rec in records:
@@ -867,7 +882,7 @@ async def settle_worktrees_before_turn(topic: str, repo_roots: list[Path]) -> li
         }
 
         try:
-            if int(wt_key) in active:
+            if int(wt_key) in get_active_msg_ids():
                 continue
         except (ValueError, TypeError):
             pass
@@ -879,30 +894,17 @@ async def settle_worktrees_before_turn(topic: str, repo_roots: list[Path]) -> li
             )
             continue
 
-        if status in {"conflict", "promotion_failed"}:
-            blockers.append(blocker)
-            continue
-
+        # A retry or discard may have cleared a blocker since the topic scan.
+        # Confirm it under the same lock used for settlement.
         if status in {"synced", "discarded", "resolved"}:
             continue
 
-        try:
-            conflict_files = await asyncio.to_thread(
-                sync_after_turn, repo_root, topic, wt_key, None
-            )
-            if conflict_files:
-                await asyncio.to_thread(mark_worktree_status, topic, wt_key, rec["repo_root"], "conflict")
-                blocker["status"] = "conflict"
-                blocker["conflicts"] = conflict_files
-                blockers.append(blocker)
-            else:
-                await asyncio.to_thread(remove_worktree, repo_root, topic, wt_key)
-                await asyncio.to_thread(delete_worktree, topic, wt_key, rec["repo_root"])
-        except Exception:
-            await asyncio.to_thread(mark_worktree_status, topic, wt_key, rec["repo_root"], "promotion_failed")
-            blocker["status"] = "promotion_failed"
+        status, files = await asyncio.to_thread(_settle_record, topic, rec, admission=True)
+        if status in {"conflict", "promotion_failed"}:
+            blocker["status"] = status
+            if files:
+                blocker["conflicts"] = files
             blockers.append(blocker)
-            log.exception("worktree admission settlement failed for %s topic=%s key=%s", repo_root, topic, wt_key)
 
     return blockers
 

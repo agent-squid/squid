@@ -1460,6 +1460,32 @@ test.describe('response bubble', () => {
     expect(userTexts[0]).not.toContain("what's your model?");
   });
 
+  test('Today stays above a live prompt when another reply arrives', async ({ page }) => {
+    await mockBackend(page);
+    await page.goto('/');
+    await page.evaluate(async () => {
+      await firstHistoryPage;
+      const today = new Date();
+      const yesterday = new Date(today);
+      yesterday.setDate(today.getDate() - 1);
+      const older = { id: 80, topic: 'squid', timestamp: yesterday.toISOString(), content: 'older', status: 'done' };
+      messages.replaceChildren();
+      insertCompletedHistoryItem(older);
+      const prompt = makeUserBubble('build it', 'squid', 'deepseek');
+      messages.appendChild(prompt);
+      addTimestamp(prompt, today.toISOString(), true);
+      const thinking = document.createElement('div');
+      thinking.className = 'msg assistant msg-thinking';
+      thinking.dataset.orderAt = older.timestamp;
+      messages.appendChild(thinking);
+      insertCompletedHistoryItem({ ...older, id: 82, timestamp: today.toISOString(), status: 'cancelled' });
+    });
+    await expect(page.locator('#messages > .date-divider')).toHaveCount(2);
+    await expect(page.locator('#messages > .date-divider + .msg.user')).toHaveCount(1);
+    await expect(page.locator('#messages > .msg.user + .msg-time + .msg-thinking')).toHaveCount(1);
+    await expect(page.locator('#messages > .date-divider').last()).toHaveText('Today');
+  });
+
   test('older global updates stay above a prompt submitted under a route filter', async ({ page }) => {
     await mockBackend(page);
     await page.route('**/chat', route => route.fulfill({
