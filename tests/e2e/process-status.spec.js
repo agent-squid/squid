@@ -665,9 +665,11 @@ test('Flows shows active sequences while Status keeps their live turns', async (
   await tracker.click();
   await expect(popup.getByRole('button', { name: 'Status', exact: true })).toHaveAttribute('aria-pressed', 'true');
   await expect(popup).toContainText('working');
+  const statusWidth = (await popup.boundingBox()).width;
   await popup.getByRole('button', { name: 'Flows', exact: true }).click();
   await expect(popup).toContainText('Squid Flows');
   await expect(popup).toContainText('Agent routes');
+  expect((await popup.boundingBox()).width).toBe(statusWidth);
   await expect(popup.getByRole('img', { name: 'Waiting for parent' })).toBeVisible();
   await expect(popup).toContainText('Continuations');
   await expect(tracker).toHaveClass(/has-procs/);

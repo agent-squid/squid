@@ -15204,6 +15204,11 @@ function renderProcPopup(processes, queued) {
     btn.addEventListener('click', e => {
       e.stopPropagation();
       if (procPopupView === btn.dataset.procView) return;
+      if (btn.dataset.procView === 'flows') {
+        procStatusPopup.style.setProperty('--status-width', getComputedStyle(procStatusPopup).width);
+      } else {
+        procStatusPopup.style.removeProperty('--status-width');
+      }
       procPopupView = btn.dataset.procView;
       if (procPopupView === 'flows') refreshFlowStatus();
       renderProcPopup(cachedProcRows, cachedQueueRows);
@@ -15378,6 +15383,7 @@ function toggleProcPopup(view = null) {
   const open = procStatusPopup.classList.toggle('open', show || !procStatusPopup.classList.contains('open'));
   if (open) {
     procPopupOpenedAt = Date.now();
+    procStatusPopup.style.removeProperty('--status-width');
     procPopupView = view || 'activity';
     procClaudeAccounts.clear();
     startProcPoll();
