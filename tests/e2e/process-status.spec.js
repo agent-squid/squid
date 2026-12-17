@@ -665,11 +665,17 @@ test('Flows shows active sequences while Status keeps their live turns', async (
   await tracker.click();
   await expect(popup.getByRole('button', { name: 'Status', exact: true })).toHaveAttribute('aria-pressed', 'true');
   await expect(popup).toContainText('working');
+  const columnWidths = () => popup.locator('table').first().locator('th').evaluateAll(
+    cells => cells.slice(0, 2).map(cell => cell.getBoundingClientRect().width)
+  );
+  const statusColumns = await columnWidths();
+  expect(statusColumns[1]).toBeGreaterThan(statusColumns[0]);
   const statusWidth = (await popup.boundingBox()).width;
   await popup.getByRole('button', { name: 'Flows', exact: true }).click();
   await expect(popup).toContainText('Squid Flows');
   await expect(popup).toContainText('Agent routes');
   expect((await popup.boundingBox()).width).toBe(statusWidth);
+  expect(await columnWidths()).toEqual(statusColumns);
   await expect(popup.getByRole('img', { name: 'Waiting for parent' })).toBeVisible();
   await expect(popup).toContainText('Continuations');
   await expect(tracker).toHaveClass(/has-procs/);
@@ -818,4 +824,37 @@ test('Flows shows the live status dot, prompt, progress and confirmed Stop on mo
   expect(stopped).toBe(false);
   await page.locator('#restart-modal-confirm').click();
   await expect.poll(() => stopped).toBe(true);
+});
+
+test('long Status and Flow routes scroll independently on mobile', async ({ page }) => {
+  await page.setViewportSize({ width: 375, height: 720 });
+  await mockBackend(page);
+  const topic = 'project'.repeat(20);
+  const row = { ...runningProcess()[0], topic };
+  await page.route('**/processes', r => r.fulfill({ json: [row] }));
+  await page.route('**/flow-status', r => r.fulfill({ json: {
+    flows: [{ ...row, parent_id: 42, state: 'running', current_step: 1, total_steps: 2, can_stop: true }],
+    routes: [], schedules: [], continuations: [],
+  } }));
+  await page.goto('/');
+  await page.locator('#proc-status').click();
+  const popup = page.locator('#proc-status-popup');
+  for (const view of ['Status', 'Flows']) {
+    if (view === 'Flows') await popup.getByRole('button', { name: view }).click();
+    const route = popup.locator('.proc-route-text').first();
+    await expect(route).toHaveText(`#${topic}@claude`);
+    expect(await route.evaluate(el => {
+      el.scrollLeft = 60;
+      return el.scrollLeft;
+    })).toBe(60);
+    expect(await popup.evaluate(el => el.scrollWidth - el.clientWidth)).toBe(0);
+    const stop = popup.locator('.proc-stop-btn').first();
+    await expect(stop).toBeInViewport();
+    expect(await stop.evaluate(btn =>
+      btn.closest('table').getBoundingClientRect().right - btn.getBoundingClientRect().right
+    )).toBeCloseTo(0, 0);
+    const table = popup.locator('.proc-turn-table').first();
+    await expect(table.locator('th:nth-child(3)')).toHaveCSS('text-align', 'right');
+    await expect(table.locator('td:nth-child(3)').first()).toHaveCSS('text-align', 'right');
+  }
 });

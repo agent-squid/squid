@@ -1141,6 +1141,39 @@ test('browser import verifies fresh usage for a custom provider after an older r
 });
 
 
+test('Status refreshes inactive AGY once and reuses recent readings', async ({ page }) => {
+  await mockShell(page);
+  let requests = 0;
+  await page.route('**/quota/provider/custom-agy', route => {
+    expect(route.request().method()).toBe('POST');
+    const used = ++requests * 10;
+    return route.fulfill({ json: { status: 'ok', raw: used, used_percent: used } });
+  });
+  await page.goto('/');
+  await page.evaluate(async () => {
+    await bootBannerSettled;
+    _providerMetadata['custom-agy'] = { label: 'Custom AGY', gauge: { type: 'antigravity' } };
+    toggleProcPopup('flows');
+  });
+  expect(requests).toBe(0);
+  await page.locator('[data-proc-view="activity"]').click();
+  const value = page.locator('.quota-status-row').filter({ hasText: 'Custom AGY' }).locator('.quota-status-value');
+  await expect(value).toHaveText('10%');
+  await page.evaluate(() => {
+    function reopenStatus() {
+      toggleProcPopup();
+      toggleProcPopup();
+    }
+    reopenStatus(); // Cached
+    quotaSnapshots['custom-agy'].fetchedAt -= 31000;
+    reopenStatus(); // Expired
+    reopenStatus(); // Refresh in flight
+  });
+  await expect(value).toHaveText('20%');
+  await page.waitForFunction(() => !quotaStateFor('custom-agy').inFlight);
+  expect(requests).toBe(2);
+});
+
 test('Antigravity refresh uses the selected provider and waits for fresh quota', async ({ page }) => {
   await mockShell(page);
   await page.route('**/quota/provider/*', route => route.fulfill({
@@ -1468,7 +1501,25 @@ test('Squid usage gauge shows daily tokens for the selected provider', async ({ 
   const bars = page.locator('#squid-usage-bars span');
   await expect(bars).toHaveCount(7);
   await expect(bars.first()).toHaveCSS('background-color', 'rgb(51, 102, 153)');
-  expect(await page.evaluate(() => renderQuotaStatus())).not.toContain('>Work<');
+  await page.route('**/quota/provider/other?*', route => route.fulfill({
+    json: { daily: [{ input_tokens: 30, output_tokens: 12 }] },
+  }));
+  await page.route('**/quota/provider/unused?*', route => route.fulfill({
+    json: { daily: [{ input_tokens: 0, output_tokens: 0 }] },
+  }));
+  await page.evaluate(() => {
+    _providerMetadata.unused = { label: 'Unused', gauge: { type: 'squid' } };
+    _providerMetadata.other = { label: 'Other', gauge: { type: 'squid' } };
+    toggleProcPopup();
+  });
+  const rows = page.locator('#proc-status-popup .quota-status-row');
+  const work = rows.filter({ hasText: 'Work' });
+  await expect(work.locator('.quota-status-value')).toHaveText('2K');
+  await expect(work.locator('.quota-status-detail')).toHaveText('tokens · 7d');
+  await expect(rows.filter({ hasText: 'Other' }).locator('.quota-status-value')).toHaveText('42');
+  await page.waitForFunction(() => quotaSnapshots.unused?.status === 'loaded');
+  await expect(rows.filter({ hasText: 'Unused' })).toHaveCount(0);
+  await page.evaluate(() => toggleProcPopup());
   await page.locator('#squid-usage-display').click();
   await expect(page.locator('#squid-usage-details')).toContainText('1,731 tokens');
   await expect(page.getByText('Only Squid runs using this provider setup count here. Each setup has its own total, even when setups use the same vendor.')).toBeVisible();

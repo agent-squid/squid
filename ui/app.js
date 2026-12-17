@@ -12496,6 +12496,7 @@ function renderQuotaLoaded(backend, snapshot) {
 
   setQuotaSnapshot(backend, {
     status: 'loaded',
+    fetchedAt: Date.now(),
     pct: snapshot.pct,
     resetAt: snapshot.resetAt,
     title: snapshot.title,
@@ -12564,9 +12565,14 @@ async function fetchSquidUsage(provider, refresh) {
     if (!Array.isArray(data.daily)) throw new Error('Invalid Squid usage');
     state.dailyUsage = data.daily;
     state.usageFetchedAt = Date.now();
+    const total = data.daily.reduce((sum, day) => sum + day.input_tokens + day.output_tokens, 0);
+    setQuotaSnapshot(provider, { status: 'loaded', tokenTotal: total, displayText: fmtUsageTotal(total), title: 'tokens · 7d' });
     if (provider === activeQuotaBackend) renderSquidUsage(state.dailyUsage);
   } catch {
-    if (provider === activeQuotaBackend && !state.dailyUsage) renderSquidUsage(null);
+    if (!state.dailyUsage) {
+      setQuotaSnapshot(provider, { status: 'error', text: 'Squid usage unavailable' });
+      if (provider === activeQuotaBackend) renderSquidUsage(null);
+    }
   } finally {
     state.inFlight = false;
   }
@@ -14915,7 +14921,7 @@ function shouldShowQuotaStatusProvider(provider) {
   const snapshot = quotaSnapshotForProvider(provider);
   const snapshotGaugeType = snapshot ? gaugeTypeFor(snapshot.backend) : 'none';
   const gaugeType = info?.gauge?.type || 'none';
-  if (gaugeType === 'squid') return false;
+  if (gaugeType === 'squid' || snapshotGaugeType === 'squid') return snapshot?.tokenTotal > 0;
   if (gaugeType === 'none' && snapshotGaugeType === 'none') return false;
   return true;
 }
@@ -14992,6 +14998,10 @@ function procStopButton(row) {
   return `<button class="proc-stop-btn" data-msgid="${row.msg_id || ''}" data-topic="${row.topic || ''}" data-agent="${row.agent || ''}">Stop</button>`;
 }
 
+function procRoute(route, key, icon = '') {
+  return `<span class="proc-route">${icon}<span class="proc-route-text" data-route-key="${escapeHtml(String(key))}">${escapeHtml(route)}</span></span>`;
+}
+
 function renderProcActivity(processes, queued) {
   let body = renderQuotaStatus();
   const running = processes.filter(r => !isIdleProc(r));
@@ -15002,36 +15012,36 @@ function renderProcActivity(processes, queued) {
     if (running.length) {
       const rows = running.map(r => `
         <tr class="${r.msg_id ? 'proc-row-jumpable' : ''}" data-jump-msgid="${r.msg_id || ''}">
-          <td><span class="proc-dot"></span>#${r.topic || '—'}@${r.agent || '—'}</td>
+          <td class="proc-route-cell">${procRoute(`#${r.topic || '—'}@${r.agent || '—'}`, r.msg_id ?? r.position, '<span class="proc-dot"></span>')}</td>
           <td class="proc-queue-preview">${r.prompt_preview || '—'}</td>
           <td>${formatRunningDuration(r)}</td>
           <td>${procStopButton(r)}</td>
         </tr>`).join('');
       body += `<div class="proc-section-label">Running</div>
-        <table><thead><tr><th>Route</th><th>Prompt</th><th>Time</th><th></th></tr></thead>
+        <table class="proc-turn-table"><thead><tr><th>Route</th><th>Prompt</th><th>Time</th><th></th></tr></thead>
         <tbody>${rows}</tbody></table>`;
     }
     if (queued.length) {
       const rows = queued.map(r => `
         <tr>
-          <td>#${r.topic || '—'}@${r.agent || '—'}</td>
+          <td class="proc-route-cell">${procRoute(`#${r.topic || '—'}@${r.agent || '—'}`, r.msg_id ?? r.position, '')}</td>
           <td class="proc-queue-preview">${r.prompt_preview || '—'}</td>
           <td><button class="proc-deq-btn" data-topic="${r.topic || ''}" data-pos="${r.position}" data-msgid="${r.msg_id || ''}">✕</button></td>
         </tr>`).join('');
       body += `<div class="proc-section-label">Queued</div>
-        <table><thead><tr><th>Route</th><th>Prompt</th><th></th></tr></thead>
+        <table class="proc-turn-table"><thead><tr><th>Route</th><th>Prompt</th><th></th></tr></thead>
         <tbody>${rows}</tbody></table>`;
     }
     if (idle.length) {
       const rows = idle.map(r => `
         <tr>
-          <td><span class="proc-dot proc-dot-idle"></span>#${r.topic || '—'}@${r.agent || '—'}</td>
+          <td class="proc-route-cell">${procRoute(`#${r.topic || '—'}@${r.agent || '—'}`, r.msg_id ?? r.position, '<span class="proc-dot proc-dot-idle"></span>')}</td>
           <td class="proc-queue-preview">${r.prompt_preview || 'warm session'}</td>
           <td>${formatIdleDuration(currentProcDuration(r, r.state_duration_s == null ? 'duration_s' : 'state_duration_s'))}</td>
           <td>${procStopButton(r)}</td>
         </tr>`).join('');
       body += `<div class="proc-section-label">Idle Live Sessions <span class="help-icon" data-tooltip="Idle sessions stay warm between prompts. Currently, only Claude Code supports the interactive-cli protocol that keeps them alive."><svg width="12" height="12" viewBox="0 0 15 15" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" aria-hidden="true"><circle cx="7.5" cy="7.5" r="6.5"/><path d="M5.8 5.8a1.7 1.7 0 0 1 3.4 0c0 1.1-1.7 1.7-1.7 2.9"/><circle cx="7.5" cy="11" r="0.6" fill="currentColor" stroke="none"/></svg></span></div>
-        <table><thead><tr><th>Route</th><th>Last prompt</th><th>Idle</th><th></th></tr></thead>
+        <table class="proc-turn-table"><thead><tr><th>Route</th><th>Last prompt</th><th>Idle</th><th></th></tr></thead>
         <tbody>${rows}</tbody></table>`;
     }
   }
@@ -15046,7 +15056,7 @@ function renderProcActivity(processes, queued) {
         ? `<button class="proc-watch-job" data-msgid="${Number(w.latest_msg_id)}" title="Open latest job">${escapeHtml(w.latest_run_state || 'Open job')}</button>`
         : escapeHtml(w.latest_run_state || '—');
       return `<tr class="${w.monitor_msg_id ? 'proc-row-jumpable' : ''}" data-jump-msgid="${w.monitor_msg_id || ''}">
-        <td>${escapeHtml(route)}</td>
+        <td class="proc-route-cell">${procRoute(route, `watch-${w.id}`)}</td>
         <td class="proc-queue-preview" title="${escapeHtml(w.target)}">${escapeHtml(w.target)}${w.instructions ? `<br><small>${escapeHtml(w.instructions)}</small>` : ''}</td>
         <td title="${escapeHtml(w.pause_reason || '')}">${status}</td>
         <td>${job}</td>
@@ -15142,9 +15152,11 @@ function renderProcFlows() {
       const stoppable = item.can_stop || item.stop_msg_id;
       const target = Number(item.jump_msg_id || item.parent_id);
       const flowKey = key + '-' + (item.flow_run_id ?? item.parent_id ?? target);
+      const routeLabel = procRoute(route, flowKey, `<span role="img" aria-label="${status}" title="${status}">${icon}</span>`);
       return `<tr${target > 0 ? ` class="proc-row-jumpable" data-jump-msgid="${target}"` : ''}>
-        <td><div class="proc-flow-route"><span role="img" aria-label="${status}" title="${status}">${icon}</span>
-          ${target > 0 ? `<button type="button" class="proc-flow-link" data-flow-key="${escapeHtml(flowKey)}" data-msgid="${target}" title="Open live or latest message">${escapeHtml(route)}</button>` : escapeHtml(route)}</div></td>
+        <td class="proc-route-cell">${target > 0
+          ? `<button type="button" class="proc-flow-link" data-flow-key="${escapeHtml(flowKey)}" data-msgid="${target}" title="Open live or latest message">${routeLabel}</button>`
+          : routeLabel}</td>
         <td class="proc-queue-preview" title="${escapeHtml(preview)}">${escapeHtml(preview)}
           ${when ? `<br><small>${escapeHtml(when.toLocaleString())}</small>` : ''}</td>
         <td title="${status}">${escapeHtml(progress)}</td>
@@ -15154,7 +15166,7 @@ function renderProcFlows() {
             ? `<button type="button" class="proc-deq-btn" data-step="${escapeHtml(item.id)}">Cancel</button>` : ''}</td></tr>`;
     }).join('');
     return `<div class="proc-section-label">${label}</div>
-      <table class="proc-flow-table"><thead><tr><th>Route</th><th>Prompt</th><th>Progress</th><th></th></tr></thead>
+      <table class="proc-turn-table proc-flow-table"><thead><tr><th>Route</th><th>Prompt</th><th>Steps</th><th></th></tr></thead>
       <tbody>${rows}</tbody></table>`;
   }).join('');
   if (flowStatusStale) {
@@ -15179,7 +15191,17 @@ function renderProcPopup(processes, queued) {
     <button id="proc-popup-close" type="button"><span class="close-desktop">Esc</span><span class="close-mobile">✕</span></button>
   </div>`;
   const body = procPopupView === 'flows' ? renderProcFlows() : renderProcActivity(processes, queued);
+  // Polling replaces the rows even while a long route is being read.
+  const offsets = new Map();
+  for (const el of procStatusPopup.querySelectorAll('.proc-route-text')) {
+    if (el.scrollLeft) offsets.set(el.dataset.routeKey + ':' + el.textContent, el.scrollLeft);
+  }
   procStatusPopup.innerHTML = header + body;
+  if (offsets.size) {
+    for (const el of procStatusPopup.querySelectorAll('.proc-route-text')) {
+      el.scrollLeft = offsets.get(el.dataset.routeKey + ':' + el.textContent) || 0;
+    }
+  }
   procStatusPopup.querySelectorAll('[data-step]').forEach(btn => {
     btn.onclick = async e => {
       e.stopPropagation();
@@ -15211,6 +15233,7 @@ function renderProcPopup(processes, queued) {
       }
       procPopupView = btn.dataset.procView;
       if (procPopupView === 'flows') refreshFlowStatus();
+      else refreshStatusAgyQuota();
       renderProcPopup(cachedProcRows, cachedQueueRows);
     });
   });
@@ -15377,6 +15400,16 @@ let procPopupOpenedAt = 0;
 let procPopupView = 'activity';
 const procClaudeAccounts = new Map();
 
+function refreshStatusAgyQuota() {
+  for (const provider of Object.keys(_providerMetadata)) {
+    if (gaugeTypeFor(provider) !== 'antigravity' || quotaStateFor(provider).inFlight) continue;
+    const snapshot = quotaSnapshots[provider];
+    if (snapshot?.status === 'loaded' && Date.now() - snapshot.fetchedAt < 30000
+        && (!snapshot.resetAt || snapshot.resetAt > Date.now())) continue;
+    void fetchQuotaForBackend(provider, true);
+  }
+}
+
 function toggleProcPopup(view = null) {
   document.querySelectorAll('#quota-creds-popup, #codex-creds-popup, #cursor-creds-popup, #balance-max-popup').forEach(popup => popup.classList.remove('open'));
   const show = view != null && view !== procPopupView;
@@ -15389,8 +15422,9 @@ function toggleProcPopup(view = null) {
     startProcPoll();
     renderProcPopup(cachedProcRows, cachedQueueRows);
     for (const backend of Object.keys(_providerMetadata)) {
-      if (quotaConfigFor(backend)) fetchQuotaForBackend(backend);
+      if (quotaConfigFor(backend) && gaugeTypeFor(backend) !== 'antigravity') fetchQuotaForBackend(backend);
     }
+    if (procPopupView === 'activity') refreshStatusAgyQuota();
   }
 }
 
