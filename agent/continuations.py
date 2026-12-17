@@ -594,6 +594,19 @@ def result(token, body):
         return {'id': row['id'], **body}
 
 
+def cancel_pending(identifier):
+    """Do not stop a child that started after the browser rendered its row."""
+    with _connection() as conn:
+        conn.execute('BEGIN IMMEDIATE')
+        row = conn.execute("""SELECT COALESCE(origin_parent_id,parent_id) AS origin
+            FROM continuations WHERE id=? AND state IN ('waiting','eligible')
+            AND cancel_requested=0""", (identifier,)).fetchone()
+        if not row:
+            return False
+        cancel_sequence(conn, row['origin'], 'cancelled_by_parent')
+        return True
+
+
 def cancel_sequence(conn, origin, reason):
     """Freeze a sequence inside the caller's cancellation transaction."""
     conn.execute("UPDATE continuations SET remaining_json='[]',cancel_requested=1 WHERE COALESCE(origin_parent_id,parent_id)=?", (origin,))

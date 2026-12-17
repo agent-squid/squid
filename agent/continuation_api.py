@@ -59,7 +59,7 @@ async def flow_status(request: Request):
     from .server import _same_origin
     if not _same_origin(request):
         return JSONResponse({'error': 'forbidden'}, status_code=403)
-    return JSONResponse(await asyncio.to_thread(stats_db.active_flow_status),
+    return JSONResponse(await asyncio.to_thread(stats_db.active_flow_status, browser=True),
                         headers={'Cache-Control': 'no-store'})
 
 
@@ -76,3 +76,13 @@ async def show(request: Request, identifier: str):
 @router.post('/continuations/{identifier}/cancel')
 async def cancel(request: Request, identifier: str):
     return await invoke(request, 'cancel', identifier)
+
+
+@router.post('/flow-status/{identifier}/cancel')
+async def cancel_pending(request: Request, identifier: str):
+    from .server import _same_origin
+    if not _same_origin(request) or request.headers.get('x-squid-action') != 'cancel':
+        return JSONResponse({'error': 'forbidden'}, status_code=403)
+    if not await asyncio.to_thread(store.cancel_pending, identifier):
+        return JSONResponse({'error': 'no_longer_pending'}, status_code=409)
+    return {'ok': True}

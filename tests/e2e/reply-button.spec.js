@@ -192,3 +192,60 @@ test('reply on same route and same session is a no-op', async ({ page }) => {
   await expect(page.locator('#pin-count')).not.toBeVisible();
   await expect(page.locator('#topic-chip')).toHaveClass(/route-blink/);
 });
+
+test('continuation tag and response icons share a vertical center on mobile', async ({ page }) => {
+  await mockApp(page);
+  await page.setViewportSize({ width: 412, height: 800 });
+  await page.route('**/history**', historyWith({
+    id: 42, topic: 'squid', agent: 'claude', prompt: 'review', content: 'Review complete.',
+    timestamp: '2026-07-10T10:00:00Z', session_id: 'sid-1',
+  }));
+  const status = { flows: [], routes: [], schedules: [], continuations: [] };
+  await page.route('**/flow-status', r => r.fulfill({ json: status }));
+  await page.goto('/');
+  const bubble = page.locator('.msg.assistant[data-msg-id="42"]');
+  await expect(bubble.locator('.msg-reply-btn')).toBeVisible();
+  status.continuations.push({ parent_id: 42, state: 'running', current_step: 2, total_steps: 3 });
+  await page.evaluate(() => refreshFlowStatus());
+  await expect(bubble.locator('.continuation-note')).toBeVisible();
+  for (const width of [412, 320]) {
+    await page.setViewportSize({ width, height: 800 });
+    await page.evaluate(() => document.fonts.ready);
+    const row = bubble.locator('.continuation-actions');
+    const bounds = await row.boundingBox();
+    const centers = [];
+    for (const selector of ['.continuation-note', '.msg-reply-btn span', '.msg-bad-response-btn span']) {
+      const rect = await row.locator(selector).boundingBox();
+      expect(rect.x).toBeGreaterThanOrEqual(bounds.x - 0.5);
+      expect(rect.x + rect.width).toBeLessThanOrEqual(bounds.x + bounds.width + 0.5);
+      centers.push(rect.y + rect.height / 2);
+    }
+    expect(Math.max(...centers) - Math.min(...centers)).toBeLessThan(1);
+  }
+  status.continuations = [];
+  await page.evaluate(() => refreshFlowStatus());
+  await expect(bubble.locator('.continuation-actions')).toHaveCount(0);
+  await expect(bubble.locator(':scope > .msg-reply-btn')).toBeVisible();
+});
+
+test('history loaded after flow status immediately shows continuation actions', async ({ page }) => {
+  await mockApp(page);
+  await page.route('**/history**', r => r.fulfill({ json: { items: [], has_more: false } }));
+  await page.route('**/flow-status', r => r.fulfill({ json: {
+    flows: [], routes: [], schedules: [], continuations: [],
+    attention: [{ id: 'stopped', parent_id: 42, state: 'blocked', reason: 'sync_conflict',
+      current_step: 1, total_steps: 2, topic: 'squid', agent: 'claude' }],
+  } }));
+  await page.addInitScript(() => localStorage.setItem('squid_dismissed_steps', '["stopped"]'));
+  await page.goto('/');
+  await page.waitForFunction(() => continuationByParent.has(42));
+  expect(await page.evaluate(() => _renderTopicRows({ name: 'squid' }))).not.toContain('needs-attention');
+  const result = await page.evaluate(() => {
+    const bubble = appendHistoryItem({
+      id: 42, topic: 'squid', agent: 'claude', prompt: 'review', content: 'Done',
+      timestamp: '2026-07-10T10:00:00Z', session_id: 'sid-1',
+    }, document.createDocumentFragment());
+    return bubble.querySelector('.continuation-actions .continuation-note')?.textContent;
+  });
+  expect(result).toContain('Blocked · sync conflict');
+});

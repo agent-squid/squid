@@ -78,6 +78,9 @@ def test_route_gate_single_successor_and_idempotency(setup):
     assert r.inspect(setup[1], row['id'])[0]['state'] == 'active'
     step, child, token = prepare(row)
     assert db.active_flow_status()['routes'] == [expected | {'state': 'running'}]
+    running = db.active_flow_status(browser=True)['routes'][0]
+    assert running['jump_msg_id'] == child
+    assert running['flow_run_id'] == row['id']
     assert token
     assert flow.execution_allowed(child)
     assert c.check_execution_scope(child, [], db.get_agent('codex')['cwd'])
@@ -121,6 +124,9 @@ def test_nested_routes_and_continuations_share_depth_and_fanout_budget(setup, mo
     assert db.get_flow_steps(row['id'])[0]['status'] == 'running'
     r.reconcile()
     _, grandchild, grandtoken = prepare(nested, 'review')
+    targets = {item['parent_id']: item['jump_msg_id']
+               for item in db.active_flow_status(browser=True)['routes']}
+    assert targets == {row['parent_id']: grandchild, nested['parent_id']: grandchild}
     assert grandtoken
     with pytest.raises(ValueError, match='route_depth_exhausted'):
         r.launch(grandtoken, BODY)
@@ -431,6 +437,7 @@ def test_history_deletion_and_cancel_stop_running_workers_and_join_shutdown(setu
     user = db.insert_user_message('squid', 'codex', 'continue', source='continuation')
     grandchild = db.insert_assistant_message('squid', 'codex', user, source='continuation')
     c.link(claimed['id'], grandchild)
+    assert db.active_flow_status(browser=True)['routes'][0]['jump_msg_id'] == grandchild
     killed = []
     monkeypatch.setattr(runners, 'kill_proc_by_msg_id', killed.append)
     with db._connection() as conn:

@@ -2222,12 +2222,16 @@ def test_prompt_loop_completion_gate(setup, limit, outcomes, expected_state, exp
 def test_prompt_loop_recovers_from_saved_pass_gate(setup, reason):
     origin, _ = setup
     store.register_loop(origin, 'Fix the bug', 3, store.capture_scope([], None), [])
+    first, = db.active_flow_status(browser=True)['continuations']
+    assert (first['state'], first['current_step'], first['stop_msg_id']) == ('running', 1, origin)
     db.update_assistant_message(origin, 'Pass one', None, 'done')
     store.complete(origin, True, 'completed_and_synced')
     row = store.claim(set())
     user = db.insert_user_message('test', 'codex', 'Fix the bug', source='continuation')
     child = db.insert_assistant_message('test', 'codex', user, source='continuation')
     assert store.link(row['id'], child)
+    second, = db.active_flow_status(browser=True)['continuations']
+    assert (second['state'], second['current_step'], second['stop_msg_id']) == ('running', 2, child)
     db.update_assistant_message(child, 'Pass two', None, 'done')
     with db._connection() as conn:
         conn.execute('UPDATE continuations SET result_continue=0 WHERE id=?', (row['id'],))
@@ -2463,6 +2467,7 @@ def test_flow_status_keeps_sequence_origin_and_progress(setup, monkeypatch, sche
 
     _, child, child_token = _start_step(parent, token)
     assert db.active_flow_status()[group] == [expected | {'state': 'running'}]
+    assert db.active_flow_status(browser=True)[group][0]['jump_msg_id'] == child
     store.result(child_token, {'success': True})
     db.update_assistant_message(child, 'Checked', None, 'done')
     store.complete(child, True, 'completed_and_synced')
@@ -2471,6 +2476,7 @@ def test_flow_status_keeps_sequence_origin_and_progress(setup, monkeypatch, sche
         state='eligible', prompt_preview='Second check', current_step=2,
     )]
     assert db.active_flow_status()['continuations' if scheduled else 'schedules'] == []
+    assert db.active_flow_status(browser=True)[group][0]['jump_msg_id'] == child
     _, last, last_token = _start_step(child, child_token)
     store.result(last_token, {'success': True})
     db.update_assistant_message(last, 'Checked again', None, 'done')
@@ -2567,3 +2573,43 @@ def test_migration_preserves_pending_loop_stop(setup):
     store.complete(origin, True, 'completed_and_synced')
     assert store.claim(set()) is None
     assert store.loop_status(origin) == dict(state='successful', reason='loop_complete', limit=2)
+
+
+def test_browser_reports_stopped_sequence_separately(setup):
+    parent, token = setup
+    row = store.create(token, BODY)
+    db.update_assistant_message(parent, 'fixed', None, 'done')
+    store.complete(parent, False, 'sync_conflict')
+    status = db.active_flow_status(browser=True)
+    assert not status['continuations']
+    item, = status['attention']
+    assert (item['id'], item['state'], item['reason']) == (row['id'], 'blocked', 'sync_conflict')
+    assert not store.cancel_pending(row['id'])
+
+
+@pytest.mark.parametrize('claimed', [False, True])
+def test_browser_cancel_pending_rechecks_claim(setup, claimed):
+    parent, token = setup
+    row = store.create(token, BODY)
+    db.update_assistant_message(parent, 'fixed', None, 'done')
+    store.complete(parent, True, 'synced')
+    if claimed:
+        assert store.claim(set())
+    assert store.cancel_pending(row['id']) is not claimed
+    assert store.inspect(token)[0]['state'] == ('claimed' if claimed else 'cancelled')
+
+
+@pytest.mark.parametrize('started', [False, True])
+def test_browser_shows_frozen_sequence_until_history_deleted(setup, started):
+    parent, token = setup
+    row = store.create(token, BODY)
+    if started:
+        _start_step(parent, token)
+    store.stop_sequence(parent, 'owner_unavailable')
+    item, = db.active_flow_status(browser=True)['attention']
+    assert item['id'] == row['id']
+    assert item['state'] == ('ambiguous' if started else 'blocked')
+    assert item['reason'] == 'owner_unavailable'
+    with db._connection() as conn:
+        conn.execute('DELETE FROM chat_messages WHERE id=?', (parent,))
+    assert not db.active_flow_status(browser=True).get('attention')

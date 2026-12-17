@@ -1076,10 +1076,10 @@ def get_active_durable_flow_run_ids() -> list[str]:
     return [row["flow_run_id"] for row in rows]
 
 
-def active_flow_status() -> dict[str, list[dict]]:
+def active_flow_status(*, browser=False) -> dict[str, list[dict]]:
     with _connection() as conn:
         conn.execute("BEGIN")
-        runs = conn.execute("""SELECT f.route,
+        runs = conn.execute("""SELECT f.flow_run_id, f.route, f.watch_owned,
                 COALESCE(q.parent_id, f.original_prompt_msg_id, m.msg_id, w.assistant_msg_id) AS parent_id,
                 CASE WHEN q.id IS NULL THEN 'flows' ELSE 'routes' END AS kind,
                 CASE WHEN q.state='waiting' THEN 'waiting'
@@ -1098,12 +1098,46 @@ def active_flow_status() -> dict[str, list[dict]]:
         status = {"flows": [], "routes": [], "schedules": [], "continuations": []}
         for row in runs:
             item = dict(row)
+            watch_owned = item.pop("watch_owned")
+            if browser:
+                item["can_stop"] = item["kind"] == "flows" and not watch_owned
+                run_id = item["flow_run_id"]
+                # Follow nested routes and continuations. Prefer live work
+                # across parallel steps, then the newest surviving response.
+                target = conn.execute("""
+                    WITH RECURSIVE responses(id) AS (
+                        SELECT assistant_msg_id FROM flow_steps WHERE flow_run_id=?
+                        UNION
+                        SELECT c.child_id FROM responses r JOIN continuations c ON c.parent_id=r.id
+                        WHERE c.child_id IS NOT NULL
+                        UNION
+                        SELECT s.assistant_msg_id FROM responses r
+                        JOIN route_requests q ON q.parent_id=r.id
+                        JOIN flow_steps s ON s.flow_run_id=q.id
+                        WHERE s.assistant_msg_id IS NOT NULL
+                    )
+                    SELECT COALESCE(MAX(CASE WHEN m.status='pending' THEN m.id END), MAX(m.id))
+                    FROM responses r JOIN chat_messages m ON m.id=r.id
+                """, (run_id,)).fetchone()[0]
+                item["jump_msg_id"] = target or item["parent_id"]
+                preview = conn.execute("""
+                    SELECT substr(CASE WHEN m.role='assistant' THEN p.content ELSE m.content END,1,200)
+                    FROM chat_messages m LEFT JOIN chat_messages p ON p.id=m.reply_to
+                    WHERE m.id=?""", (item["jump_msg_id"],)).fetchone()
+                item["prompt_preview"] = preview[0] if preview else None
+            else:
+                item.pop("flow_run_id")
             status[item.pop("kind")].append(item)
 
         # Only the origin stores run_at. A successor becomes eligible in the
         # same transaction that completes its predecessor.
         sequences = conn.execute("""SELECT COALESCE(c.origin_parent_id,c.parent_id) AS parent_id,
-                c.topic, c.agent, c.state, origin.run_at,
+                c.topic, c.agent, c.state, origin.run_at, c.id, c.reason,
+                COALESCE(c.child_id, c.parent_id) AS jump_msg_id,
+                CASE WHEN c.loop_passes>0 AND c.state IN ('waiting','running')
+                          AND EXISTS (SELECT 1 FROM chat_messages live
+                              WHERE live.id=COALESCE(c.child_id,c.parent_id) AND live.status='pending')
+                     THEN COALESCE(c.child_id,c.parent_id) END AS stop_msg_id,
                 substr(c.prompt,1,200) AS prompt_preview,
                 CASE WHEN origin.loop_passes>0 THEN origin.loop_passes
                      ELSE 1+json_array_length(origin.remaining_json) END AS total_steps,
@@ -1113,10 +1147,32 @@ def active_flow_status() -> dict[str, list[dict]]:
                      END AS current_step
             FROM continuations c
             JOIN continuations origin ON origin.parent_id=COALESCE(c.origin_parent_id,c.parent_id)
-            WHERE c.state IN ('waiting','eligible','claimed','running') AND c.cancel_requested=0
-            ORDER BY origin.run_at, origin.created, c.id""")
+            WHERE (c.cancel_requested=0 AND c.state IN ('waiting','eligible','claimed','running'))
+                OR (? AND c.id IN (
+                    SELECT stopped.id FROM continuations stopped
+                    JOIN chat_messages root ON root.id=COALESCE(stopped.origin_parent_id,stopped.parent_id)
+                    JOIN chat_messages parent ON parent.id=stopped.parent_id
+                    WHERE stopped.state IN ('blocked','failed','ambiguous')
+                      AND stopped.reason IS NOT 'history_deleted'
+                      AND (stopped.child_id IS NULL OR EXISTS (
+                          SELECT 1 FROM chat_messages child WHERE child.id=stopped.child_id))
+                      AND (stopped.cancel_requested=0 OR stopped.state IN ('blocked','ambiguous'))
+                    ORDER BY stopped.created DESC LIMIT 30))
+            ORDER BY origin.run_at, origin.created, c.id""", (browser,))
         for row in sequences:
-            status["schedules" if row["run_at"] is not None else "continuations"].append(dict(row))
+            item = dict(row)
+            # The first loop pass runs in the original turn while its successor waits.
+            if browser and item["stop_msg_id"] and item["state"] == "waiting":
+                item["state"] = "running"
+            if not browser:
+                item.pop("id")
+                item.pop("reason")
+                item.pop("jump_msg_id")
+                item.pop("stop_msg_id")
+            if row["state"] in ("blocked", "failed", "ambiguous"):
+                status.setdefault("attention", []).append(item)
+            else:
+                status["schedules" if row["run_at"] is not None else "continuations"].append(item)
         return status
 
 

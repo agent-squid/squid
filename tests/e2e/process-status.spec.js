@@ -159,7 +159,7 @@ test('opening the tracker restarts polling until an external process finishes', 
   await expect(tracker).not.toHaveClass(/has-procs/, { timeout: 5_000 });
 });
 
-test('status popup lists quota gauges only for authed providers', async ({ page }) => {
+test('status popup distinguishes quota readings from providers needing setup', async ({ page }) => {
   await mockBackend(page);
   await page.route('**/health', r => r.fulfill({ json: {
     status: 'ok',
@@ -188,12 +188,12 @@ test('status popup lists quota gauges only for authed providers', async ({ page 
   await page.locator('#proc-status').click();
 
   const rows = page.locator('#proc-status-popup .quota-status-row');
-  await expect(rows).toHaveCount(3);
-  await expect(rows).toContainText(['Claude', 'Codex', 'Local']);
+  await expect(rows).toHaveCount(5);
+  await expect(rows).toContainText(['Claude', 'Codex', 'DeepSeek', 'Local', 'Qwen']);
   await expect(rows.filter({ hasText: 'Claude' })).toContainText('42%');
   await expect(rows.filter({ hasText: 'Codex' })).toContainText('42%');
-  await expect(rows.filter({ hasText: 'DeepSeek' })).toHaveCount(0);
-  await expect(rows.filter({ hasText: 'Qwen' })).toHaveCount(0);
+  await expect(rows.filter({ hasText: 'DeepSeek' })).toContainText('setup');
+  await expect(rows.filter({ hasText: 'Qwen' })).toContainText('setup');
   const localRow = rows.filter({
     has: page.locator('.quota-status-name').filter({ hasText: /^Local$/ }),
   });
@@ -259,7 +259,7 @@ test('status popup omits DeepSeek budget title detail', async ({ page }) => {
   await expect(row).not.toContainText('$10.00');
 });
 
-test('fresh install status popup hides unauthed default gauges', async ({ page }) => {
+test('fresh install status popup offers setup for unauthed default gauges', async ({ page }) => {
   await mockBackend(page);
   await page.route('**/health', r => r.fulfill({ json: {
     status: 'ok',
@@ -277,11 +277,11 @@ test('fresh install status popup hides unauthed default gauges', async ({ page }
   await page.locator('#proc-status').click();
 
   const rows = page.locator('#proc-status-popup .quota-status-row');
-  await expect(rows).toHaveCount(1);
-  await expect(rows).toContainText(['OpenCode']);
-  await expect(page.locator('#proc-status-popup')).not.toContainText('Claude');
-  await expect(page.locator('#proc-status-popup')).not.toContainText('Codex');
-  await expect(page.locator('#proc-status-popup')).not.toContainText('Cursor');
+  await expect(rows).toHaveCount(4);
+  await expect(rows).toContainText(['Claude', 'Codex', 'Cursor', 'OpenCode']);
+  for (const provider of ['Claude', 'Codex', 'Cursor']) {
+    await expect(rows.filter({ hasText: provider }).getByRole('button', { name: 'Set up usage' })).toBeVisible();
+  }
   await expect(page.locator('#proc-status-popup')).toContainText('No active processes or queued prompts.');
 });
 
@@ -411,7 +411,19 @@ const DONE  = { event: 'done',  data: '' };
 
 const THINKING = '.msg.assistant.msg-thinking';
 
-test('thinking bubble shows status text during streaming and collapses on done', async ({ page }) => {
+test('thinking bubble shows status text while the response is pending', async ({ page }) => {
+  await mockBackend(page);
+  await page.route('**/chat', r => r.fulfill({
+    status: 200, headers: SSE_HEADERS,
+    body: sse(META, { event: 'status', data: 'Working...' }),
+  }));
+  await page.goto('/');
+  await page.fill('#input', 'test status');
+  await page.keyboard.press('Enter');
+  await expect(page.locator(THINKING)).toContainText('Working...');
+});
+
+test('completed streaming response exposes status through its trace', async ({ page }) => {
   await mockBackend(page);
   await page.goto('/');
 
@@ -432,21 +444,10 @@ test('thinking bubble shows status text during streaming and collapses on done',
   await page.fill('#input', 'test status');
   await page.keyboard.press('Enter');
 
-  // During streaming, thinking bubble shows status text
-  const thinking = page.locator(THINKING);
-  await expect(thinking).toBeVisible();
-  await expect(thinking).toContainText('Working...');
-
-  // After done, thinking freezes with a collapsible toggle
-  await expect(thinking).toHaveClass(/msg-thinking-done/);
-  await expect(thinking.locator('.thinking-toggle')).toBeVisible();
-  // Toggle text is the last non-empty status line ("Complete")
-  await expect(thinking.locator('.thinking-toggle')).toHaveText('Complete');
-
-  // Click toggle to expand and see full status
-  await thinking.locator('.thinking-toggle').click();
-  await expect(thinking).toHaveClass(/thinking-expanded/);
-  await expect(thinking.locator('.thinking-body')).toContainText('Analyzing files');
+  await expect(page.locator('.msg.assistant:not(.msg-thinking)')).toContainText('Response text');
+  await expect(page.locator(THINKING)).toHaveCount(0);
+  await page.locator('.msg.assistant .user-ctx').click();
+  await expect(page.locator('#ctx-popup .ctx-popup-trace-row')).toBeVisible();
 });
 
 test('thinking bubble is removed on done when no status text was streamed', async ({ page }) => {
@@ -561,7 +562,7 @@ test('status recovery uses persisted status_raw in polling fallback', async ({ p
   await expect(thinking).toContainText('Connection interrupted', { timeout: 5_000 });
 });
 
-test('done polling fallback freezes persisted status_raw', async ({ page }) => {
+test('done polling fallback exposes persisted status_raw through the trace', async ({ page }) => {
   await mockBackend(page);
   // SSE drops before any status events. The first poll already sees completion.
   await page.route('**/chat', r => r.fulfill({
@@ -586,50 +587,61 @@ test('done polling fallback freezes persisted status_raw', async ({ page }) => {
   await page.fill('#input', 'done recovery test');
   await page.keyboard.press('Enter');
 
-  const thinking = page.locator(THINKING);
-  await expect(thinking).toHaveClass(/msg-thinking-done/, { timeout: 5_000 });
-  await expect(thinking.locator('.thinking-toggle')).toHaveText('Done');
-  await thinking.locator('.thinking-toggle').click();
-  await expect(thinking.locator('.thinking-body')).toContainText('Reading files');
   await expect(page.locator('.msg.assistant:not(.msg-thinking)')).toContainText('Recovered final response');
+  await expect(page.locator(THINKING)).toHaveCount(0);
+  await page.route('**/chat/*/events?*', r => r.fulfill({ body: '', headers: SSE_HEADERS }));
+  await page.locator('.msg.assistant .user-ctx').click();
+  await page.locator('#ctx-popup .ctx-popup-trace-row').click();
+  await expect(page.locator('#msg-modal-body')).toContainText('Reading files');
 });
 
-test('clicking a running row in the status popup jumps to its thinking bubble', async ({ page }) => {
-  await mockBackend(page);
-  // Chat stream stays open (status event only, no 'done') so the thinking
-  // bubble for msg_id 1 remains live in the DOM while we poll /processes.
-  await page.route('**/chat', r => r.fulfill({
-    status: 200, headers: SSE_HEADERS,
-    body: sse(META, { event: 'status', data: 'Working...' }),
-  }));
-  await page.route('**/processes', r => r.fulfill({ json: [
-    { msg_id: 1, topic: 'squid', agent: 'claude', prompt_preview: 'working', duration_s: 1 },
-  ] }));
+for (const view of ['Status', 'Flows']) {
+  test(`clicking a running row in ${view} jumps to its thinking bubble`, async ({ page }) => {
+    await mockBackend(page);
+    // Chat stream stays open (status event only, no 'done') so the thinking
+    // bubble for msg_id 1 remains live in the DOM while we poll /processes.
+    await page.route('**/chat', r => r.fulfill({
+      status: 200, headers: SSE_HEADERS,
+      body: sse(META, { event: 'status', data: 'Working...' }),
+    }));
+    await page.route('**/processes', r => r.fulfill({ json: [
+      { msg_id: 1, topic: 'squid', agent: 'claude', prompt_preview: 'working', duration_s: 1 },
+    ] }));
 
-  await page.goto('/');
-  await page.fill('#input', 'jump test');
-  await page.keyboard.press('Enter');
+    await page.route('**/flow-status', r => r.fulfill({ json: {
+      flows: [{ route: '#squid@claude>@review', parent_id: 88, jump_msg_id: 1,
+        state: 'running', completed_steps: 1, total_steps: 2 }],
+      routes: [], schedules: [], continuations: [],
+    } }));
+    await page.goto('/');
+    await page.fill('#input', 'jump test');
+    await page.keyboard.press('Enter');
 
-  const thinking = page.locator(THINKING);
-  await expect(thinking).toBeVisible();
+    const thinking = page.locator(THINKING);
+    await expect(thinking).toBeVisible();
 
-  // Push the bubble far below the fold so a jump is actually needed.
-  await page.evaluate(() => {
-    const pad = document.createElement('div');
-    pad.style.height = '4000px';
-    document.getElementById('messages').prepend(pad);
-    document.getElementById('messages').scrollTop = 0;
+    // Push the bubble far below the fold so a jump is actually needed.
+    await page.evaluate(() => {
+      const pad = document.createElement('div');
+      pad.style.height = '4000px';
+      document.getElementById('messages').prepend(pad);
+      document.getElementById('messages').scrollTop = 0;
+    });
+
+    await page.locator('#proc-status').click();
+    if (view === 'Flows') {
+      await page.locator('#proc-status-popup [data-proc-view="flows"]').click();
+      await expect(page.locator('#proc-status-popup .proc-flow-link')).toHaveAttribute('data-msgid', '1');
+    }
+    const row = page.locator('#proc-status-popup tr[data-jump-msgid="1"]');
+    await expect(row).toBeVisible();
+    await row.click();
+
+    await expect(page.locator('#proc-status-popup')).not.toHaveClass(/open/);
+    await expect(thinking).toHaveClass(/msg-jump-highlight/);
+    await expect(thinking).toBeInViewport();
   });
-
-  await page.locator('#proc-status').click();
-  const row = page.locator('#proc-status-popup tr[data-jump-msgid="1"]');
-  await expect(row).toBeVisible();
-  await row.click();
-
-  await expect(page.locator('#proc-status-popup')).not.toHaveClass(/open/);
-  await expect(thinking).toHaveClass(/msg-jump-highlight/);
-  await expect(thinking).toBeInViewport();
-});
+}
 
 test('Flows shows active sequences while Status keeps their live turns', async ({ page }) => {
   await mockBackend(page);
@@ -656,18 +668,20 @@ test('Flows shows active sequences while Status keeps their live turns', async (
   await popup.getByRole('button', { name: 'Flows', exact: true }).click();
   await expect(popup).toContainText('Squid Flows');
   await expect(popup).toContainText('Agent routes');
-  await expect(popup).toContainText('Waiting for parent');
+  await expect(popup.getByRole('img', { name: 'Waiting for parent' })).toBeVisible();
   await expect(popup).toContainText('Continuations');
   await expect(tracker).toHaveClass(/has-procs/);
   const scheduled = popup.getByRole('row').filter({ hasText: 'First check' });
-  await expect(scheduled).toContainText('Step 1 of 2');
-  await expect(scheduled).toContainText('Running');
+  await expect(scheduled).toContainText('1/2');
+  await expect(scheduled.getByRole('img', { name: 'Running' }).locator('.proc-dot')).toBeVisible();
   await expect(scheduled).toContainText(await page.evaluate(at => new Date(at * 1000).toLocaleString(), schedule.run_at));
-  Object.assign(schedule, { state: 'eligible', current_step: 2, prompt_preview: 'Second check' });
+  await scheduled.locator('.proc-flow-link').focus();
+  Object.assign(schedule, { state: 'eligible', current_step: 2, jump_msg_id: 57, prompt_preview: 'Second check' });
   const successor = popup.getByRole('row').filter({ hasText: 'Second check' });
-  await expect(successor).toContainText('Step 2 of 2');
-  await expect(successor).toContainText('Waiting to start');
-  await expect(successor.getByRole('button')).toHaveAttribute('data-msgid', '42');
+  await expect(successor).toContainText('2/2');
+  await expect(successor.locator('.proc-flow-link')).toBeFocused();
+  await expect(successor.getByRole('img', { name: 'Waiting to start' })).toBeVisible();
+  await expect(successor.getByRole('button')).toHaveAttribute('data-msgid', '57');
   await expect(popup.getByText('Scheduled tasks', { exact: true })).toHaveCount(1);
   await expect(scheduled).toHaveCount(0);
   await popup.getByRole('button', { name: 'Status', exact: true }).click();
@@ -675,7 +689,7 @@ test('Flows shows active sequences while Status keeps their live turns', async (
   await popup.getByRole('button', { name: 'Flows', exact: true }).click();
   const jump = page.waitForRequest(request => {
     const url = new URL(request.url());
-    return url.pathname === '/history/around' && url.searchParams.get('msg_id') === '42';
+    return url.pathname === '/history/around' && url.searchParams.get('msg_id') === '57';
   });
   await successor.getByRole('button').click();
   await jump;
@@ -696,7 +710,7 @@ test('/flows opens and toggles the Flows tab', async ({ page }) => {
 
   await submit('/flows');
   await expect(popup.getByRole('button', { name: 'Flows' })).toHaveAttribute('aria-pressed', 'true');
-  await expect(popup).toContainText('No waiting or running flows.');
+  await expect(popup).toContainText('No active flows.');
   await submit('/flows');
   await expect(popup).toBeHidden();
 
@@ -706,4 +720,100 @@ test('/flows opens and toggles the Flows tab', async ({ page }) => {
   await expect(popup.getByRole('button', { name: 'Flows' })).toHaveAttribute('aria-pressed', 'true');
   await submit('/status');
   await expect(popup.getByRole('button', { name: 'Status' })).toHaveAttribute('aria-pressed', 'true');
+});
+
+test('Flows excludes stopped history even when the last 30 outcomes are failures', async ({ page }) => {
+  await mockBackend(page);
+  await page.route('**/flow-status', r => r.fulfill({ json: {
+    flows: [], routes: [], schedules: [], continuations: [],
+    attention: Array.from({ length: 30 }, (_, i) => ({
+      id: String(i), parent_id: i + 1, state: ['blocked', 'failed', 'ambiguous'][i % 3],
+      topic: 'squid', agent: 'codex', current_step: 2, total_steps: 3,
+    })),
+  } }));
+  await page.goto('/');
+  await page.locator('#proc-status').click();
+  const popup = page.locator('#proc-status-popup');
+  await popup.locator('[data-proc-view="flows"]').click();
+  await expect(popup).toContainText('No active flows.');
+  await expect(popup.locator('tr')).toHaveCount(0);
+  await expect(popup).not.toContainText('Needs attention');
+});
+
+test('pending continuation cancellation uses the themed confirmation', async ({ page }) => {
+  await mockBackend(page);
+  let cancelled = false;
+  await page.route('**/flow-status', r => r.fulfill({ json: {
+    flows: [], routes: [], schedules: [],
+    continuations: cancelled ? [] : [{ id: 'pending', parent_id: 42, topic: 'squid',
+      agent: 'codex', state: 'eligible', current_step: 2, total_steps: 3 }],
+  } }));
+  await page.route('**/flow-status/pending/cancel', r => {
+    cancelled = r.request().method() === 'POST' && r.request().headers()['x-squid-action'] === 'cancel';
+    return r.fulfill({ json: { ok: cancelled } });
+  });
+  await page.goto('/');
+  await page.fill('#input', '/flows');
+  await page.press('#input', 'Enter');
+  const popup = page.locator('#proc-status-popup');
+  await popup.getByRole('button', { name: 'Cancel' }).click();
+  await expect(page.locator('#restart-modal-confirm')).toHaveText('Cancel steps');
+  expect(cancelled).toBe(false);
+  await page.locator('#restart-modal-confirm').click();
+  await expect.poll(() => cancelled).toBe(true);
+});
+
+test('a failed refresh keeps active flows until a successful update', async ({ page }) => {
+  await mockBackend(page);
+  let offline = false;
+  const status = {
+    flows: [], routes: [], schedules: [], continuations: [{ id: 'abc', parent_id: 42, topic: 'squid', agent: 'codex',
+      state: 'running', current_step: 2, total_steps: 3 }],
+  };
+  await page.route('**/flow-status', r => r.fulfill(offline ? { status: 503 } : { json: status }));
+  await page.goto('/');
+  await page.locator('#proc-status').click();
+  const popup = page.locator('#proc-status-popup');
+  await popup.locator('[data-proc-view="flows"]').click();
+  const badge = popup.locator('.proc-flow-link');
+  await expect(badge).toBeVisible();
+  offline = true;
+  await page.evaluate(() => document.dispatchEvent(new Event('visibilitychange')));
+  await expect(popup).toContainText('Showing last known status');
+  await expect(badge).toBeVisible();
+  await badge.focus();
+  offline = false;
+  await page.evaluate(() => document.dispatchEvent(new Event('visibilitychange')));
+  await expect(popup).not.toContainText('Showing last known status');
+  await expect(badge).toBeFocused();
+  status.continuations = [];
+  await page.evaluate(() => document.dispatchEvent(new Event('visibilitychange')));
+  await expect(badge).toBeHidden();
+});
+
+test('Flows shows the live status dot, prompt, progress and confirmed Stop on mobile', async ({ page }) => {
+  await mockBackend(page);
+  await page.setViewportSize({ width: 390, height: 820 });
+  let stopped = false;
+  await page.route('**/flow-status', r => r.fulfill({ json: {
+    routes: [], schedules: [], continuations: [], flows: stopped ? [] : [{
+      flow_run_id: 'run1', can_stop: true, parent_id: 42, route: '#squid@cope',
+      prompt_preview: 'Review before publish', state: 'running', completed_steps: 1, total_steps: 3,
+    }],
+  } }));
+  await page.route('**/chat/flow/run1/stop', r => {
+    stopped = r.request().method() === 'POST';
+    return r.fulfill({ json: { status: 'cancelled' } });
+  });
+  await page.goto('/');
+  await page.locator('#proc-status').click();
+  const popup = page.locator('#proc-status-popup');
+  await popup.locator('[data-proc-view="flows"]').click();
+  await expect(popup.locator('.proc-dot')).toBeVisible();
+  await expect(popup.locator('.proc-queue-preview')).toContainText('Review before publish');
+  await expect(popup).toContainText('2/3');
+  await popup.getByRole('button', { name: 'Stop' }).click();
+  expect(stopped).toBe(false);
+  await page.locator('#restart-modal-confirm').click();
+  await expect.poll(() => stopped).toBe(true);
 });

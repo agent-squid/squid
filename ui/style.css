@@ -7114,3 +7114,38 @@ mark.search-kw-highlight {
 #load-errors { flex-shrink: 0; }
 #load-errors > .load-error { margin: 0; }
 .load-error[hidden] { display: none; }
+
+.continuation-note {
+  background: transparent;
+  border: 1px solid currentColor;
+  border-radius: 6px;
+  padding: 4px 7px;
+  cursor: pointer;
+  font: inherit;
+  font-size: 12px;
+  color: var(--text-dim);
+}
+.continuation-actions {
+  display: flex;
+  align-items: center;
+  gap: 0.85rem;
+  margin-top: 8px;
+}
+.continuation-actions .continuation-note {
+  min-width: 0;
+  margin-right: auto;
+  overflow-wrap: anywhere;
+  text-align: left;
+}
+.continuation-actions .msg-reply-btn,
+.continuation-actions .msg-bad-response-btn { flex: none; margin: 0; }
+.continuation-actions .msg-reply-btn { order: 1; }
+.continuation-note:disabled { cursor: default; opacity: 1; }
+.continuation-note.needs-attention { color: var(--warn, #cc891b); }
+
+.proc-flow-route { display: flex; align-items: center; overflow-wrap: anywhere; }
+.proc-flow-route > [role="img"] { flex: none; }
+.proc-dot.proc-flow-waiting { background: var(--warn, #cc891b); animation: none; }
+.material-symbols-outlined.proc-flow-clock { font-size: 14px; margin-right: 4px; vertical-align: middle; }
+.proc-flow-table .proc-queue-preview { max-width: min(160px, 25vw); }
+.proc-flow-table small { white-space: normal; }

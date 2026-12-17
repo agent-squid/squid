@@ -7628,6 +7628,7 @@ async function sendMessage(text, opts = {}) {
           if (!nativeShell) {
             addReplyButton(bubble, topic, resolvedAgent, !!adhoc);
             addBadResponseButton(bubble, msgId, topic, resolvedAgent, !!data.marked_bad);
+            renderContinuationActions(bubble);
           }
           const completedAt = data.completed_at || data.stats?.completed_at || doneTime;
           if (!statsEl && data.stats) statsEl = addStats(bubble, data.stats, completedAt);
@@ -8073,6 +8074,7 @@ async function sendMessage(text, opts = {}) {
                 if (!nativeShell) {
                   addReplyButton(bubble, topic, resolvedAgent, !!adhoc);
                   addBadResponseButton(bubble, msgId, topic, resolvedAgent);
+                  renderContinuationActions(bubble);
                 }
               }
             } catch {}
@@ -10073,6 +10075,7 @@ function appendHistoryItem(item, container) {
   if (item.id) addBookmarkButton(asstBubble, item.id, item.topic || 'default', item.agent || null);
   if (item.id && !nativeShell) addReplyButton(asstBubble, item.topic || 'default', item.agent || null, !!item.adhoc);
   if (item.id && !nativeShell) addBadResponseButton(asstBubble, item.id, item.topic || 'default', item.agent || null, !!item.marked_bad);
+  renderContinuationActions(asstBubble);
 
   if (container) container.appendChild(asstBubble);
 
@@ -15056,6 +15059,59 @@ function renderProcActivity(processes, queued) {
   return body;
 }
 
+function stoppedStepText(item) {
+  const label = { blocked: 'Blocked', failed: 'Failed', ambiguous: 'Outcome unknown' }[item.state];
+  return label + ' · ' + (item.reason || 'Review the originating turn').replaceAll('_', ' ');
+}
+
+const continuationByParent = new Map();
+
+function showContinuationStatus() {
+  const items = cachedFlowStatus?.attention || [];
+  continuationByParent.clear();
+  for (const group of [cachedFlowStatus?.continuations, cachedFlowStatus?.schedules, items]) {
+    for (const item of group || []) continuationByParent.set(item.parent_id, item);
+  }
+  for (const bubble of messages.querySelectorAll('.msg.assistant[data-msg-id]')) {
+    renderContinuationActions(bubble);
+  }
+}
+
+function renderContinuationActions(bubble) {
+  const item = continuationByParent.get(Number(bubble.dataset.msgId));
+  const stopped = ['blocked', 'failed', 'ambiguous'].includes(item?.state);
+  let row = bubble.querySelector(':scope > .continuation-actions');
+  let note = row?.querySelector('.continuation-note');
+  if (!item) {
+    note?.remove();
+    if (row) row.replaceWith(...row.children);
+    return;
+  }
+  if (!row) {
+    row = document.createElement('div');
+    row.className = 'continuation-actions';
+    note = document.createElement('button');
+    note.type = 'button';
+    note.className = 'continuation-note';
+    note.onclick = () => toggleProcPopup('flows');
+    row.append(note);
+    bubble.append(row);
+  }
+  // Live responses can gain their action buttons after the first status update.
+  for (const button of bubble.querySelectorAll(':scope > .msg-reply-btn, :scope > .msg-bad-response-btn')) {
+    row.append(button);
+  }
+  note.disabled = stopped;
+  note.classList.toggle('needs-attention', stopped);
+  const state = stopped ? stoppedStepText(item) + ' · No automatic retry'
+    : item.state === 'waiting' ? 'Waiting for completion and sync'
+    : item.state === 'eligible' ? (item.run_at > Date.now()/1000 ? 'Scheduled' : 'Queued automatically')
+    : 'Starting or running';
+  const text = `${flowStatusStale ? 'Last known status · ' : ''}Continuation · Step ${item.current_step} of ${item.total_steps} · ${state}`;
+  if (note.textContent !== text) note.textContent = text;
+}
+
+
 const procFlowGroups = [
   ['flows', 'Squid Flows'],
   ['routes', 'Agent routes'],
@@ -15076,28 +15132,44 @@ function renderProcFlows() {
       const status = item.state === 'running' ? 'Running'
         : item.state === 'waiting' ? 'Waiting for parent'
         : item.state === 'eligible' && when > Date.now() ? 'Scheduled' : 'Waiting to start';
-      const progress = item.current_step == null
-        ? `${item.completed_steps} of ${item.total_steps} finished`
-        : `Step ${item.current_step} of ${item.total_steps}`;
-      const parent = Number(item.parent_id);
-      return `<tr>
-        <td>${parent > 0 ? `<button type="button" class="proc-flow-link" data-msgid="${parent}" title="Open originating turn">${escapeHtml(route)}</button>` : escapeHtml(route)}
-          ${item.prompt_preview ? `<div class="proc-queue-preview">${escapeHtml(item.prompt_preview)}</div>` : ''}</td>
-        ${when ? `<td>${escapeHtml(when.toLocaleString())}</td>` : ''}
-        <td>${status}</td><td>${escapeHtml(progress)}</td></tr>`;
+      const step = item.current_step ?? Math.min(item.total_steps,
+        item.completed_steps + (item.state === 'running' ? 1 : 0));
+      const progress = `${step}/${item.total_steps}`;
+      const icon = status === 'Scheduled'
+        ? '<span class="material-symbols-outlined proc-flow-clock">schedule</span>'
+        : `<span class="proc-dot${item.state === 'running' ? '' : ' proc-flow-waiting'}"></span>`;
+      const preview = item.prompt_preview || '—';
+      const stoppable = item.can_stop || item.stop_msg_id;
+      const target = Number(item.jump_msg_id || item.parent_id);
+      const flowKey = key + '-' + (item.flow_run_id ?? item.parent_id ?? target);
+      return `<tr${target > 0 ? ` class="proc-row-jumpable" data-jump-msgid="${target}"` : ''}>
+        <td><div class="proc-flow-route"><span role="img" aria-label="${status}" title="${status}">${icon}</span>
+          ${target > 0 ? `<button type="button" class="proc-flow-link" data-flow-key="${escapeHtml(flowKey)}" data-msgid="${target}" title="Open live or latest message">${escapeHtml(route)}</button>` : escapeHtml(route)}</div></td>
+        <td class="proc-queue-preview" title="${escapeHtml(preview)}">${escapeHtml(preview)}
+          ${when ? `<br><small>${escapeHtml(when.toLocaleString())}</small>` : ''}</td>
+        <td title="${status}">${escapeHtml(progress)}</td>
+        <td>${flowStatusStale ? '' : stoppable
+          ? `<button type="button" class="proc-stop-btn" data-flow-stop="${escapeHtml(flowKey)}">Stop</button>`
+          : item.id && ['waiting','eligible'].includes(item.state)
+            ? `<button type="button" class="proc-deq-btn" data-step="${escapeHtml(item.id)}">Cancel</button>` : ''}</td></tr>`;
     }).join('');
     return `<div class="proc-section-label">${label}</div>
-      <table><thead><tr><th>Route</th>${key === 'schedules' ? '<th>Run at</th>' : ''}<th>Status</th><th>Progress</th></tr></thead>
+      <table class="proc-flow-table"><thead><tr><th>Route</th><th>Prompt</th><th>Progress</th><th></th></tr></thead>
       <tbody>${rows}</tbody></table>`;
   }).join('');
-  return sections || '<div class="proc-status-empty">No waiting or running flows.</div>';
+  if (flowStatusStale) {
+    return '<div class="proc-status-empty" role="status">Refresh failed. Showing last known status.</div>' + sections;
+  }
+  return sections || '<div class="proc-status-empty">No active flows.</div>';
 }
 
 function renderProcPopup(processes, queued) {
   const focused = document.activeElement;
   const focusSelector = procStatusPopup.contains(focused)
     ? focused.dataset.procView ? `[data-proc-view="${focused.dataset.procView}"]`
-      : focused.matches('.proc-flow-link') ? `.proc-flow-link[data-msgid="${focused.dataset.msgid}"]` : null
+      : focused.dataset.flowStop ? `[data-flow-stop="${CSS.escape(focused.dataset.flowStop)}"]`
+      : focused.dataset.step ? `[data-step="${CSS.escape(focused.dataset.step)}"]`
+      : focused.dataset.flowKey ? `.proc-flow-link[data-flow-key="${CSS.escape(focused.dataset.flowKey)}"]` : null
     : null;
   const header = `<div class="proc-popup-header">
     <div class="proc-popup-views" role="group" aria-label="Status views">
@@ -15108,6 +15180,25 @@ function renderProcPopup(processes, queued) {
   </div>`;
   const body = procPopupView === 'flows' ? renderProcFlows() : renderProcActivity(processes, queued);
   procStatusPopup.innerHTML = header + body;
+  procStatusPopup.querySelectorAll('[data-step]').forEach(btn => {
+    btn.onclick = async e => {
+      e.stopPropagation();
+      const id = btn.dataset.step;
+      const item = [...cachedFlowStatus.continuations, ...cachedFlowStatus.schedules].find(row => row.id === id);
+      if (!item || !await confirmRestartWithRunningPrompts([], {
+        header: 'Continuation', title: 'Cancel remaining steps?',
+        copy: `#${item.topic} · Step ${item.current_step} of ${item.total_steps} and all later steps will be cancelled.`,
+        confirmLabel: 'Cancel steps',
+      })) return;
+      try {
+        const response = await fetch('/flow-status/' + encodeURIComponent(id) + '/cancel', {
+          method: 'POST', headers: { 'X-Squid-Action': 'cancel' },
+        });
+        if (!response.ok) throw new Error();
+      } catch { reportComposerError('Could not confirm cancellation. Check Flows for the current state.'); }
+      refreshFlowStatus();
+    };
+  });
   if (focusSelector) procStatusPopup.querySelector(focusSelector)?.focus({ preventScroll: true });
   procStatusPopup.querySelectorAll('[data-proc-view]').forEach(btn => {
     btn.addEventListener('click', e => {
@@ -15191,7 +15282,28 @@ function renderProcPopup(processes, queued) {
     });
   });
 
-  procStatusPopup.querySelectorAll('.proc-stop-btn').forEach(btn => {
+  procStatusPopup.querySelectorAll('[data-flow-stop]').forEach(btn => {
+    const item = procFlowGroups.flatMap(([key]) => cachedFlowStatus[key].filter(row =>
+      key + '-' + (row.flow_run_id ?? row.parent_id ?? row.jump_msg_id) === btn.dataset.flowStop))[0];
+    btn.onclick = async e => {
+      e.stopPropagation();
+      if (!item || !await confirmRestartWithRunningPrompts([], {
+        header: 'Flows', title: 'Stop this flow?', confirmLabel: 'Stop',
+        copy: (item.route || '#' + item.topic) + ' · Stop the current work and remaining steps.',
+      })) return;
+      try {
+        if (item.can_stop) {
+          const res = await fetch('/chat/flow/' + encodeURIComponent(item.flow_run_id) + '/stop', { method: 'POST' });
+          if (!res.ok) throw new Error();
+        } else {
+          await cancelRealtimeMessage(item.stop_msg_id, item.topic, item.agent, 'status_popup_stop');
+        }
+      } catch { reportComposerError('Could not confirm stop. Check Flows for the current state.'); }
+      refreshFlowStatus();
+    };
+  });
+
+  procStatusPopup.querySelectorAll('.proc-stop-btn:not([data-flow-stop])').forEach(btn => {
     btn.addEventListener('click', async e => {
       e.stopPropagation();
       btn.disabled = true; btn.textContent = '…';
@@ -15229,7 +15341,7 @@ function renderProcPopup(processes, queued) {
     });
   });
 
-  procStatusPopup.querySelectorAll('.proc-deq-btn:not(.proc-watch-control)').forEach(btn => {
+  procStatusPopup.querySelectorAll('.proc-deq-btn[data-pos]').forEach(btn => {
     btn.addEventListener('click', async e => {
       e.stopPropagation();
       btn.disabled = true; btn.textContent = '…';
@@ -15281,6 +15393,7 @@ let cachedQueueRows = [];
 let cachedWatchRows = [];
 let cachedFlowStatus = null;
 let flowStatusLoading = false;
+let flowStatusStale = false;
 let watchStatusLoading = false;
 let watchStatusRefreshPending = false;
 let watchStatusFresh = false;
@@ -15359,7 +15472,7 @@ async function refreshWatchStatus() {
 setInterval(refreshWatchStatus, 15000);
 
 async function refreshFlowStatus() {
-  if (procPopupView !== 'flows' || !procStatusPopup.classList.contains('open') || flowStatusLoading) return;
+  if (document.hidden || flowStatusLoading) return;
   flowStatusLoading = true;
   const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(), 8000);
@@ -15367,21 +15480,30 @@ async function refreshFlowStatus() {
     const response = await fetch('/flow-status', { signal: controller.signal });
     if (!response.ok) throw new Error('Flow status unavailable');
     const data = await response.json();
+    if (!Array.isArray(data?.attention)) data.attention = [];
     if (!procFlowGroups.every(([key]) => Array.isArray(data?.[key]))) throw new Error('Invalid flow status');
     cachedFlowStatus = data;
+    flowStatusStale = false;
   } catch {
-    cachedFlowStatus = null;
+    flowStatusStale = !!cachedFlowStatus;
   } finally {
     clearTimeout(timeout);
     flowStatusLoading = false;
   }
+  showContinuationStatus();
   if (procPopupView === 'flows' && procStatusPopup.classList.contains('open')) {
     renderProcPopup(cachedProcRows, cachedQueueRows);
   }
 }
 
+setInterval(() => {
+  if (!procStatusPopup.classList.contains('open') || procPopupView !== 'flows') refreshFlowStatus();
+}, 15000);
+document.addEventListener('visibilitychange', refreshFlowStatus);
+refreshFlowStatus();
+
 async function pollProcs() {
-  refreshFlowStatus();
+  if (procPopupView === 'flows' && procStatusPopup.classList.contains('open')) refreshFlowStatus();
   await refreshWatchStatus();
   if (realtimeProcessStateReceived) {
     if (procStatusPopup.classList.contains('open')) renderProcPopup(cachedProcRows, cachedQueueRows);
