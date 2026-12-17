@@ -2557,7 +2557,11 @@ def test_localfile_favorites_persist_across_legacy_import(tmp_path, monkeypatch)
         for root in server._DEFAULT_FILE_ROOTS
     ]
     assert list(server._DEFAULT_FILE_ROOTS) == server._localfile_roots_from({})
-    stats_db.seed_favorite_files([defaults[0]["path"], str(tmp_path)])
+    roots = server._localfile_roots_from({
+        "server": {"localfile_roots": [str(tmp_path), str(tmp_path)]},
+    })
+    monkeypatch.setattr(server, "_LOCALFILE_ROOTS", roots)
+    stats_db.seed_favorite_files([str(root) for root in roots if root not in server._DEFAULT_FILE_ROOTS])
 
     client = PairedBrowserClient(server.app)
     url = "/localfile/favorites"
@@ -2571,8 +2575,12 @@ def test_localfile_favorites_persist_across_legacy_import(tmp_path, monkeypatch)
     assert client.get(url).json()["favorites"] == [*defaults, {"path": str(tmp_path), "is_dir": True}]
     assert client.put(url, json={"path": str(tmp_path), "favorite": False}).status_code == 200
     assert client.get(url).json()["favorites"] == defaults
-    stats_db.seed_favorite_files([str(tmp_path)])
+    assert stats_db.get_favorite_files() == []
+    # Restart with the same YAML plus a new path. Neither should be imported again.
+    stats_db.init_db()
+    stats_db.seed_favorite_files([str(tmp_path), str(tmp_path / "later")])
     assert client.get(url).json()["favorites"] == defaults
+    assert str(tmp_path) in client.get("/config/localfile-roots").json()["roots"]
 
     assert client.put(url, json={"path": str(path), "favorite": True}).status_code == 200
     assert client.put(url, json={"path": str(path), "favorite": True}).status_code == 200

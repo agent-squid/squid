@@ -226,10 +226,9 @@ configured list. That allowlist was removed:
   machine, standard OS file permissions of the logged-in user decide what's
   readable — the same boundary the agent's tools already operate under.
 
-`server.localfile_roots` still exists in `~/.squid/squid.yaml`, but purely as
-the list of starting points shown in the file viewer's root view — a
-favorites list, not an allowlist. `/localfile` will serve any path the OS
-user can read.
+The deprecated `server.localfile_roots` setting seeds Favorite Files once per
+database. It does not restrict file access. `/localfile` will serve any path
+the OS user can read.
 
 ## Historical rationale for removing bearer token auth (2026-06-17)
 

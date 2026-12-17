@@ -810,11 +810,20 @@ optimistic concurrency — 409 if the file changed since it was read.
 
 ### GET /config/localfile-roots
 
-Same-origin only. Returns the starting points shown in the file viewer's root
-view, including built-in shortcuts and any additional paths from
+Same-origin compatibility endpoint. Returns built-in shortcuts and paths from
 `server.localfile_roots`. File access follows OS permissions (see ADR-0016).
 
 **Response**: `{ "roots": [...] }`
+
+---
+
+### GET /localfile/favorites
+
+The Files tab and attachment picker share this home listing. Built-in shortcuts
+(`default: true`) are fixed. Squid imports directories from the deprecated
+`server.localfile_roots` setting once per database at startup. Imported favorites
+can be removed like any saved favorite. Later YAML changes and restarts do not
+overwrite the list or restore removed entries.
 
 ---
 
@@ -1110,9 +1119,7 @@ Returns the Tailscale HTTPS URL for this Squid instance, via `tailscale status -
 
 Read a file or list a directory. Gated by same-origin requests (see
 ADR-0016) and otherwise limited only by the server's OS-user file
-permissions. `GET /config/localfile-roots` lists shortcuts for the viewer's
-root view. Returns a
-JSON directory listing, rendered HTML (for markdown when `render=true`),
+permissions. Returns a JSON directory listing, rendered HTML (for markdown when `render=true`),
 plain text, or a raw file response depending on path/params.
 
 ### POST /localfile

@@ -14,24 +14,27 @@ but leaves the local conversation without the result.
 
 ## Decision
 
-Add a `squid` harness. A local agent is an alias for an existing agent on
-a paired Squid. Keep the existing `#topic@agent` syntax. Start with direct
-WebSocket connections over Tailscale HTTPS. Keep the harness independent
-of the transport so Shore can carry the same operations later.
+Add a `squid` harness. The remote host acts as a proxy to its configured
+agents. On the local host, give an endpoint of the form
+`host:port/agent` a name. For example, configure `rcodex` once as
+`1.1.1.1:8000/codex`. These are the only routing settings. The remote
+host needs a configured `codex` agent and no topic setup.
 
-For example, pair the Mac Mini once as `mini`. On the Mini, configure
-`@codex` and `@claude` and grant access to the `project` topic. Create
-these aliases locally. The names below are illustrative.
+| Message sent through local asqd | Remote agent | Topic sent with the turn |
+|---|---|---|
+| `#topic1@rcodex fix the failing tests` | `codex` | `topic1` |
+| `#topic2@rcodex review the changes` | `codex` | `topic2` |
+| `#topic1@rcodex rerun the tests` | `codex` | `topic1` |
 
-| Local agent | Harness | Connection | Remote topic | Remote agent |
-|---|---|---|---|---|
-| `@rcodex` | `squid` | `mini` | `project` | `@codex` |
-| `@rclaude` | `squid` | `mini` | `project` | `@claude` |
+Local Squid resolves the alias and sends the effective topic with each
+request. A bare `@rcodex` uses the current topic. The first two messages
+start separate conversations. The third resumes the first. Any valid new
+topic works immediately, without editing the alias or provisioning a
+remote topic. By default, files stay on their respective hosts.
 
-Sending `#project@rcodex fix the failing tests` runs Codex against the
-Mini's checkout. A subsequent `#project@rclaude review the changes` can
-see the edits once the Mini has synced them, provided both remote routes
-share that checkout. Nothing copies a local working tree to the Mini.
+Start with direct WebSocket connections over authenticated TLS on a
+trusted network such as Tailscale. Keep the harness independent of the
+transport so Shore can carry the same operations later.
 
 ### Ownership and boundaries
 
@@ -42,20 +45,64 @@ share that checkout. Nothing copies a local working tree to the Mini.
   worktree, queue, native session, usage and final sync outcome. Configure
   these on the remote host. A proxy turn skips local CLI launch, worktree
   creation, promotion and provider accounting.
-- Bind each alias to an explicit local topic and remote topic in the first
-  release. Reject unmatched topics. A normal turn continues the selected
-  remote topic/agent session, including context from direct use on the Mini.
-  Explain this when linking. Use a dedicated remote topic for isolation.
-  Preserve ad hoc semantics and keep native session IDs on the remote host.
-- Send the user's prompt and approved routing fields only. Exclude local
-  memory, history, files, environment and credentials. Reject unsupported
-  attachments and context selections before dispatch. Treat remote tool
-  events as display data. Local file actions must never use remote paths.
+- Key remote sessions by authenticated peer, remote agent and dynamic
+  topic. Create session state lazily. Treat the topic as an opaque label.
+  Never use it to select a filesystem path, load a remote dashboard
+  topic's settings or resume a dashboard user's session. Use the remote
+  agent's configured working environment. Ad hoc turns leave the normal
+  session untouched. Keep native session IDs on the remote host.
 
-### Pairing and authorization
+### Harness contract
 
-The remote owner issues a short-lived, single-use invitation and confirms
-the peer identity and allowed topic/agent pairs. Bind the connection to a
+The local Squid can be an always-on cloud VM and the remote host a
+desktop. The VM owns conversation history. Neither host needs to
+replicate its database.
+
+- Local Squid assembles the prompt with approved topic memory and selected
+  context. Send it with the target agent, topic, optional opaque session
+  reference and supported model or effort settings. Reject unsupported
+  selections before dispatch. Exclude environment variables, credentials
+  and unrelated history.
+- Remote Squid validates the session reference against the peer, agent and
+  topic. Return a scoped reference, streaming text, tool calls and results,
+  available diffs, usage, cost, completion status and workspace sync outcome.
+- Map these events into the usual local turn records. Record reported usage
+  once. History search, `/jump` and context selection work even when the
+  desktop is offline. Another agent can use that transcript as context.
+  Resuming the native session still requires the desktop.
+- By default, edits, commands, tests and authorized Git operations happen
+  on the desktop. A displayed diff does not change the VM's checkout.
+  Never resolve remote tool paths against local files.
+
+### Optional shared workspace (future extension)
+
+For users who switch between VM and desktop agents on the same code,
+consider an opt-in mode where the VM owns the checkout. Keep the alias
+unchanged. Require explicit authorization to transfer a code root.
+Use rsync over a restricted SSH connection for file transfer only.
+Squid decides which changes to apply.
+
+1. Capture a baseline of the VM's approved files, including existing
+   uncommitted edits. Transfer that snapshot to a fresh, isolated desktop
+   turn directory. Exclude Git metadata, secrets, dependency trees and
+   build outputs. Never follow links outside the approved root.
+2. Run the agent and tests there. Return changed files to VM staging
+   with a manifest of additions, modifications and deletions. Validate
+   paths, links and content hashes. Never run rsync with `--delete`
+   against a live checkout.
+3. Compare the staged result and current VM files against the baseline.
+   Apply nonconflicting edits through Squid's local sync process. Retain
+   conflicts for resolution. Keep interrupted transfers pending and
+   deduplicate retries by turn ID. Only the VM performs authorized Git
+   operations after successful sync.
+
+This mode changes workspace ownership for the turn. It leaves the
+desktop's own checkout untouched and requires no remote topic setup.
+
+### Host trust and authorization
+
+Establish trust once per host, independently of alias setup. Authorize
+the peer for remote agents across all dynamic topics. Bind the connection to a
 stable host identity and a separate revocable peer credential. Store secrets
 outside agent definitions and transcripts. Require re-pairing on an unexpected
 host identity change. Verify TLS and restrict destinations to the configured
@@ -67,22 +114,22 @@ path and reuse the versioned command handlers. Do not copy browser cookies,
 weaken browser origin checks or expose a general HTTP proxy.
 
 Grant only start, observe, resume observation and cancel for the selected
-routes and this peer's own turns. Filter events, replay and snapshots on the
+agents and this peer's own turns. Filter events, replay and snapshots on the
 server before transmission. Recheck grants on reconnect and close affected
 streams on revocation. A grant to prompt a coding agent can cause file edits,
 command execution and provider charges. Show that authority explicitly.
-Remote provider restrictions, approval requirements and repository policies
+Remote agent and provider restrictions, approval requirements and repository policies
 remain in force. Reject routing overrides, shell shortcuts, proxy-to-proxy
 targets and onward delegation. Start with human-initiated turns only.
 
 ### Turn lifecycle and recovery
 
 1. Persist the destination and a unique request ID before sending
-   `chat.start`. Resolve the target from the authorized binding on the remote
-   host. Record the remote message ID from the command result.
+   `chat.start`. Authorize the named agent on the remote host and use the
+   supplied topic as the session label. Record the remote message ID from the command result.
 2. Stream queue state, tool progress, text, usage and terminal events into
    the local turn. Persist the applied event cursor with the local update
-   before acknowledging it. Deduplicate by connection, remote turn and event.
+   before acknowledging it. Deduplicate by stable peer ID, remote turn and event.
 3. On disconnect, show that remote status is unknown. Reconnect using the
    same peer identity and cursor. If the start acknowledgement was lost,
    reuse the original request ID and payload within the remote idempotency
@@ -116,18 +163,28 @@ tests pass over the relay. Existing dashboard pairings gain no write access.
   queued Squid turn or its sync outcome.
 - A full multi-host dashboard would also require remote administration and
   history browsing. Aliases keep the first release smaller. They require
-  explicit setup per route and leave remote agent creation on the target.
+  one local entry per remote agent and leave remote agent creation on the target.
 
 ## Acceptance checks
 
-Use two isolated Squid instances and a deterministic test agent. Verify that
-only the remote checkout changes, normal turns resume, ad hoc turns isolate,
-and local aliases preserve the existing chat syntax. Drop the connection
+Disconnect the desktop after a completed turn. Find the result via local
+search, open it with `/jump` and use it as context for a VM agent. Verify
+that replay does not double-count usage.
+
+Before enabling shared workspaces, test concurrent VM edits, deletions,
+excluded files, escaping symlinks and interrupted retries. Verify that
+conflicts preserve both versions and only the VM checkout changes.
+
+For the default mode, use two isolated Squid instances and a deterministic test agent. Verify that
+the three messages above work with one alias and no preconfigured remote
+topics. Check that only the remote checkout changes, ad hoc turns isolate,
+and a second peer using the same topic cannot resume the first peer’s
+session. Verify that a matching dashboard topic has no effect. Drop the connection
 before acknowledgement and during streaming, restart the client, and force
 replay expiry. Assert one remote execution and one local final answer.
 Exercise cancellation racing completion and a remote sync conflict.
 
-Verify that revoked credentials, changed host identities, unauthorized routes,
+Verify that revoked credentials, changed host identities, unauthorized agents,
 other peers' turn IDs and recursive aliases fail closed. Check that snapshots
 and live events contain no unrelated turns. Repeat the suite for each new
 transport before enabling it.

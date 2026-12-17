@@ -21868,10 +21868,6 @@ function _fmtMtime(ts) {
   return new Date(ts * 1000).toLocaleDateString();
 }
 
-function openFileRootBrowser() {
-  openFileViewer(null);
-}
-
 let filesTabNavigation;
 const pendingFileFavoriteUpdates = new Set();
 
@@ -21960,7 +21956,7 @@ function openFileViewer(initialPath, initialLine, initialEndLine, inlineContaine
   const navHistory = navigation.entries;
   let { path, line = null, endLine = null, preview, fragment = '' } = navHistory[navigation.index];
   let changedLines = initialChangedLines;
-  let pathKind = path ? null : 'roots';
+  let pathKind = path ? null : 'favorites';
   let pathIsText = false;
   let pathIsImage = false;
   let fileText = '';
@@ -22025,12 +22021,11 @@ function openFileViewer(initialPath, initialLine, initialEndLine, inlineContaine
   fwdBtn.setAttribute('aria-label', 'Forward');
   fwdBtn.innerHTML = FV_ICON_CHEVRON_RIGHT;
   const homeBtn = document.createElement('button');
-  homeBtn.className = isInline ? 'fv-nav-btn fv-favorites-nav' : 'fv-nav-btn';
-  homeBtn.title = isInline ? 'Favorite Files' : 'File roots';
+  homeBtn.className = 'fv-nav-btn fv-favorites-nav';
+  homeBtn.title = 'Favorite Files';
   homeBtn.setAttribute('aria-label', homeBtn.title);
   homeBtn.innerHTML = FV_ICON_HOME;
-  if (isInline) navBtns.append(homeBtn, backBtn, fwdBtn);
-  else navBtns.append(backBtn, fwdBtn, homeBtn);
+  navBtns.append(homeBtn, backBtn, fwdBtn);
 
   const breadcrumb = document.createElement('div');
   breadcrumb.id = 'file-modal-breadcrumb';
@@ -22301,8 +22296,8 @@ function openFileViewer(initialPath, initialLine, initialEndLine, inlineContaine
   }
 
   // ── Navigation ───────────────────────────────────────────────────────────────
-  function navigate(newPath, newLine = null, newEndLine = null, newFragment = '', browseRoots = false) {
-    if (deferForUnsavedChanges(fileDraft, () => navigate(newPath, newLine, newEndLine, newFragment, browseRoots))) return;
+  function navigate(newPath, newLine = null, newEndLine = null, newFragment = '') {
+    if (deferForUnsavedChanges(fileDraft, () => navigate(newPath, newLine, newEndLine, newFragment))) return;
     exitEditMode();
     _historyOpen = false;
     historyBtn.style.opacity = '';
@@ -22310,7 +22305,7 @@ function openFileViewer(initialPath, initialLine, initialEndLine, inlineContaine
     navHistory.splice(navigation.index + 1);
     navHistory.push({
       path: newPath, line: newLine, endLine: newEndLine, fragment: newFragment,
-      preview: documentPreview(newPath, newLine), browseRoots,
+      preview: documentPreview(newPath, newLine),
     });
     navigation.index = navHistory.length - 1;
     applyHistoryEntry(navHistory[navigation.index]);
@@ -22342,9 +22337,9 @@ function openFileViewer(initialPath, initialLine, initialEndLine, inlineContaine
     const wasAtPathEnd = breadcrumb.scrollWidth - breadcrumb.clientWidth - breadcrumb.scrollLeft <= 1;
     backBtn.disabled = navigation.index === 0;
     fwdBtn.disabled = navigation.index === navHistory.length - 1;
-    homeBtn.disabled = !path && !navHistory[navigation.index].browseRoots;
+    homeBtn.disabled = !path;
     if (!path) {
-      pathKind = 'roots';
+      pathKind = 'favorites';
       pathIsText = false;
       fileText = '';
       markdownPreview = false;
@@ -22358,7 +22353,7 @@ function openFileViewer(initialPath, initialLine, initialEndLine, inlineContaine
       uploadBtn.hidden = true;
       copyBtn.hidden = true;
       deleteBtn.hidden = true;
-      breadcrumb.textContent = imageSource ? imageSource.alt || 'Image' : (isInline ? (navHistory[navigation.index].browseRoots ? 'File roots' : 'Favorite Files') : 'Files');
+      breadcrumb.textContent = imageSource ? imageSource.alt || 'Image' : 'Favorite Files';
       breadcrumbPath = null;
       return;
     }
@@ -22416,7 +22411,7 @@ function openFileViewer(initialPath, initialLine, initialEndLine, inlineContaine
     ({ path, line, endLine, fragment = '' } = entry);
     webPreview = entry.preview === 'web';
     markdownPreview = entry.preview === 'markdown';
-    pathKind = path ? null : 'roots';
+    pathKind = path ? null : 'favorites';
     pathIsText = false;
     pathIsImage = false;
     fileText = '';
@@ -22459,7 +22454,7 @@ function openFileViewer(initialPath, initialLine, initialEndLine, inlineContaine
     }
   });
   homeBtn.addEventListener('click', () => {
-    if (path || navHistory[navigation.index].browseRoots) navigate(null);
+    if (path) navigate(null);
   });
   previewBtn.addEventListener('click', () => {
     if (documentViewer) {
@@ -23214,17 +23209,14 @@ function openFileViewer(initialPath, initialLine, initialEndLine, inlineContaine
   }
 
   // ── Content ──────────────────────────────────────────────────────────────────
+  const pickFile = pickOpts ? entry => {
+    pickOpts.onPick(entry.path);
+    closeModal();
+  } : undefined;
+
   function renderFavoriteFiles(favorites) {
     body.classList.remove('fv-web-preview-body');
     body.innerHTML = '<p class="fv-roots-hint">Star the current folder or use the ⋯ menu to add files and folders to favorites.</p>';
-    const rootsLink = document.createElement('a');
-    rootsLink.href = '#';
-    rootsLink.textContent = 'Browse file roots';
-    rootsLink.addEventListener('click', event => {
-      event.preventDefault();
-      navigate(null, null, null, '', true);
-    });
-    body.firstElementChild.append(' ', rootsLink);
     const status = document.createElement('p');
     status.className = 'fv-roots-hint';
     status.setAttribute('role', 'status');
@@ -23278,83 +23270,13 @@ function openFileViewer(initialPath, initialLine, initialEndLine, inlineContaine
       link.appendChild(name);
       link.addEventListener('click', event => {
         event.preventDefault();
-        navigate(entry.path);
+        if (pickFile && !entry.is_dir) pickFile(entry);
+        else navigate(entry.path);
       });
       row.appendChild(link);
       list.appendChild(row);
     }
     body.append(status, list);
-  }
-
-  function renderFileRoots(data) {
-    body.classList.remove('fv-web-preview-body');
-    body.innerHTML = '';
-    const hint = document.createElement('p');
-    hint.className = 'fv-roots-hint';
-    hint.appendChild(document.createTextNode('Default shortcuts and any additional directories from the YAML config. The file browser can reach any path you have OS access to, same as the agent. '));
-    const configLink = document.createElement('a');
-    configLink.href = '#';
-    configLink.textContent = 'Edit YAML config →';
-    configLink.addEventListener('click', e => {
-      e.preventDefault();
-      if (!isInline) modal.remove();
-      _fvNavigate = null;
-      _fvHandlePopState = null;
-      navigateView('settings');
-    });
-    hint.appendChild(configLink);
-    if (isInline) {
-      const favoritesLink = document.createElement('a');
-      favoritesLink.href = '#';
-      favoritesLink.textContent = 'Back to favorites';
-      favoritesLink.addEventListener('click', event => {
-        event.preventDefault();
-        navigate(null);
-      });
-      hint.append(' ', favoritesLink);
-    }
-    body.appendChild(hint);
-    const roots = data.roots || [];
-    if (!roots.length) {
-      const empty = document.createElement('div');
-      empty.className = 'fv-dir-empty';
-      empty.textContent = 'No frequently visited directories configured';
-      body.appendChild(empty);
-      return;
-    }
-    const list = document.createElement('div');
-    list.className = 'fv-dir-listing fv-root-listing';
-    roots.forEach(root => {
-      const a = document.createElement('a');
-      a.className = 'fv-dir-entry fv-dir-entry--dir';
-      a.href = '/localfile?' + new URLSearchParams({ path: root });
-      a.addEventListener('click', e => {
-        e.preventDefault();
-        e.stopPropagation();
-        navigate(root);
-      });
-      const nameSpan = document.createElement('span');
-      nameSpan.className = 'fv-dir-name';
-      nameSpan.textContent = root;
-      a.appendChild(nameSpan);
-      list.appendChild(a);
-    });
-    body.appendChild(list);
-  }
-
-  async function loadFileRoots(signal) {
-    const rootsRes = await fetch('/config/localfile-roots', { signal });
-    if (rootsRes.ok) return rootsRes.json();
-    if (rootsRes.status !== 404) throw new Error('roots');
-    const healthRes = await fetch('/health', { signal }).catch(() => null);
-    if (healthRes?.ok) {
-      const health = await healthRes.json();
-      if (health.squid_home) _squidHome = health.squid_home;
-      return { roots: _squidHome ? [_squidHome] : [] };
-    }
-    const error = new Error('Squid server API not available. Open the Squid server URL, not the static UI preview.');
-    error.name = 'SquidApiUnavailable';
-    throw error;
   }
 
   async function loadFile() {
@@ -23374,17 +23296,12 @@ function openFileViewer(initialPath, initialLine, initialEndLine, inlineContaine
         return;
       }
       if (!path) {
-        pathKind = 'roots';
+        pathKind = 'favorites';
         pathIsText = false;
         webPreview = false;
         updateNav();
-        if (isInline && !navHistory[navigation.index].browseRoots) {
-          const favorites = await loadFavoriteFiles(signal);
-          if (!signal.aborted) renderFavoriteFiles(favorites);
-        } else {
-          const roots = await loadFileRoots(signal);
-          if (!signal.aborted) renderFileRoots(roots);
-        }
+        const favorites = await loadFavoriteFiles(signal);
+        if (!signal.aborted) renderFavoriteFiles(favorites);
         return;
       }
       const res = await fetch('/localfile?' + new URLSearchParams({ path, _t: Date.now() }), { signal });
@@ -23450,11 +23367,11 @@ function openFileViewer(initialPath, initialLine, initialEndLine, inlineContaine
               onDelete: entry => deleteLocalFile(entry.path, entry.name, () => loadFile()),
               onUploadFiles: (files, setStatus) => uploadAndMaybePick(data.path, files, setStatus),
               showContextAction: !pickOpts,
-              showFavoriteAction: isInline,
-              onPick: pickOpts ? entry => { pickOpts.onPick(entry.path); closeModal(); } : undefined,
+              showFavoriteAction: isInline || !!pickOpts,
+              onPick: pickFile,
             }));
             updateNav();
-            if (isInline) {
+            if (isInline || pickOpts) {
               loadFavoriteFiles(signal).then(favorites => {
                 if (signal.aborted) return;
                 setFavorites(favorites);

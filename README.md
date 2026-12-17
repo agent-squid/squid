@@ -337,6 +337,27 @@ It may be overkill if:
 - You want a hosted team chat product.
 - You want Squid to be the coding agent itself.
 
+## Diagnosing Linux VM freezes
+
+While the server runs on Linux, a separate thread logs `vm_io` every five
+seconds to the daily rotating server log. After a restart, check the UTC
+timestamps around the incident, including rotated logs.
+
+```sh
+grep -h 'vm_io ' ~/.squid/logs/server.log* | sort | tail -100
+```
+
+Read and write rates cover the whole VM's block I/O, including other
+processes. Dirty and writeback memory are in KiB. `blocked` counts tasks
+waiting for I/O at sample time. Where Linux exposes I/O pressure,
+`io_pressure` warns when at least one task stalled for 20% of the interval
+or all non-idle tasks stalled for 5%. Missing counters are omitted.
+
+`sample_gap` means at least ten seconds elapsed between samples. A gap
+alone cannot identify the cause. A hard lockup or power loss can prevent
+the final samples from reaching disk. Check the VM's kernel logs and host
+storage metrics for the same time window.
+
 ## Releasing
 
 See the [RC and stable release runbook](docs/release.md) for release preparation,

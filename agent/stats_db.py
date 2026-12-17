@@ -3301,7 +3301,7 @@ def get_composer_route_entries() -> list[dict]:
 
 def seed_favorite_files(roots: list[str]) -> None:
     with _connection() as conn:
-        # The empty path records the one-time import, even if all roots are removed.
+        # Keep the original migration marker even when every favorite is removed.
         imported = conn.execute("INSERT OR IGNORE INTO favorite_files VALUES ('', 1)")
         if imported.rowcount:
             conn.executemany(

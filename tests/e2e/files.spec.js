@@ -185,9 +185,6 @@ test('Files menu opens favorites and browses into files', async ({ page }) => {
   await expect(page.getByRole('link', { name: '/tmp/work/project/src' })).toBeVisible();
   await expect(page.getByRole('link', { name: '/tmp/work/project/README.md' })).toHaveCount(0);
 
-  await page.route('**/config/localfile-roots', route => route.fulfill({
-    json: { roots: ['/tmp/work/project'] },
-  }));
   const stars = page.locator('.fv-favorite-star');
   while (await stars.count()) {
     const count = await stars.count();
@@ -197,18 +194,7 @@ test('Files menu opens favorites and browses into files', async ({ page }) => {
   await page.reload();
   await page.locator('.nav-tab[data-view="files"]').click();
   await expect(page.getByText('No favorites yet')).toBeVisible();
-  await page.getByRole('link', { name: 'Browse file roots' }).click();
-  await expect(page.locator('#file-modal-breadcrumb')).toHaveText('File roots');
-  await page.getByRole('link', { name: '/tmp/work/project' }).click();
-  await page.locator('#file-modal-box').getByRole('button', { name: 'Back', exact: true }).click();
-  await expect(page.locator('#file-modal-breadcrumb')).toHaveText('File roots');
-  await page.locator('#file-modal-box').getByRole('button', { name: 'Back', exact: true }).click();
-  await expect(page.getByText('No favorites yet')).toBeVisible();
-  await page.getByRole('link', { name: 'Browse file roots' }).click();
-  await page.getByRole('link', { name: '/tmp/work/project' }).click();
-  await page.getByRole('button', { name: 'Actions for README.md' }).click();
-  await page.getByRole('button', { name: 'Add to favorites' }).click();
-  await expect(page.getByRole('button', { name: 'Remove from favorites' })).toBeVisible();
+  await expect(page.getByRole('link', { name: 'Browse file roots' })).toHaveCount(0);
 });
 
 test('Files menu uploads, creates, and renames entries', async ({ page }) => {
@@ -478,22 +464,27 @@ test('mobile file browser header icons match compact editor action sizing', asyn
   expect(sizes.favorites).toEqual(sizes.create);
 });
 
-test('File picker falls back to squid_home when roots endpoint is missing', async ({ page }) => {
+test('upload picker uses Favorites for home and attaches favorite files directly', async ({ page }) => {
   await mockApp(page);
-  await page.route('**/health', r => r.fulfill({
-    json: { status: 'ok', squid_home: '/tmp/fresh/squid', backends: {} },
-  }));
-  await page.route('**/config/localfile-roots**', r => r.fulfill({
-    status: 404,
-    body: 'Not Found',
-  }));
-
+  await page.route('**/localfile/favorites', r => r.fulfill({ json: { favorites: [
+    { path: '/tmp/work', is_dir: true }, { path: '/tmp/note.txt', is_dir: false },
+  ] } }));
+  await page.route(url => url.pathname === '/localfile', r => r.fulfill({ json: {
+    type: 'directory', path: new URL(r.request().url()).searchParams.get('path'), entries: [],
+  } }));
   await page.goto('/');
-  await page.evaluate(() => openFileViewer(null, null, null, null, null, { onPick() {} }));
-
-  await expect(page.locator('#file-modal-box')).toBeVisible();
-  await expect(page.locator('#file-modal-breadcrumb')).toHaveText('Files');
-  await expect(page.getByRole('link', { name: '/tmp/fresh/squid' })).toBeVisible();
+  await page.locator('#pin-btn').click();
+  await page.locator('#pin-panel-upload').click();
+  const picker = page.locator('#file-modal');
+  const home = picker.getByRole('button', { name: 'Favorite Files' });
+  await expect(home).toBeDisabled();
+  await expect(picker.getByText('Browse file roots')).toHaveCount(0);
+  await picker.getByRole('link', { name: '/tmp/work' }).click();
+  await expect(picker.getByRole('button', { name: 'Upload file' })).toBeVisible();
+  await home.click();
+  await picker.getByRole('link', { name: '/tmp/note.txt' }).click();
+  await expect(picker).toBeHidden();
+  expect(await page.evaluate(() => getAttachedFiles().map(item => item.path))).toContain('/tmp/note.txt');
 });
 
 test('Files menu reports when opened against static UI without Squid API', async ({ page }) => {

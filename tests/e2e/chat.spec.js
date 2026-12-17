@@ -2382,6 +2382,16 @@ test.describe('response bubble', () => {
       await expect(revertAll).toHaveCSS(prop, await revert.evaluate((el, key) => getComputedStyle(el)[key], prop));
     }
     expect(Math.abs(countsBox.y + countsBox.height / 2 - (viewBox.y + viewBox.height / 2))).toBeLessThan(1);
+
+    const actionColors = () => Promise.all([view, revert, revertAll].map(button =>
+      button.evaluate(el => {
+        const { color, opacity } = getComputedStyle(el);
+        return { color, opacity };
+      })
+    ));
+    const mobileColors = await actionColors();
+    await page.setViewportSize({ width: 1280, height: 800 });
+    expect(await actionColors()).toEqual(mobileColors);
   });
 
   test('GitDiff file-open control is visible and opens the file viewer', async ({ page }) => {

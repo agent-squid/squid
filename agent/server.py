@@ -401,12 +401,13 @@ async def _lifespan(_app: FastAPI):
     # Enclose startup as well as shutdown so startup failures also release the
     # idle WAL connection. It is opened and closed on the event loop thread.
     from . import continuations
+    from .io_monitor import monitor_vm_io
     _raise_file_descriptor_limit()
     # One shared cap across clients, owned by this server lifespan/event loop.
     _app.state.diff_revert_semaphore = asyncio.Semaphore(4)
     continuations.configure(False)
     try:
-        with database_lifetime():
+        with monitor_vm_io(), database_lifetime():
             async with _server_lifespan(_app):
                 yield
     finally:
