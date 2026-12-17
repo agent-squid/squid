@@ -15113,11 +15113,16 @@ function renderContinuationActions(bubble) {
   }
   note.disabled = stopped;
   note.classList.toggle('needs-attention', stopped);
-  const state = stopped ? stoppedStepText(item) + ' · No automatic retry'
-    : item.state === 'waiting' ? 'Waiting for completion and sync'
-    : item.state === 'eligible' ? (item.run_at > Date.now()/1000 ? 'Scheduled' : 'Queued automatically')
-    : 'Starting or running';
-  const text = `${flowStatusStale ? 'Last known status · ' : ''}Continuation · Step ${item.current_step} of ${item.total_steps} · ${state}`;
+  const [shortState, state] = stopped ? [stoppedStepText(item), stoppedStepText(item) + ' · No automatic retry']
+    : item.state === 'waiting' ? ['Waiting', 'Waiting for completion and sync']
+    : item.state === 'claimed' ? ['Starting', 'Starting']
+    : item.state === 'running' ? ['Running', 'Running']
+    : item.run_at > Date.now()/1000 ? ['Scheduled', 'Scheduled']
+    : ['Queued', 'Queued automatically'];
+  const detail = `${flowStatusStale ? 'Last known status · ' : ''}Continuation · Step ${item.current_step} of ${item.total_steps} · ${state}`;
+  note.title = detail;
+  note.setAttribute('aria-label', detail);
+  const text = `${item.current_step}/${item.total_steps} · ${flowStatusStale ? 'Stale · ' : ''}${shortState}`;
   if (note.textContent !== text) note.textContent = text;
 }
 

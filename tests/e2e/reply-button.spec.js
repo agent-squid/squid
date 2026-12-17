@@ -205,12 +205,19 @@ test('continuation tag and response icons share a vertical center on mobile', as
   await page.goto('/');
   const bubble = page.locator('.msg.assistant[data-msg-id="42"]');
   await expect(bubble.locator('.msg-reply-btn')).toBeVisible();
-  status.continuations.push({ parent_id: 42, state: 'running', current_step: 2, total_steps: 3 });
+  status.continuations.push({ parent_id: 42, state: 'claimed', current_step: 2, total_steps: 3 });
   await page.evaluate(() => refreshFlowStatus());
-  await expect(bubble.locator('.continuation-note')).toBeVisible();
+  const note = bubble.locator('.continuation-note');
+  await expect(note).toHaveText('2/3 · Starting');
+  status.continuations[0].state = 'running';
+  await page.evaluate(() => refreshFlowStatus());
+  await expect(note).toHaveText('2/3 · Running');
+  await expect(note).toHaveAccessibleName(/Step 2 of 3/);
   for (const width of [412, 320]) {
     await page.setViewportSize({ width, height: 800 });
     await page.evaluate(() => document.fonts.ready);
+    await expect(note).toHaveCSS('white-space', 'nowrap');
+    expect(await note.evaluate(el => el.scrollWidth <= el.clientWidth)).toBe(true);
     const row = bubble.locator('.continuation-actions');
     const bounds = await row.boundingBox();
     const centers = [];

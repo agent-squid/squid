@@ -7138,6 +7138,11 @@ mark.search-kw-highlight {
   overflow-wrap: anywhere;
   text-align: left;
 }
+.continuation-note:not(.needs-attention) {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
 .continuation-actions .msg-reply-btn,
 .continuation-actions .msg-bad-response-btn { flex: none; margin: 0; }
 .continuation-actions .msg-reply-btn { order: 1; }
