@@ -76,7 +76,7 @@ def invoke(token, action, body):
                     FROM chat_messages m WHERE m.id=?{topic_filter}''',
                 [identifier] + params).fetchone()
         if (not row or row['role'] not in ('assistant', 'user')
-                or (row['role'] == 'assistant' and row['status'] != 'done')):
+                or (row['role'] == 'assistant' and row['status'] not in ('done', 'error'))):
             raise ValueError('history_not_found')
         content = row['content'] or ''
         end = offset + 8000

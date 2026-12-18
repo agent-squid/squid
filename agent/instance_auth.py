@@ -38,17 +38,19 @@ class InstanceCredentials:
         conn = sqlite3.connect(self.path)
         try:
             with conn:
-                conn.execute("""
-                    CREATE TABLE IF NOT EXISTS pairing_credentials (
-                        digest BLOB PRIMARY KEY, expires_at REAL NOT NULL
-                    )
-                """)
-                conn.execute("""
-                    CREATE TABLE IF NOT EXISTS device_sessions (
-                        id TEXT PRIMARY KEY, digest BLOB NOT NULL UNIQUE,
-                        created_at REAL NOT NULL, expires_at REAL NOT NULL
-                    )
-                """)
+                if conn.execute("SELECT count(*) FROM sqlite_master WHERE type='table' "
+                                "AND name IN ('pairing_credentials','device_sessions')").fetchone()[0] != 2:
+                    conn.execute("""
+                        CREATE TABLE IF NOT EXISTS pairing_credentials (
+                            digest BLOB PRIMARY KEY, expires_at REAL NOT NULL
+                        )
+                    """)
+                    conn.execute("""
+                        CREATE TABLE IF NOT EXISTS device_sessions (
+                            id TEXT PRIMARY KEY, digest BLOB NOT NULL UNIQUE,
+                            created_at REAL NOT NULL, expires_at REAL NOT NULL
+                        )
+                    """)
                 yield conn
         finally:
             conn.close()

@@ -362,3 +362,87 @@ storage metrics for the same time window.
 
 See the [RC and stable release runbook](docs/release.md) for release preparation,
 feature notes, publication lanes, and completion checks.
+
+## Direct remote Squid agents
+
+A local alias can send a human chat turn to an agent on another Squid.
+The remote host runs the agent with its own login, working directory and
+session. The local host records the transcript. Closing the laptop leaves
+accepted work running. On reconnect or restart, local Squid retrieves the
+missing events or the saved answer. Files stay on the remote host.
+
+**Stop** requests remote cancellation. If the host is offline, Squid
+keeps retrying and shows the pending request. **Abandon locally** ends
+tracking and stops cancellation retries. The remote agent may still run
+and incur charges. Check the remote host before repeating the prompt.
+
+**Give keys only to hosts you trust to run commands as the remote user.**
+A key allows prompts to every current and future local agent across topics.
+Agents can edit files, run commands and incur provider charges. Remote
+aliases are excluded. Each key can observe and cancel only its own turns.
+
+1. Keep Squid on loopback. Expose the remote host through a trusted HTTPS
+   proxy such as Tailscale Serve. Forward WebSockets and the HTTPS scheme
+   to `/ws/peer/v1`. The connecting machine must trust the certificate.
+2. On the remote Squid, open **Settings → Remote Hosts**. Name
+   the key after the connecting machine, select **Generate API key** and
+   copy it. Squid displays the key once and stores only its hash and ID.
+   Copy the key before leaving the tab. Discarding the displayed secret
+   leaves the key active until you revoke it.
+3. In the same settings on the connecting Squid, enter a short host name
+   like `desk`, the address (for example `desktop.example.ts.net`, default
+   port 443), and the key. Select **Add host**. The client stores the key
+   in its private instance credential database and discovers the remote
+   agents. No YAML edits or restart are required.
+4. Send `#project@desk_codex review the tests`. Another topic starts a
+   separate session. Returning to `#project@desk_codex` resumes it. Ad hoc
+   turns are separate. Use **Refresh** to update the list after agents
+   change. Agent definitions and provider logins stay on the remote host.
+
+Keys remain valid until revoked. **Disconnect** removes the saved client
+connection. **Revoke** on the issuing host invalidates the key for all
+clients using it. Neither action stops work already launched. To rotate a
+key, finish pending turns, generate a replacement, reconnect with it and
+revoke the old key. A new key starts separate remote sessions.
+
+Only send context and topic memory you intend to share. Local attachments,
+shell commands, loops, Flows, Watches and shared checkouts are unsupported.
+Existing file-based connections retain their original restrictions. Use
+a distinct host name for new aliases and avoid collisions with local agents.
+
+
+### Remote provider policies and usage
+
+For a topic with provider rules, qualify each remote provider with its
+host name. For example, this topic allows the local personal provider
+and a differently named provider on the desktop.
+
+```yaml
+squid:
+  allow_providers: [openai_pers, desk/personal]
+  deny_providers: [desk/work]
+```
+
+A bare provider name applies locally. A restricted topic prompts for
+one-time approval for unlisted remote providers, including topics with
+only a deny list. A qualified denial always wins. Existing restricted
+topics may need qualified entries. A replacement host with a different
+database identity needs a new name and its own permissions. File-based
+connections use the configured `host:port` in place of the short name.
+
+**Stats → Execution host** filters recorded turns by the machine that
+ran them. The filter appears after a remote turn is recorded. The
+initiating Squid includes its own remote requests alongside local work.
+It does not import unrelated work from the other machine. Avoid adding
+the two hosts' totals together because both retain the same execution.
+
+**Settings → Remote Hosts → Refresh** updates discovered providers and
+available Codex and Claude meter readings. Readings show the percentage
+at discovery. Squid compares account and workspace identifiers using a
+pair-specific fingerprint for identifiable Codex logins and dedicated
+Claude logins. A match groups new usage under the local provider and
+allows its meter to refresh. An unmatched provider stays separate under
+its qualified name. If the remote identity is unavailable, you can
+manually select a local provider of the same gauge type. Review manual
+mappings after changing logins. Mapping has no effect on permissions or
+past turns. Older peers without account metadata remain separate.

@@ -1466,6 +1466,44 @@ async def test_cancel_cleanup_preserves_completed_child(setup, monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_dispatch_overlaps_independent_topics_and_reserves_each_until_done(setup, monkeypatch):
+    pending = [('first', 'test'), ('next', 'test'), ('other', 'other')]
+    started = {name: asyncio.Event() for name, _ in pending}
+    release = asyncio.Event()
+    stopped = set()
+
+    def claim(busy):
+        for name, topic in pending:
+            if topic not in busy:
+                pending.remove((name, topic))
+                return {'id': name, 'topic': topic}
+
+    async def dispatch(row, dispatcher):
+        name = row['id']
+        started[name].set()
+        try:
+            await (release if name == 'first' else asyncio.Event()).wait()
+        finally:
+            stopped.add(name)
+
+    monkeypatch.setattr(store, 'claim', claim)
+    monkeypatch.setattr(store, 'dispatch', dispatch)
+    scheduler = asyncio.create_task(store._maintain_dispatch(SimpleNamespace(busy_topics=set)))
+    try:
+        await asyncio.wait_for(started['other'].wait(), 3)
+        assert started['first'].is_set() and not stopped
+        assert not started['next'].is_set()
+        release.set()
+        await asyncio.wait_for(started['next'].wait(), 3)
+        assert stopped == {'first'}
+    finally:
+        scheduler.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await scheduler
+    assert stopped == set(started)
+
+
+@pytest.mark.asyncio
 async def test_cancellation_retries_while_dispatch_waits_and_joins_on_shutdown(setup, monkeypatch):
     entered = asyncio.Event()
     stopped = asyncio.Event()
@@ -1484,7 +1522,7 @@ async def test_cancellation_retries_while_dispatch_waits_and_joins_on_shutdown(s
         if entered.is_set():
             swept.set()
 
-    monkeypatch.setattr(store, 'claim', lambda busy: {'id': 'active'})
+    monkeypatch.setattr(store, 'claim', lambda busy: None if 'test' in busy else {'id': 'active', 'topic': 'test'})
     monkeypatch.setattr(store, 'dispatch', dispatch)
     monkeypatch.setattr(store, 'cancel_descendants', cancel)
 

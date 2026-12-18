@@ -58,7 +58,12 @@ per-session ledger.
   same backend overlaps the measurement window and the provider has updated its
   meter before the final sample.
 - Aggregating overlapping quota deltas can double-count usage. Analytics and
-  downstream API consumers must treat summed quota deltas as an estimate.
+  downstream API consumers should use averages for observed changes and
+  never add percentages to infer subscription consumption.
+- A remote turn can refresh a matched account meter. The initiating
+  browser skips local before/after attribution for that turn, even when
+  both hosts use the same subscription. The execution host supplies
+  per-turn counters. See [ADR-0064](0064-remote-squid-harness.md).
 
 ## Consequences
 

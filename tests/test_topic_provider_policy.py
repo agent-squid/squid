@@ -142,3 +142,26 @@ async def test_worker_blocks_denied_provider_before_creating_runner(providers, m
     assert "denied provider openai" in (await item.out_q.get())["_error"]
     assert await item.out_q.get() is None
     runner.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_remote_provider_requires_qualified_authorization(providers, monkeypatch):
+    from agent import remote_squid
+    monkeypatch.setattr(server, "get_agent", lambda _: None)
+    monkeypatch.setattr(remote_squid, "aliases", lambda: {
+        "desk_codex": dict(harness="squid", destination="desktop:443/codex")})
+    monkeypatch.setattr(remote_squid, "pairing", lambda *_: dict(
+        prefix="desk", providers={"codex": "openai_pers"}, epoch="epoch", token="token"))
+    register = Mock()
+    monkeypatch.setattr(remote_squid, "register", register)
+    async def prepare():
+        return await server._prepare_chat_turn(topic="provider_test", message="hello", agent="desk_codex")
+    response = json.loads((await prepare()).body)
+    assert response["provider"] == "desk/openai_pers"
+    assert response["error"] == "provider_approval_required"
+    memory.write_topic_memory("provider_test", "---\nsquid:\n  deny_providers: [desk/openai_pers]\n---\n")
+    assert json.loads((await prepare()).body)["error"] == "provider_denied"
+    register.assert_not_called()
+    memory.write_topic_memory("provider_test", "---\nsquid:\n  allow_providers: [desk/openai_pers]\n---\n")
+    assert (await prepare())["harness"] == "squid"
+    register.assert_called_once()

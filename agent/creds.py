@@ -71,7 +71,7 @@ def get_codex_cli_auth() -> dict:
         data = json.loads(_CODEX_AUTH_PATH.read_text())
     except (FileNotFoundError, json.JSONDecodeError):
         return {}
-    tokens = data.get("tokens")
+    tokens = data.get("tokens") if isinstance(data, dict) else None
     return tokens if isinstance(tokens, dict) else {}
 
 

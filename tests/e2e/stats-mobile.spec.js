@@ -83,3 +83,21 @@ test.describe('stats view — mobile', () => {
     for (const w of headerWidths) expect(w).toBeGreaterThan(30);
   });
 });
+
+test('execution host filters include historical destinations', async ({ page }) => {
+  await mockApp(page);
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.route('**/stats/filters', r => r.fulfill({ json: {
+    agents: [], topics: [], hosts: ['desk.example:443'], providers: ['desk/openai'],
+  } }));
+  await page.route('**/stats?**', r => r.fulfill({ json: [] }));
+  await page.goto('/');
+  await page.evaluate(() => switchView('stats'));
+  const host = page.getByLabel('Execution host');
+  await expect(host).toBeVisible();
+  const filtered = page.waitForRequest(r => new URL(r.url()).searchParams.get('host') === 'desk.example:443');
+  await host.selectOption('desk.example:443');
+  await filtered;
+  await expect(page.locator('#sf-provider-menu')).toContainText('desk/openai');
+  await expect.poll(() => page.evaluate(() => _statsState().dimensions.host.values)).toEqual(['desk.example:443']);
+});

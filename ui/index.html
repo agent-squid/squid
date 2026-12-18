@@ -28,8 +28,10 @@
   <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:opsz,wght,FILL,GRAD@20,100..700,0..1,0" />
   <link rel="stylesheet" href="/vendor/atom-one-dark.min.css" />
   <link rel="stylesheet" href="/vendor/xterm.css" />
-  <link rel="stylesheet" href="style.css?v=20261217-492" />
+  <link rel="stylesheet" href="/vendor/katex.min.css" />
+  <link rel="stylesheet" href="style.css?v=20261218-502" />
   <script src="/vendor/highlight.min.js"></script>
+  <script src="/vendor/katex.min.js"></script>
   <script src="/vendor/marked.min.js"></script>
   <script src="/vendor/qrcode.min.js"></script>
   <script src="/vendor/xterm.min.js"></script>
@@ -825,6 +827,12 @@
               </div>
             </div>
           </div>
+          <label class="sf-field" hidden>
+            <select id="sf-host" aria-label="Execution host">
+              <option value="">All Hosts</option>
+              <option value="local">Local</option>
+            </select>
+          </label>
           <label class="sf-field">
             <select id="sf-flow">
               <option value="all" selected>All Flows</option>
@@ -864,6 +872,7 @@
         </div>
         <div id="stats-chart-box"><canvas id="stats-chart"></canvas></div>
       </div>
+      <small id="stats-quota-note" hidden>Quota Delta shows account-wide changes in percentage points. AVG includes only turns with readings. Overlapping turns and delayed updates can reflect other activity.</small>
       <div id="stats-content"></div>
     </div>
 
@@ -873,13 +882,13 @@
         <div id="agents-list"></div>
         <form id="agent-form">
           <div class="agent-form-row">
-            <input id="af-name"    type="text" placeholder="name" spellcheck="false" required />
-            <select id="af-harness"></select>
-            <select id="af-provider"></select>
+            <input id="af-name"    type="text" placeholder="name" spellcheck="false" required title="Agent name. Mention it as @name in chat to send a prompt to this agent. Saving an existing name updates that agent." />
+            <select id="af-harness" title="Harness: the agent CLI that runs the turn (for example Claude Code, Codex or OpenCode)."></select>
+            <select id="af-provider" title="Provider: the account or API used for billing and credentials. Only providers the selected harness supports are listed."></select>
             <span class="agent-model-effort">
-            <input id="af-model"   type="text" placeholder="e.g. claude-haiku-4-5, claude-sonnet-4-6, claude-opus-4-7" spellcheck="false" />
+            <input id="af-model"   type="text" placeholder="e.g. claude-haiku-4-5, claude-sonnet-4-6, claude-opus-4-7" spellcheck="false" title="Model ID passed to the harness. Leave blank to use the harness or provider default." />
             <select id="af-model-picker" class="model-picker" title="Pick a known model" aria-label="Pick a known model" hidden></select>
-            <select id="af-effort" aria-label="Reasoning effort" title="Reasoning effort"><option value="">Default</option></select>
+            <select id="af-effort" aria-label="Reasoning effort" title="Reasoning effort: how much the model thinks before answering. Default uses the model’s own setting. Only shown options are supported by the model."><option value="">Default</option></select>
             </span>
             <span class="home-mode-field" title="Sandboxed HOME: User Home (default, full environment inheritance) or Blank Home (isolated plugins/skills/settings/history; credential still symlinked from your real HOME).">
               <span class="material-symbols-outlined home-mode-icon" aria-hidden="true">location_home</span>
@@ -944,11 +953,38 @@
         <button id="settings-update-copy" class="no-agent-copy" type="button">copy</button>
         <button id="settings-update-dismiss" type="button" aria-label="Dismiss update notice" title="Dismiss">×</button>
       </div>
-      <div id="config-load-error"></div>
-      <div id="config-editor-status-line"><span id="config-editor-status"></span></div>
-      <div class="settings-hint">Validated and backed up before saving. Most changes require a restart; file roots apply immediately. <span id="config-editor-path"></span></div>
-      <div id="config-editor-scroll">
-        <div id="config-editor"></div>
+      <div id="settings-tabs" role="tablist" aria-label="Settings">
+        <button type="button" role="tab" id="configuration-tab" aria-controls="configuration-panel" aria-selected="true">Configuration</button>
+        <button type="button" role="tab" id="remote-hosts-tab" aria-controls="peer-settings" aria-selected="false" tabindex="-1">Remote Hosts</button>
+      </div>
+      <div id="configuration-panel" role="tabpanel" aria-labelledby="configuration-tab">
+        <div id="config-load-error"></div>
+        <div id="config-editor-status-line"><span id="config-editor-status"></span></div>
+        <div class="settings-hint">Validated and backed up before saving. Most changes require a restart; file roots apply immediately. <span id="config-editor-path"></span></div>
+        <div id="config-editor-scroll">
+          <div id="config-editor"></div>
+        </div>
+      </div>
+      <div id="peer-settings" role="tabpanel" aria-labelledby="remote-hosts-tab" hidden>
+        <p>Each key can prompt all current and future local agents. They can run commands, edit files and incur charges. Only share keys with trusted hosts.</p>
+        <form id="peer-key-form">
+          <input name="keyName" placeholder="Key name (e.g. laptop)" aria-label="Key name" required maxlength="80">
+          <button>Generate API key</button>
+        </form>
+        <div id="peer-secret" hidden>
+          <span>Copy this key now. It won’t be shown again.</span>
+          <input readonly aria-label="New API key" autocomplete="off">
+          <button type="button">Copy</button><button type="button">Done</button>
+        </div>
+        <p>Connect to another Squid over HTTPS. A host named desk makes its codex agent available as @desk_codex.</p>
+        <form id="peer-host-form" autocomplete="off">
+          <input name="prefix" placeholder="Host name (desk)" aria-label="Host name" required maxlength="40">
+          <input name="host" placeholder="Host address (host:port)" aria-label="Host address" required autocapitalize="none">
+          <input name="token" placeholder="Remote API key" aria-label="Remote API key" type="password" autocomplete="off" required>
+          <button>Add host</button>
+        </form>
+        <div role="status"></div>
+        <div id="peer-list"></div>
       </div>
     </div>
 
@@ -993,6 +1029,6 @@
   <div id="app-tooltip"></div>
   <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.4/dist/chart.umd.min.js"></script>
   <script src="flow-lang.js?v=20261212-387"></script>
-  <script src="app.js?v=20261217-492"></script>
+  <script src="app.js?v=20261218-502"></script>
 </body>
 </html>

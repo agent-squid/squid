@@ -148,6 +148,29 @@ _TABLES = [
         created_at  TEXT DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now')),
         PRIMARY KEY (topic, agent)
     )""",
+    """CREATE TABLE IF NOT EXISTS peer_identity (id INTEGER PRIMARY KEY, epoch TEXT NOT NULL)""",
+    """CREATE TABLE IF NOT EXISTS peer_requests (
+        peer TEXT, request_id TEXT, digest TEXT NOT NULL, msg_id INTEGER,
+        PRIMARY KEY(peer, request_id)
+    )""",
+    """CREATE TABLE IF NOT EXISTS peer_execution (
+        msg_id INTEGER PRIMARY KEY REFERENCES chat_messages(id) ON DELETE CASCADE,
+        profile TEXT NOT NULL
+    )""",
+    """CREATE INDEX IF NOT EXISTS peer_request_message ON peer_requests(msg_id)""",
+    """CREATE TABLE IF NOT EXISTS peer_usage (
+        msg_id INTEGER PRIMARY KEY REFERENCES chat_messages(id) ON DELETE CASCADE,
+        seq INTEGER, payload TEXT, created_at TEXT
+    )""",
+    """CREATE TABLE IF NOT EXISTS remote_progress (
+        msg_id INTEGER PRIMARY KEY REFERENCES chat_messages(id) ON DELETE CASCADE,
+        cursor INTEGER NOT NULL, account TEXT, local_provider TEXT
+    )""",
+    """CREATE TABLE IF NOT EXISTS remote_turns (
+        msg_id INTEGER PRIMARY KEY REFERENCES chat_messages(id) ON DELETE CASCADE,
+        endpoint TEXT NOT NULL, principal TEXT NOT NULL, payload TEXT NOT NULL,
+        remote_id INTEGER, epoch TEXT, cancel INTEGER NOT NULL DEFAULT 0
+    )""",
     """CREATE TABLE IF NOT EXISTS run_events (
         id         INTEGER PRIMARY KEY AUTOINCREMENT,
         msg_id     INTEGER NOT NULL,
@@ -2010,7 +2033,7 @@ def insert_user_message(
     flow_step_id: Optional[str] = None,
     attached_paths: Optional[list[str]] = None,
 ) -> int:
-    if source not in {"human", "workflow", "diff_viewer", "continuation"}:
+    if source not in {"human", "workflow", "diff_viewer", "continuation", "peer"}:
         source = "human"
     if context_ids or mem or mem_revision or attached_paths:
         context = {"pins": context_ids or [], "mem": mem}
@@ -2152,6 +2175,7 @@ def update_assistant_message(
     context: Optional[str] = None,
     status_raw: Optional[str] = None,
     only_if_pending: bool = False,
+    completed_at: Optional[str] = None,
 ) -> None:
     if status == "done":
         status_raw = _sanitize_status_raw(content, status_raw)
@@ -2160,17 +2184,17 @@ def update_assistant_message(
         if only_if_pending:
             cur = conn.execute(
                 "UPDATE chat_messages SET content=?, session_id=COALESCE(session_id, ?), status=?, context=?, status_raw=?,"
-                " completed_at=CASE WHEN ? THEN COALESCE(completed_at, strftime('%Y-%m-%dT%H:%M:%SZ', 'now')) ELSE completed_at END"
+                " completed_at=CASE WHEN ? THEN COALESCE(?, completed_at, strftime('%Y-%m-%dT%H:%M:%SZ', 'now')) ELSE completed_at END"
                 " WHERE id=? AND status='pending'",
-                (content, session_id, status, context, status_raw, 1 if terminal else 0, msg_id),
+                (content, session_id, status, context, status_raw, 1 if terminal else 0, completed_at, msg_id),
             )
             index_turn = bool(cur.rowcount)
         else:
             cur = conn.execute(
                 "UPDATE chat_messages SET content=?, session_id=COALESCE(session_id, ?), status=?, context=?, status_raw=?,"
-                " completed_at=CASE WHEN ? THEN COALESCE(completed_at, strftime('%Y-%m-%dT%H:%M:%SZ', 'now')) ELSE completed_at END"
+                " completed_at=CASE WHEN ? THEN COALESCE(?, completed_at, strftime('%Y-%m-%dT%H:%M:%SZ', 'now')) ELSE completed_at END"
                 " WHERE id=?",
-                (content, session_id, status, context, status_raw, 1 if terminal else 0, msg_id),
+                (content, session_id, status, context, status_raw, 1 if terminal else 0, completed_at, msg_id),
             )
             index_turn = terminal
         row = conn.execute("SELECT topic, agent, session_id FROM chat_messages WHERE id=?", (msg_id,)).fetchone()
@@ -2324,7 +2348,8 @@ def update_message_quota_snapshot(msg_id: int, before: float, after: float) -> b
     delta = round(after - before, 4)
     with _connection() as conn:
         row = conn.execute("SELECT codex_provider_home FROM chat_messages WHERE id=?", (msg_id,)).fetchone()
-        if row and row["codex_provider_home"]:
+        if (row and row["codex_provider_home"]) or conn.execute(
+                "SELECT 1 FROM remote_turns WHERE msg_id=?", (msg_id,)).fetchone():
             return False
         conn.execute(
             "UPDATE chat_messages SET quota_before=?, quota_after=?, quota_delta=?"
@@ -2528,17 +2553,18 @@ def _sanitize_pinned_assistant_content(content: str) -> str:
 
 def get_messages_by_ids(ids: list[int]) -> list[dict]:
     """Fetch specific assistant messages by ID as context history pairs.
-    Returns [user, asst, ...] dicts in ascending ID order. Only done rows with content."""
+    Returns [user, asst, ...] dicts in ascending ID order. Only done or error
+    rows with content; error replies are labelled so they read as failures."""
     if not ids:
         return []
     placeholders = ",".join("?" * len(ids))
     with _connection() as conn:
         rows = conn.execute(
-            f"""SELECT a.id, a.topic, a.agent, u.content AS user_content, a.content AS asst_content, a.context
+            f"""SELECT a.id, a.topic, a.agent, a.status, u.content AS user_content, a.content AS asst_content, a.context
                 FROM chat_messages a
                 JOIN chat_messages u ON u.id = a.reply_to
                 WHERE a.id IN ({placeholders})
-                  AND a.role = 'assistant' AND a.status = 'done'
+                  AND a.role = 'assistant' AND a.status IN ('done', 'error')
                   AND a.content IS NOT NULL AND u.content IS NOT NULL
                 ORDER BY a.id ASC""",
             ids,
@@ -2546,6 +2572,8 @@ def get_messages_by_ids(ids: list[int]) -> list[dict]:
     result = []
     for row in rows:
         asst_content = _sanitize_pinned_assistant_content(row["asst_content"])
+        if row["status"] == "error":
+            asst_content = f"[This turn failed with an error]\n{asst_content}"
         gitdiff_summary = _gitdiff_context_summary(row["context"])
         if gitdiff_summary:
             asst_content = f"{asst_content.rstrip()}\n\n{gitdiff_summary}"
@@ -2652,7 +2680,7 @@ def get_flow_run_ids_with_row_counts(counts: tuple[int, ...]) -> list[str]:
 
 def mark_orphaned_pending(before_created_at: Optional[str] = None) -> int:
     with _connection() as conn:
-        where = "status='pending' AND role='assistant' AND NOT EXISTS (SELECT 1 FROM watch_runs wr WHERE wr.assistant_msg_id=chat_messages.id)"
+        where = "status='pending' AND role='assistant' AND id NOT IN (SELECT msg_id FROM remote_turns) AND NOT EXISTS (SELECT 1 FROM watch_runs wr WHERE wr.assistant_msg_id=chat_messages.id)"
         params: list[str] = []
         if before_created_at:
             where += " AND created_at < ?"
@@ -2707,7 +2735,8 @@ def get_message(msg_id: int) -> Optional[dict]:
                       u.content AS prompt, u.context AS prompt_context, u.source AS prompt_source, u.lookback AS prompt_lookback,
                       m.session_turn_index AS session_turn_count,
                       {_PROMPT_LOOP_PASSES},
-                      re.payload AS stats_payload,
+                      re.payload AS stats_payload, (SELECT endpoint FROM remote_turns WHERE msg_id=m.id) AS destination,
+                      (SELECT cancel FROM remote_turns WHERE msg_id=m.id) AS remote_cancel,
                       {_marked_bad_expr("m")} AS marked_bad,
                       EXISTS (
                           SELECT 1 FROM message_annotations ma
@@ -2778,7 +2807,8 @@ def get_messages_flat(topic: Optional[str] = None, agent: Optional[str] = None,
                        u.content AS prompt, u.context AS prompt_context, u.source AS prompt_source, u.lookback AS prompt_lookback,
                        m.session_turn_index AS session_turn_count,
                        {_PROMPT_LOOP_PASSES},
-                       re.payload AS stats_payload,
+                       re.payload AS stats_payload, (SELECT endpoint FROM remote_turns WHERE msg_id=m.id) AS destination,
+                      (SELECT cancel FROM remote_turns WHERE msg_id=m.id) AS remote_cancel,
                        {_marked_bad_expr("m")} AS marked_bad
                 FROM chat_messages m
                 {bookmark_join}
@@ -2853,7 +2883,8 @@ def _history_rows(conn: sqlite3.Connection, where: str, params: list,
                    u.content AS prompt, u.context AS prompt_context, u.source AS prompt_source, u.lookback AS prompt_lookback,
                    m.session_turn_index AS session_turn_count,
                    {_PROMPT_LOOP_PASSES},
-                   re.payload AS stats_payload,
+                   re.payload AS stats_payload, (SELECT endpoint FROM remote_turns WHERE msg_id=m.id) AS destination,
+                      (SELECT cancel FROM remote_turns WHERE msg_id=m.id) AS remote_cancel,
                    {_marked_bad_expr("m")} AS marked_bad
             FROM chat_messages m
             {bookmark_join}
@@ -3035,7 +3066,8 @@ def get_history_items_by_ids(ids: list[int], bookmarked: bool = False, marked_ba
                        u.content AS prompt, u.context AS prompt_context, u.source AS prompt_source, u.lookback AS prompt_lookback,
                        m.session_turn_index AS session_turn_count,
                        {_PROMPT_LOOP_PASSES},
-                       re.payload AS stats_payload,
+                       re.payload AS stats_payload, (SELECT endpoint FROM remote_turns WHERE msg_id=m.id) AS destination,
+                      (SELECT cancel FROM remote_turns WHERE msg_id=m.id) AS remote_cancel,
                        {_marked_bad_expr("m")} AS marked_bad
                 FROM chat_messages m
                 {bookmark_join}
@@ -3112,7 +3144,8 @@ def search_messages(q: str, topic: Optional[str] = None, agent: Optional[str] = 
                        u.content AS prompt, u.context AS prompt_context, u.source AS prompt_source, u.lookback AS prompt_lookback,
                        m.session_turn_index AS session_turn_count,
                        {_PROMPT_LOOP_PASSES},
-                       re.payload AS stats_payload,
+                       re.payload AS stats_payload, (SELECT endpoint FROM remote_turns WHERE msg_id=m.id) AS destination,
+                      (SELECT cancel FROM remote_turns WHERE msg_id=m.id) AS remote_cancel,
                        {_marked_bad_expr("m")} AS marked_bad
                 FROM chat_messages m
                 {bookmark_join}
@@ -3184,7 +3217,8 @@ def search_prompts(q: str, topic: Optional[str] = None, agent: Optional[str] = N
                        u.content AS prompt, u.context AS prompt_context, u.source AS prompt_source, u.lookback AS prompt_lookback,
                        m.session_turn_index AS session_turn_count,
                        {_PROMPT_LOOP_PASSES},
-                       re.payload AS stats_payload,
+                       re.payload AS stats_payload, (SELECT endpoint FROM remote_turns WHERE msg_id=m.id) AS destination,
+                      (SELECT cancel FROM remote_turns WHERE msg_id=m.id) AS remote_cancel,
                        {_marked_bad_expr("m")} AS marked_bad
                 FROM chat_messages m
                 {bookmark_join}
@@ -3664,7 +3698,6 @@ def _stats_empty_aggregate() -> dict:
         "cache_read_tokens": 0,
         "cache_write_tokens": 0,
         "cost_usd": 0,
-        "quota_delta": None,
         "duration_values": [],
         "session_turns": 0,
         "adhoc_turns": 0,
@@ -3701,7 +3734,7 @@ def _stats_add_payload_to_aggregate(
         agg["cost_usd"] += cost
     qd = _stats_payload_quota_delta(stats, quota_delta)
     if isinstance(qd, (int, float)):
-        agg["quota_delta"] = (agg["quota_delta"] or 0) + qd
+        agg["chart_values"].setdefault("quota", []).append(qd)
     duration = stats.get("duration_ms")
     if isinstance(duration, (int, float)):
         agg["duration_values"].append(duration)
@@ -3744,10 +3777,7 @@ def _stats_add_payload_to_aggregate(
         if metric == "marked_bad":
             value = 1 if marked_bad else 0
         elif metric == "quota":
-            # Quota deltas normally land on the persisted message after the
-            # run-event stats payload. Use the same fallback-aware lookup as
-            # the scalar aggregate instead of consulting only that payload.
-            value = _stats_payload_quota_delta(stats, quota_delta)
+            continue  # Already collected for the table, including message fallbacks.
         else:
             value = _stats_payload_metric_value(stats, metric)
         if value is not None:
@@ -3787,7 +3817,8 @@ def _stats_finalize_aggregate(agg: dict, chart_series: Optional[list[dict]] = No
         "cache_read_tokens": agg["cache_read_tokens"],
         "cache_write_tokens": agg["cache_write_tokens"],
         "cost_usd": agg["cost_usd"],
-        "quota_delta": agg["quota_delta"],
+        "quota_delta": _aggregate_values(agg["chart_values"].get("quota", []), "avg"),
+        "quota_count": len(agg["chart_values"].get("quota", [])),
         "duration_ms": (
             sum(agg["duration_values"]) / len(agg["duration_values"])
             if agg["duration_values"] else None
@@ -3804,6 +3835,8 @@ def _stats_finalize_aggregate(agg: dict, chart_series: Optional[list[dict]] = No
     for series in chart_series or []:
         metric = str(series.get("metric") or "")
         agg_name = str(series.get("agg") or "sum").lower()
+        if metric == "quota" and agg_name == "sum":
+            agg_name = "avg"
         if agg_name in _STATS_CHART_AGGS:
             if metric == "cache_hit_rate":
                 hit = agg["chart_cache_hit"].get(metric, {})
@@ -3855,6 +3888,8 @@ def _attach_turn_stats(row: dict) -> None:
     `stats` object carrying whatever we *can* provide: the observed quota
     snapshot (msg_quota_before/after/delta, recorded by the client after the
     turn) and an elapsed wall-clock duration (completed_at - created_at)."""
+    if row.get("destination") is None:
+        row.pop("destination", None)
     payload_raw = row.pop("stats_payload", None)
     try:
         payload = json.loads(payload_raw) if payload_raw else {}
@@ -4076,6 +4111,9 @@ def _merge_chart_aggregates(
             row[field] = _aggregate_values(grouped.get(row["period"], []), agg)
 
 
+_EXECUTION_HOST = "COALESCE((SELECT substr(endpoint,1,instr(endpoint,'/')-1) FROM remote_turns WHERE msg_id=cm.id),'local')"
+
+
 def get_aggregated_stats(
     period: str = "daily",
     days: int = 30,
@@ -4087,7 +4125,7 @@ def get_aggregated_stats(
     chart_series: Optional[list[dict]] = None,
     anchor: Optional[str] = None,
     flow: str = "all",
-    provider: str = "",
+    provider: str = "", host: str = "",
 ) -> list:
     # Shift UTC timestamps to local time before bucketing so day boundaries
     # reflect the user's clock, not UTC midnight.
@@ -4119,6 +4157,7 @@ def get_aggregated_stats(
         cm_params.append(cutoff)
     _append_stats_anchor_upper(cm_clauses, cm_params, "re.created_at", anchor)
     _append_stats_in_filter(cm_clauses, cm_params, "cm.agent", agents)
+    _append_stats_in_filter(cm_clauses, cm_params, _EXECUTION_HOST, _stats_filter_values(host))
     _append_stats_in_filter(cm_clauses, cm_params, "cm.topic", topics)
     _append_stats_status_filter(cm_clauses, cm_params, statuses)
 
@@ -4141,6 +4180,7 @@ def get_aggregated_stats(
         count_params.append(cutoff)
     _append_stats_anchor_upper(count_clauses, count_params, "COALESCE(cm.completed_at, cm.created_at)", anchor)
     _append_stats_in_filter(count_clauses, count_params, "cm.agent", agents)
+    _append_stats_in_filter(count_clauses, count_params, _EXECUTION_HOST, _stats_filter_values(host))
     _append_stats_in_filter(count_clauses, count_params, "cm.topic", topics)
     _append_stats_status_filter(count_clauses, count_params, statuses)
     if adhoc == "session":
@@ -4167,6 +4207,8 @@ def get_aggregated_stats(
     elif adhoc == "adhoc":
         ss_clauses.append("COALESCE(ss.adhoc, 0) = 1")
     _append_legacy_stats_flow_filter(ss_clauses, flow)
+    if host and "local" not in _stats_filter_values(host):
+        ss_clauses.append("0")
     _append_stats_in_filter(ss_clauses, ss_params, "ss.provider", providers)
     ss_where = " AND ".join(ss_clauses)
 
@@ -4261,7 +4303,7 @@ def get_aggregated_stats(
 def get_stats_by_turn(
     days: int = 30, hours: int = 0, agent: str = "", topic: str = "", adhoc: str = "all",
     status: str = "", limit: int = 2000, anchor: Optional[str] = None, flow: str = "all",
-    provider: str = "",
+    provider: str = "", host: str = "",
 ) -> list:
     # One row per completed turn, sourced from run_events rather than session_stats:
     # session_stats is keyed by session_id and gets overwritten on every resumed
@@ -4282,6 +4324,7 @@ def get_stats_by_turn(
         params.append(cutoff)
     _append_stats_anchor_upper(clauses, params, turn_time_expr, anchor)
     _append_stats_in_filter(clauses, params, "cm.agent", agents)
+    _append_stats_in_filter(clauses, params, _EXECUTION_HOST, _stats_filter_values(host))
     _append_stats_in_filter(clauses, params, "cm.topic", topics)
     _append_stats_status_filter(clauses, params, statuses)
     if adhoc == "session":
@@ -4300,7 +4343,7 @@ def get_stats_by_turn(
         with _connection() as conn:
             rows = conn.execute(
                 f"""SELECT cm.id AS msg_id, {turn_time_expr} AS period, cm.topic,
-                           cm.agent, cm.adhoc, cm.status, cm.quota_delta,
+                           {_EXECUTION_HOST} AS execution_host, cm.agent, cm.adhoc, cm.status, cm.quota_delta,
                            cm.created_at AS cm_created_at, cm.completed_at AS cm_completed_at,
                            re.payload,
                            {_marked_bad_expr("cm")} AS marked_bad
@@ -4507,7 +4550,7 @@ def get_stats_by_breakdown(
     chart_series: Optional[list[dict]] = None,
     anchor: Optional[str] = None,
     flow: str = "all",
-    provider: str = "",
+    provider: str = "", host: str = "",
 ) -> list:
     tz_shift = f"{-tz_offset_minutes} minutes"
     re_bucket = _stats_bucket_expr("re.created_at", period, tz_shift)
@@ -4538,6 +4581,7 @@ def get_stats_by_breakdown(
         cm_params.append(cutoff)
     _append_stats_anchor_upper(cm_clauses, cm_params, "re.created_at", anchor)
     _append_stats_in_filter(cm_clauses, cm_params, "cm.agent", agents)
+    _append_stats_in_filter(cm_clauses, cm_params, _EXECUTION_HOST, _stats_filter_values(host))
     _append_stats_in_filter(cm_clauses, cm_params, "cm.topic", topics)
     _append_stats_status_filter(cm_clauses, cm_params, statuses)
 
@@ -4562,6 +4606,8 @@ def get_stats_by_breakdown(
     elif adhoc == "adhoc":
         ss_clauses.append("COALESCE(ss.adhoc, 0) = 1")
     _append_legacy_stats_flow_filter(ss_clauses, flow)
+    if host and "local" not in _stats_filter_values(host):
+        ss_clauses.append("0")
 
     _append_stats_in_filter(
         cm_clauses, cm_params,
@@ -4578,6 +4624,7 @@ def get_stats_by_breakdown(
         count_params.append(cutoff)
     _append_stats_anchor_upper(count_clauses, count_params, "COALESCE(cm.completed_at, cm.created_at)", anchor)
     _append_stats_in_filter(count_clauses, count_params, "cm.agent", agents)
+    _append_stats_in_filter(count_clauses, count_params, _EXECUTION_HOST, _stats_filter_values(host))
     _append_stats_in_filter(count_clauses, count_params, "cm.topic", topics)
     _append_stats_status_filter(count_clauses, count_params, statuses)
     if adhoc == "session":
@@ -4785,7 +4832,7 @@ def delete_stats_filter_preset(preset_id: int) -> bool:
 
 def get_stats_by_agent(
     days: int = 30, agent: str = "", topic: str = "", adhoc: str = "all",
-    anchor: Optional[str] = None, flow: str = "all", provider: str = "",
+    anchor: Optional[str] = None, flow: str = "all", provider: str = "", host: str = "",
 ) -> list:
     cutoff = _stats_cutoff(days, anchor=anchor)
     providers = _stats_filter_values(provider)
@@ -4800,6 +4847,7 @@ def get_stats_by_agent(
     _append_stats_anchor_upper(cm_clauses, cm_params, "re.created_at", anchor)
     _append_stats_in_filter(cm_clauses, cm_params, "cm.topic", topics)
     _append_stats_in_filter(cm_clauses, cm_params, "cm.agent", agents)
+    _append_stats_in_filter(cm_clauses, cm_params, _EXECUTION_HOST, _stats_filter_values(host))
 
     if adhoc == "session":
         cm_clauses.append("COALESCE(cm.adhoc, 0) = 0")
@@ -4820,6 +4868,8 @@ def get_stats_by_agent(
     elif adhoc == "adhoc":
         ss_clauses.append("COALESCE(ss.adhoc, 0) = 1")
     _append_legacy_stats_flow_filter(ss_clauses, flow)
+    if host and "local" not in _stats_filter_values(host):
+        ss_clauses.append("0")
     count_where = " AND ".join(cm_clauses).replace(
         "re.created_at", "COALESCE(cm.completed_at, cm.created_at)"
     )
@@ -4913,7 +4963,7 @@ def get_stats_by_agent(
 
 def get_stats_by_topic(
     days: int = 30, agent: str = "", topic: str = "", adhoc: str = "all",
-    anchor: Optional[str] = None, flow: str = "all", provider: str = "",
+    anchor: Optional[str] = None, flow: str = "all", provider: str = "", host: str = "",
 ) -> list:
     cutoff = _stats_cutoff(days, anchor=anchor)
     providers = _stats_filter_values(provider)
@@ -4927,6 +4977,7 @@ def get_stats_by_topic(
         cm_params.append(cutoff)
     _append_stats_anchor_upper(cm_clauses, cm_params, "re.created_at", anchor)
     _append_stats_in_filter(cm_clauses, cm_params, "cm.agent", agents)
+    _append_stats_in_filter(cm_clauses, cm_params, _EXECUTION_HOST, _stats_filter_values(host))
     _append_stats_in_filter(cm_clauses, cm_params, "cm.topic", topics)
 
     if adhoc == "session":
@@ -4948,6 +4999,8 @@ def get_stats_by_topic(
     elif adhoc == "adhoc":
         ss_clauses.append("COALESCE(ss.adhoc, 0) = 1")
     _append_legacy_stats_flow_filter(ss_clauses, flow)
+    if host and "local" not in _stats_filter_values(host):
+        ss_clauses.append("0")
     count_where = " AND ".join(cm_clauses).replace(
         "re.created_at", "COALESCE(cm.completed_at, cm.created_at)"
     )
@@ -5070,7 +5123,12 @@ def get_stats_filter_options() -> dict:
                        ) WHERE topic_value IS NOT NULL ORDER BY 1"""
                 ).fetchall()
             ]
-        return {"agents": agents, "topics": topics}
+            hosts = [r[0] for r in conn.execute(
+                "SELECT DISTINCT substr(endpoint,1,instr(endpoint,'/')-1) FROM remote_turns ORDER BY 1")]
+            providers = [r[0] for r in conn.execute(
+                "SELECT DISTINCT json_extract(payload,'$.provider') FROM run_events "
+                "WHERE event_type='stats' AND json_valid(payload) AND msg_id IN (SELECT msg_id FROM remote_turns)") if r[0]]
+        return {"agents": agents, "topics": topics, **({"hosts": hosts, "providers": providers} if hosts else {})}
     except sqlite3.OperationalError:
         return {"agents": [], "topics": []}
 
@@ -5607,7 +5665,8 @@ def save_realtime_request(principal: str, request_id: str, request_type: str, re
     return get_realtime_request(principal, request_id)["result"]
 
 
-def insert_run_event(msg_id: int, seq: int, event_type: str, payload: Optional[str], created_at: Optional[str] = None) -> str:
+def insert_run_event(msg_id: int, seq: int, event_type: str, payload: Optional[str], created_at: Optional[str] = None,
+                     *, remote_cursor: Optional[int] = None) -> str:
     event_created_at = created_at or _utc_now_iso()
     with _connection() as conn:
         cur = conn.execute(
@@ -5626,6 +5685,14 @@ def insert_run_event(msg_id: int, seq: int, event_type: str, payload: Optional[s
             if row and row["created_at"]:
                 return row["created_at"]
         else:
+            if remote_cursor is not None:
+                conn.execute("INSERT INTO remote_progress(msg_id,cursor) VALUES (?,?) "
+                             "ON CONFLICT(msg_id) DO UPDATE SET cursor=excluded.cursor", (msg_id, remote_cursor))
+            if event_type == "stats":
+                # Keep the last per-turn counters even after the stream expires.
+                conn.execute("INSERT OR REPLACE INTO peer_usage SELECT ?,?,?,? "
+                             "WHERE EXISTS (SELECT 1 FROM peer_requests WHERE msg_id=?)",
+                             (msg_id, seq, payload, event_created_at, msg_id))
             message = conn.execute("SELECT topic, agent FROM chat_messages WHERE id=?", (msg_id,)).fetchone()
             if message:
                 event_payload = payload

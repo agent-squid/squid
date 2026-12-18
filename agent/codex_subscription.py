@@ -256,7 +256,7 @@ def _codex_tokens(home: Path) -> dict:
     return tokens
 
 
-def _codex_account(tokens: dict) -> str | None:
+def _codex_account(tokens: dict, *, stable_only: bool = False) -> str | None:
     if not tokens:
         return None
     try:
@@ -267,6 +267,8 @@ def _codex_account(tokens: dict) -> str | None:
             raise ValueError
         binding = json.dumps([identity.get("iss"), subject, tokens.get("account_id")])
     except (AttributeError, IndexError, KeyError, TypeError, ValueError):
+        if stable_only:
+            return None
         # For legacy stores without an identifiable subject, treat a rewrite
         # conservatively as an account change.
         binding = json.dumps(tokens, sort_keys=True)

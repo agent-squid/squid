@@ -886,6 +886,9 @@ chart-ready time-series. The three documented shapes below (`group=time`,
 `new_input_tokens` = `input_tokens - history_input_tokens` — net new tokens excluding
 injected adhoc context history. Useful for understanding actual prompt cost vs. re-injected context cost.
 
+Grouped Stats rows return the mean `quota_delta` across `quota_count` recorded
+observations. Missing readings are excluded and zero changes count. Quota chart
+requests for SUM resolve to `chart_quota_avg`. On individual turns,
 `quota_delta` is an observational estimate (`quota_after - quota_before`), not
 per-prompt attribution. Concurrent prompts on the same provider have overlapping
 measurement windows and can double-count usage when these values are summed.

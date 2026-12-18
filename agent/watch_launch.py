@@ -44,7 +44,9 @@ def configure(service, api_url=None):
 
 
 async def run(runner, prompt, *, persistent=False, shell=False, request_text=None, continuation_scope=None, on_launch=None, **kwargs):
-    service = _service
+    from .remote_squid import peer_lane
+    remote = peer_lane(kwargs.get("topic"))
+    service = None if remote else _service
     turn = None
     continuation_token = None
     history_token = None
@@ -71,7 +73,7 @@ async def run(runner, prompt, *, persistent=False, shell=False, request_text=Non
     plain_request = not shell and not original_request.lstrip().startswith('/')
     inject_notice = plain_request and not kwargs.get('resume_session_id')
     try:
-        if _api_url and not persistent and not shell:
+        if _api_url and not remote and not persistent and not shell:
             from . import continuations
             continuation_token = await call(continuations.mint, kwargs.get('msg_id'), continuation_scope,
                                             kwargs.get('response_timeout'))

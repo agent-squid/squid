@@ -226,15 +226,11 @@ test('/clear warns before stopping a running prompt and cancels cleanly', async 
     cmdBodies.push(route.request().postDataJSON());
     await route.fulfill({ json: { ok: true, agent: 'claude' } });
   });
-  page.on('dialog', async dialog => {
-    expect(dialog.message()).toContain('clear will stop the prompt currently running on #squid@claude');
-    await dialog.dismiss();
-  });
-
   await page.goto('/');
   await page.fill('#input', '#squid@claude /clear');
   await page.keyboard.press('Enter');
-  await page.waitForTimeout(200);
+  await expect(page.locator('#restart-modal-copy')).toContainText('Clearing #squid@claude will stop');
+  await page.locator('#restart-modal-cancel').click();
 
   expect(cmdBodies).toHaveLength(0);
   await expect(page.locator('.cmd-feedback')).toContainText('clear cancelled');
@@ -251,17 +247,13 @@ test('/clear warning can be accepted before sending clear command', async ({ pag
     cmdBodies.push(route.request().postDataJSON());
     await route.fulfill({ json: { ok: true, agent: 'claude' } });
   });
-  page.on('dialog', async dialog => {
-    expect(dialog.message()).toContain('clear will stop the prompt currently running on #squid@claude');
-    await dialog.accept();
-  });
-
   await page.goto('/');
   await page.fill('#input', '#squid@claude /clear');
   await page.keyboard.press('Enter');
-  await page.waitForTimeout(200);
+  await expect(page.locator('#restart-modal-copy')).toContainText('Clearing #squid@claude will stop');
+  await page.locator('#restart-modal-confirm').click();
 
-  expect(cmdBodies).toHaveLength(1);
+  await expect.poll(() => cmdBodies.length).toBe(1);
   expect(cmdBodies[0]).toMatchObject({ command: 'clear', topic: 'squid', agent: 'claude' });
 });
 
@@ -329,7 +321,7 @@ test('kill button appears on thinking bubble and sends stop_msg with msg_id', as
   await page.evaluate(() => {
     const orig = window.fetch;
     window.fetch = async (url, opts) => {
-      if (!url.includes('/chat')) return orig(url, opts);
+      if (url !== '/chat') return orig(url, opts);
       const { readable, writable } = new TransformStream();
       const writer = writable.getWriter();
       const enc = new TextEncoder();

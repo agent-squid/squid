@@ -323,3 +323,128 @@ test('dedicated AGY profile opens setup and keeps quick OAuth available', async 
   expect(docsOnly).toBeNull();
   await expect(page.locator('#codex-device-login')).toBeHidden();
 });
+
+test('remote settings show a generated key once and list discovered aliases', async ({ page }) => {
+  await mockApp(page);
+  let hosts = [];
+  await page.route('**/config/peers', r => r.fulfill({ json: { keys: [], hosts } }));
+  await page.route('**/config/peers/keys', r => r.fulfill({ json: { token: 'one-time-value' } }));
+  await page.route('**/config/peers/hosts', r => {
+    const { host, prefix } = r.request().postDataJSON();
+    hosts = [{ host, prefix, agents: ['codex'], providers: { codex: 'remote' },
+      accounts: { codex: { choices: ['personal'] } } }];
+    return r.fulfill({ json: { ok: true } });
+  });
+  await page.goto('/');
+  await page.evaluate(() => switchView('settings'));
+  const panel = page.locator('#peer-settings');
+  const remote = page.getByRole('tab', { name: 'Remote Hosts' });
+  await expect(panel).toBeHidden();
+  await remote.click();
+  await expect(page.locator('#config-editor-actions')).toBeHidden();
+  await expect(page.locator('#config-editor-scroll')).toBeHidden();
+  await expect(page.locator('#settings-update-check')).toBeVisible();
+  await panel.getByLabel('Key name').fill('laptop');
+  await panel.getByText('Generate API key').click();
+  await expect(panel.getByLabel('New API key')).toHaveValue('one-time-value');
+  await remote.press('ArrowLeft');
+  await page.locator('#restart-modal-cancel').click();
+  await expect(panel.getByLabel('New API key')).toHaveValue('one-time-value');
+  await remote.press('ArrowLeft');
+  await page.locator('#restart-modal-confirm').click();
+  await expect(page.locator('#config-editor-actions')).toBeVisible();
+  await remote.click();
+  await expect(panel.getByLabel('New API key')).toHaveValue('');
+  await panel.getByLabel('Host name').fill('desk');
+  await panel.getByLabel('Host address').fill('desktop.example');
+  await panel.getByLabel('Remote API key').fill('test-token');
+  await panel.getByText('Add host').click();
+  await expect(panel.locator('#peer-list')).toContainText('@desk_codex · desk/remote');
+  await page.route('**/config/peers/mapping', r => {
+    hosts[0].accounts.codex.local = r.request().postDataJSON().provider;
+    return r.fulfill({ json: { ok: true } });
+  });
+  await panel.getByLabel('Quota account for @desk_codex').selectOption('personal');
+  await expect(panel.locator('#peer-list')).toContainText('Shared with personal');
+  await expect(panel.getByLabel('Remote API key')).toHaveValue('');
+});
+
+test('desktop agent form keeps Save on the same row and explains fields', async ({ page }) => {
+  await page.setViewportSize({ width: 820, height: 700 });
+  await mockApp(page);
+  await page.goto('/');
+  await page.locator('.nav-tab[data-view="agents"]').click();
+  await page.waitForSelector('#agents-list table');
+  const centers = await page.evaluate(() => ['#af-name', '#af-cwd', '.agent-form-row button[type=submit]']
+    .map(selector => { const r = document.querySelector(selector).getBoundingClientRect(); return Math.round(r.top + r.height / 2); }));
+  expect(Math.max(...centers) - Math.min(...centers)).toBeLessThanOrEqual(2);
+  for (const id of ['af-name', 'af-harness', 'af-provider', 'af-model', 'af-effort', 'af-cwd']) {
+    await expect(page.locator('#' + id)).toHaveAttribute('title', /.{30,}/);
+  }
+});
+
+test('remote quota refresh follows the recorded match and skips unknown accounts', async ({ page }) => {
+  await mockApp(page);
+  await page.route('**/config/peers/turn/*', r => r.fulfill({
+    json: r.request().url().endsWith('/42') ? { provider: 'local_personal' } : {},
+  }));
+  await page.goto('/');
+  const calls = await page.evaluate(async () => {
+    const reads = [];
+    _agentsCache = [{ name: 'desk_codex', destination: 'desk:443/codex', provider: 'same_name' }];
+    fetchQuotaForBackend = async provider => reads.push(provider);
+    const initial = await resolveQuotaProvider('squid', 'desk_codex');
+    await refreshRemoteQuota(41);
+    await refreshRemoteQuota(42);
+    return { initial, reads };
+  });
+  expect(calls).toEqual({ initial: null, reads: ['local_personal'] });
+});
+
+test('leaving Settings while key generation is pending requires confirmation', async ({ page }) => {
+  await mockApp(page);
+  await page.route('**/config/peers', r => r.fulfill({ json: { keys: [], hosts: [] } }));
+  let release;
+  const gate = new Promise(resolve => { release = resolve; });
+  await page.route('**/config/peers/keys', async r => {
+    await gate;
+    await r.fulfill({ json: { token: 'secret' } });
+  });
+  await page.goto('/');
+  await page.evaluate(() => switchView('settings'));
+  await page.getByRole('tab', { name: 'Remote Hosts' }).click();
+  await page.getByLabel('Key name').fill('desk');
+  const started = page.waitForRequest('**/config/peers/keys');
+  await page.getByText('Generate API key').click();
+  await started;
+  await page.evaluate(() => navigateView('chat'));
+  await expect(page.locator('#restart-modal-title')).toContainText('one-time API key');
+  await page.locator('#restart-modal-cancel').click();
+  release();
+  await expect(page.getByLabel('New API key')).toHaveValue('secret');
+  await page.evaluate(() => navigateView('chat'));
+  await page.locator('#restart-modal-confirm').click();
+  await expect(page.locator('#view-chat')).toBeVisible();
+  await expect(page.locator('#peer-secret input')).toHaveValue('');
+});
+
+test('remote cancellation stays pending until explicitly abandoned', async ({ page }) => {
+  await mockApp(page);
+  await page.route('**/config/realtime', r => r.fulfill({ json: { transport: 'sse' } }));
+  await page.route('**/cmd', r => r.fulfill({ json: { ok: true, pending: true } }));
+  let posts = 0;
+  await page.route('**/chat/47/abandon', r => { posts++; return r.fulfill({ json: { ok: true } }); });
+  await page.goto('/');
+  await page.evaluate(() => messages.append(makeWipBubble({
+    id: 47, topic: 'test', agent: 'desk_echo', destination: 'desk:443/echo', status: 'pending',
+  })));
+  const bubble = page.locator('.msg-thinking[data-msg-id="47"]');
+  await bubble.locator('.thinking-kill-btn').click();
+  await expect(bubble).toContainText('Waiting for remote cancellation');
+  await bubble.getByText('Abandon locally').click();
+  await page.locator('#restart-modal-cancel').click();
+  expect(posts).toBe(0);
+  await bubble.getByText('Abandon locally').click();
+  await page.locator('#restart-modal-confirm').click();
+  await expect.poll(() => posts).toBe(1);
+});

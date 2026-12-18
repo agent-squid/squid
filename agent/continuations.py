@@ -1092,23 +1092,41 @@ async def _maintain_cancellations(dispatcher):
         await asyncio.sleep(.5)
 
 
+async def _dispatch_claimed(row, dispatcher):
+    try:
+        await dispatch(row, dispatcher)
+    except Exception:
+        log.exception('Continuation dispatch failed for %s', row['id'])
+        # Unknown side effects after a dispatch failure require inspection.
+        with _connection() as conn:
+            conn.execute("UPDATE continuations SET state='ambiguous',reason='dispatch_failed' WHERE id=? AND state IN ('claimed','running')", (row['id'],))
+
+
 async def _maintain_dispatch(dispatcher):
-    while True:
-        row = None
-        try:
-            if _enabled:
-                row = await call(claim, dispatcher.busy_topics())
-                if row:
-                    await dispatch(row, dispatcher)
-        except asyncio.CancelledError:
-            raise
-        except Exception:
-            log.exception('Continuation dispatch failed')
-            if row:
-                # Unknown side effects after a dispatch failure require inspection.
-                with _connection() as conn:
-                    conn.execute("UPDATE continuations SET state='ambiguous',reason='dispatch_failed' WHERE id=? AND state IN ('claimed','running')", (row['id'],))
-        await asyncio.sleep(.5)
+    # Reserve the topic through preparation and finalization, including the
+    # intervals when the child isn't visible in the normal dispatcher queue.
+    active = {}
+    try:
+        while True:
+            try:
+                for topic, task in list(active.items()):
+                    if task.done():
+                        del active[topic]
+                        if not task.cancelled():
+                            task.result()
+                if _enabled:
+                    row = await call(claim, dispatcher.busy_topics() | set(active))
+                    if row:
+                        active[row['topic']] = asyncio.create_task(
+                            _dispatch_claimed(row, dispatcher), name=f"continuation-{row['id']}")
+            except Exception:
+                log.exception('Continuation dispatch scan failed')
+            await asyncio.sleep(.5)
+    finally:
+        for task in active.values():
+            task.cancel()
+        for task in active.values():
+            await settle(task)
 
 
 async def cancel_descendants(dispatcher, rows=None, *, reason='Sequence cancelled'):

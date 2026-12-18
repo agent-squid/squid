@@ -152,6 +152,58 @@ scrollBtn.addEventListener('mouseleave', () => {
 });
 
 marked.setOptions({ breaks: true });
+function renderTexFormula({ raw, tex, displayMode }) {
+  try {
+    // Undo the extra escape added by escapeMarkdownTildes within math only.
+    return katex.renderToString(tex.replace(/\\~/g, '~'), {
+      displayMode, trust: false, maxSize: 20, maxExpand: 500,
+    });
+  } catch {
+    return escapeHtml(raw);
+  }
+}
+
+marked.use({
+  extensions: [{
+    // Capture standalone displays before Markdown interprets lines such as
+    // "- b" as lists or indented matrix rows as code blocks.
+    name: 'texDisplay',
+    level: 'block',
+    start(src) {
+      return src.search(/^ {0,3}(?:\\\[|\$\$)[ \t]*\n/m);
+    },
+    tokenizer(src) {
+      const match = /^ {0,3}(\\\[|\$\$)[ \t]*\n/.exec(src);
+      if (!match) return;
+      const close = match[1] === '$$' ? /^ {0,3}\$\$[ \t]*(?:\n|$)/m : /^ {0,3}\\\][ \t]*(?:\n|$)/m;
+      const body = src.slice(match[0].length);
+      const end = close.exec(body);
+      if (!end) return;
+      const tex = body.slice(0, end.index);
+      if (/^ {0,3}(?:```|~~~|\\\[|\$\$)/m.test(tex)) return;
+      return { type: 'texDisplay', raw: match[0] + tex + end[0], tex, displayMode: true };
+    },
+    renderer: renderTexFormula,
+  }, {
+    name: 'texFormula',
+    level: 'inline',
+    start(src) {
+      return src.search(/\\[(\[]|\$/);
+    },
+    tokenizer(src, tokens) {
+      const match = /^(?:\\\[([\s\S]+?)\\\]|\\\((.+?)\\\)|\$\$([\s\S]+?)\$\$|\$(?![\s$])((?:\\\$|[^$\n])+?)(?<!\s)\$(?!\w))/.exec(src);
+      if (!match) return;
+      // Markdown escapes attached to an identifier, e.g. arr\[0\] or fn\(x\).
+      if ((match[1] || match[2]) && /[\p{L}\p{N}_\])]/u.test(tokens?.at(-1)?.raw?.slice(-1) || '')) return;
+      return {
+        type: 'texFormula', raw: match[0],
+        tex: match[1] ?? match[2] ?? match[3] ?? match[4],
+        displayMode: !!(match[1] || match[3]),
+      };
+    },
+    renderer: renderTexFormula,
+  }],
+});
 
 const VISUALIZATION_REFERENCE = /^[ \t]{0,3}visualize(\{[^\n]*\})[ \t]*(?:\n|$)/;
 
@@ -457,6 +509,10 @@ function agentSlugColor(agent, backendFallback = null) {
 
 function setAgentSlugColor(el, agent, backendFallback = null) {
   el.dataset.agentName = agent || '';
+  if (el.dataset.showDestination) {
+    const destination = el.dataset.destination || _agentsCache?.find(a => a.name === agent)?.destination;
+    if (destination) el.textContent = '@' + agent + ' → ' + destination;
+  }
   if (backendFallback) el.dataset.backendFallback = backendFallback;
   el.style.setProperty('--agent-color', agentSlugColor(agent, backendFallback));
   if (agent && !backendFallback && !_agentsCache) _acAgents().catch(() => {});
@@ -639,6 +695,10 @@ function isMobileViewport() {
 
 function switchView(name) {
   if (!MOBILE_VIEW_ORDER.includes(name)) return;
+  if (currentView === 'settings' && name !== 'settings') {
+    if (deferForUnsavedChanges(peerKeyDraft, () => switchView(name))) return;
+    document.getElementById('configuration-tab').click();
+  }
   if (currentView === 'files' && name !== 'files') {
     fileViewerLoads.get(document.querySelector('#view-files > #file-modal-box'))?.abort();
   }
@@ -679,7 +739,7 @@ function mobileViewDepthToChat() {
 
 function viewEditorBeingLeft(name) {
   if (name === currentView || !MOBILE_VIEW_ORDER.includes(name)) return null;
-  if (currentView === 'settings') return configDraft;
+  if (currentView === 'settings') return peerKeyDraft?.isDirty() ? peerKeyDraft : configDraft;
   if (currentView === 'files') return fileDrafts.get(document.querySelector('#view-files > #file-modal-box'));
   return null;
 }
@@ -1776,6 +1836,7 @@ function setTopicChip(topic, agent, adhoc = false, lookback = 0, opts = {}) {
     if (agent) {
       const aSpan = document.createElement('span');
       aSpan.className = 'chip-agent';
+      aSpan.dataset.showDestination = '1';
       aSpan.textContent = '@' + agent;
       setAgentSlugColor(aSpan, agent);
       topicChipEl.appendChild(aSpan);
@@ -2286,7 +2347,7 @@ function parseInput(text) {
 
 // ── topic tag helper (colored, clickable) ──────────────────────────────────────
 
-function makeTopicTag(topic, agent, { clickable = false, adhoc = false, lookback = 0, backend = null, loopPasses = null } = {}) {
+function makeTopicTag(topic, agent, { destination = null, clickable = false, adhoc = false, lookback = 0, backend = null, loopPasses = null } = {}) {
   const wrap = document.createElement('span');
   wrap.className = 'topic-tag' + (clickable ? ' clickable' : '');
 
@@ -2298,6 +2359,8 @@ function makeTopicTag(topic, agent, { clickable = false, adhoc = false, lookback
   if (agent) {
     const aSpan = document.createElement('span');
     aSpan.className = 'tag-agent';
+    if (destination) aSpan.dataset.destination = destination;
+    aSpan.dataset.showDestination = '1';
     aSpan.textContent = '@' + agent;
     setAgentSlugColor(aSpan, agent, backend);
     wrap.appendChild(aSpan);
@@ -4643,7 +4706,7 @@ async function handleCommand(cmd, topic, agent, adhoc = false, lookback = 0, opt
     const detail = cmd.command === 'stop'    ? `#${topic} — killed ${data.killed}`
                  : cmd.command === 'stopall' ? `#${topic} — killed ${data.killed}, drained ${data.drained}`
                  : `#${topic} — drained ${data.drained}`;
-    feedbackEl.textContent = `${label} ${detail}`;
+    feedbackEl.textContent = `${label} ${detail}` + (data.remote_pending ? `, awaiting ${data.remote_pending} remote cancellations` : "");
   } catch {
     feedbackEl.textContent = `${label} — request failed`;
   }
@@ -4817,6 +4880,7 @@ function deferForUnsavedChanges(draft, proceed) {
     cancelLabel: 'Keep editing',
     confirmLabel: 'Discard changes',
     discardChanges: true,
+    ...draft.warning,
   }).then(discard => {
     if (discard) {
       draft.discard();
@@ -5466,9 +5530,8 @@ async function _maybeCollapseExpandedSlug(force = false, allowCompletedPrompt = 
   if (!m) return;
 
   const prompt = m[5];
-  // Keep a filter's literal scope: chip promotion resolves an omitted agent
-  // to the topic's latest agent, which would narrow a topic-only filter.
-  if (parseCommand(prompt)?.command === 'filter') return;
+  // Chip promotion fills in the latest agent, narrowing topic-wide commands.
+  if (['filter', 'stop', 'stopall'].includes(parseCommand(prompt)?.command)) return;
   const promptStart = val.length - prompt.length;
   if (!force && (input.selectionStart < promptStart || input.selectionEnd < promptStart)) return;
 
@@ -6908,7 +6971,7 @@ async function sendMessage(text, opts = {}) {
     killBtn.disabled = true;
     clearCancellationError(thinkingBubble);
     try {
-      if (queuePosition !== null) {
+      if (queuePosition !== null && !remoteTurn) {
         const response = await fetch('/cmd', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
@@ -6920,7 +6983,11 @@ async function sendMessage(text, opts = {}) {
         markDequeued();
         pollProcs();
       } else if (msgId) {
-        await cancelRealtimeMessage(msgId, topic, agent, 'live_bubble_stop');
+        const result = await cancelRealtimeMessage(msgId, topic, agent, 'live_bubble_stop');
+        if (result.pending) {
+          showPendingCancellation(thinkingBubble, msgId);
+          return;
+        }
         const data = await readTurnStatus(msgId, { signal: AbortSignal.timeout(2000) }).catch(() => null);
         if (data?.status === 'done' || (completionRendered && turnStatus === 'done')) {
           if (data?.status === 'done') markSessionContextDelivered(data.session_id || data.stats?.session_id || lastSessionId, data);
@@ -7104,6 +7171,7 @@ async function sendMessage(text, opts = {}) {
 
   let firstDataReceived = false;
 
+  let remoteTurn = false;
   let quotaBackend = nativeShell ? null : await resolveQuotaProvider(topic, agent);
   let dedicatedQuota = !!_providerMetadata[quotaBackend]?.dedicated_login;
   let quotaBeforeSnapshot = nativeShell || dedicatedQuota || ['antigravity', 'squid'].includes(gaugeTypeFor(quotaBackend))
@@ -7151,7 +7219,11 @@ async function sendMessage(text, opts = {}) {
     settleAttachments ??= trackAttachmentSend({ topic, agent: _effectiveAgent, adhoc }, _attachedFiles);
   }
 
-  function applyResolvedQuotaProvider({ provider, dedicated_codex }) {
+  function applyResolvedQuotaProvider({ provider, dedicated_codex, remote, destination, harness }) {
+    if (remote || destination || harness === 'squid') {
+      remoteTurn = true;
+      return;
+    }
     if (!provider) return;
     dedicatedQuota = dedicated_codex ?? !!_providerMetadata[provider]?.dedicated_login;
     if (provider === quotaBackend) return;
@@ -7173,8 +7245,13 @@ async function sendMessage(text, opts = {}) {
       clearPendingContext = () => {};
       if (msgId) savePendingCartTurn(msgId, null);
     }
-    if (quotaFinalized) return;
+    if (quotaFinalized || (remoteTurn && !statusKnown)) return;
     quotaFinalized = true;
+    if (remoteTurn) {
+      quotaTrackEnd(quotaBackend);
+      if (msgId) void refreshRemoteQuota(msgId);
+      return;
+    }
     const gaugeType = gaugeTypeFor(quotaBackend);
     const afterOnly = gaugeType === 'antigravity';
     if (nativeShell) return;
@@ -8450,6 +8527,8 @@ document.addEventListener('touchstart', e => {
 // ── helpers ──────────────────────────────────────────────────────────────────
 
 function toolLabel(tool) {
+  if (tool.name === 'Remote WorktreeSync') return 'Remote sync · ' + (tool.input?.status || 'unknown');
+  if (tool.name === 'Remote GitDiff') return 'Remote changes · ' + (tool.input?.repo || 'View diff');
   const name = tool.name || '';
   if (name === 'GitDiff') {
     const n = tool.file_count ?? (tool.files || []).length;
@@ -8469,6 +8548,8 @@ function toolLabel(tool) {
 
 function changeTools(tools) {
   tools = dedupeToolRecords(tools);
+  const remote = tools.filter(t => t.name === 'Remote GitDiff' || t.name === 'Remote WorktreeSync');
+  if (remote.length) return remote;
   const syncByWorktree = new Map();
   for (const tool of tools || []) {
     if (tool.name === 'WorktreeSync' && tool.worktree_repo && tool.status) {
@@ -8898,6 +8979,7 @@ function makeDeferredDiff(endpoint, toggle, container, expandedClass) {
 }
 
 function makeToolBlock(tool, msgId, timestamp, messageTopic = null) {
+  if (tool.name === 'Remote GitDiff' || tool.name === 'Remote WorktreeSync') return makeTraceToolBlock(tool);
   const name = tool.name || '';
   const block = document.createElement('div');
   block.className = 'tool-block';
@@ -10020,7 +10102,7 @@ function appendHistoryItem(item, container) {
   const asstHeader = document.createElement('div');
   asstHeader.className = 'response-header';
   const asstLabel = item.agent || item.backend;
-  const asstTag = makeTopicTag(item.topic || 'default', asstLabel, { clickable: true, adhoc: !!item.adhoc, lookback: lb, backend: item.backend || null, loopPasses: item.loop_passes });
+  const asstTag = makeTopicTag(item.topic || 'default', asstLabel, { destination: item.destination, clickable: true, adhoc: !!item.adhoc, lookback: lb, backend: item.backend || null, loopPasses: item.loop_passes });
   const asstHeaderText = document.createElement('span');
   asstHeaderText.className = 'response-header-text';
   asstHeaderText.appendChild(asstTag);
@@ -10188,7 +10270,7 @@ function makeWipBubble(item) {
   const content = document.createElement('div');
   content.className = 'thinking-live';
   const asstLabel = item.agent || item.backend || '';
-  headerText.appendChild(makeTopicTag(item.topic || 'default', asstLabel, {
+  headerText.appendChild(makeTopicTag(item.topic || 'default', asstLabel, { destination: item.destination,
     clickable: true,
     adhoc: !!item.adhoc,
     lookback: item.stats?.lookback ?? 0,
@@ -10214,13 +10296,15 @@ function makeWipBubble(item) {
     killBtn.disabled = true;
     clearCancellationError(bubble);
     try {
-      await cancelRealtimeMessage(item.id, item.topic, item.agent, 'history_bubble_stop');
+      const result = await cancelRealtimeMessage(item.id, item.topic, item.agent, 'history_bubble_stop');
+      if (result.pending) showPendingCancellation(bubble, item.id);
     } catch (error) {
       killBtn.disabled = false;
       showCancellationError(bubble, error);
     }
   });
   bubble.appendChild(killBtn);
+  if (item.remote_cancel) showPendingCancellation(bubble, item.id);
   addThinkingHeightButton(bubble);
   return bubble;
 }
@@ -10284,7 +10368,9 @@ async function replacePendingWithStoredItem(item, wipBubble, onStored = null, on
       && item.source !== 'shell' && quotaTrackedMsgIds.has(Number(item.id));
     untrackQuotaForTurn(item.id);
     onSettled?.(data);
-    if (refreshDiscovered) {
+    if (data?.destination && !onStored && !onSettled && data.status === 'done') {
+      void refreshRemoteQuota(item.id);
+    } else if (refreshDiscovered) {
       try {
         const backend = splitAgentRef(data.stats?.backend).provider;
         if (['antigravity', 'squid'].includes(gaugeTypeFor(backend))) {
@@ -10772,6 +10858,36 @@ const realtimeV1 = (() => {
   };
 })();
 
+function showPendingCancellation(bubble, id) {
+  if (bubble.querySelector('.remote-cancel')) return;
+  const stop = bubble.querySelector('.thinking-kill-btn');
+  if (stop) stop.disabled = true;
+  const notice = document.createElement('div');
+  notice.className = 'remote-cancel';
+  notice.textContent = 'Waiting for remote cancellation. ';
+  const abandon = document.createElement('button');
+  abandon.type = 'button';
+  abandon.textContent = 'Abandon locally';
+  abandon.onclick = async () => {
+    if (!await confirmRestartWithRunningPrompts([], {
+      header: 'Remote Hosts', title: 'Stop tracking this turn?',
+      copy: 'Remote work may still run and incur charges. Squid will stop retrying cancellation and collecting results.',
+      confirmLabel: 'Abandon locally', discardChanges: true,
+    })) return;
+    abandon.disabled = true;
+    try {
+      const response = await fetch('/chat/' + Number(id) + '/abandon', { method: 'POST' });
+      if (!response.ok && response.status !== 409) throw new Error('Unable to stop tracking this turn.');
+      await replacePendingWithStoredItem({ id: Number(id), topic: bubble.dataset.topic }, bubble);
+    } catch (error) {
+      abandon.disabled = false;
+      showCancellationError(bubble, error);
+    }
+  };
+  notice.append(abandon);
+  bubble.append(notice);
+}
+
 async function cancelRealtimeMessage(msgId, topic = 'default', agent = null, source = 'unspecified') {
   const transportMode = await realtimeTransportMode;
   if (transportMode !== 'sse' && realtimeV1) {
@@ -10782,7 +10898,7 @@ async function cancelRealtimeMessage(msgId, topic = 'default', agent = null, sou
         error.realtimeCommandResult = true;
         throw error;
       }
-      return true;
+      return result.pending ? result : true;
     } catch (error) {
       if (transportMode === 'websocket' ||
           (error.realtimeCommandResult && !error.realtimeCommandTimedOut)) throw error;
@@ -10796,7 +10912,8 @@ async function cancelRealtimeMessage(msgId, topic = 'default', agent = null, sou
     body: JSON.stringify({ command: 'stop_msg', topic, msg_id: Number(msgId), source }),
   });
   if (!response.ok) throw new Error('Unable to cancel response.');
-  return true;
+  const result = await response.json().catch(() => null);
+  return result?.pending ? result : true;
 }
 
 // Verify exact rendered IDs: absence from a bounded lifecycle snapshot is not
@@ -11118,6 +11235,7 @@ async function reconnectPendingItem(item, wipBubble, { forceSse = false, onStore
         if (res.ok) {
           const data = await res.json();
           if (stopped || finishing) return;
+          if (data.remote_cancel && data.status === "pending") showPendingCancellation(wipBubble, item.id);
           if (isChatStatusTerminal(data)) {
             finish();
             return;
@@ -11323,6 +11441,7 @@ async function pollPendingItem(item, wipBubble, onStored = null, onSettled = nul
       const res = await fetch(`/chat/${item.id}/status`);
       if (!res.ok) return;
       const data = await res.json();
+      if (data.remote_cancel && data.status === "pending") showPendingCancellation(wipBubble, item.id);
       if (isChatStatusTerminal(data)) {
         cancelPendingPoll(wipBubble);
         await replacePendingWithStoredItem(item, wipBubble, onStored, onSettled);
@@ -12267,6 +12386,15 @@ function quotaTrackEnd(backend) {
 // count or a leak.
 const quotaTrackedMsgIds = new Map();
 
+async function refreshRemoteQuota(msgId) {
+  try {
+    const result = await fetch('/config/peers/turn/' + msgId);
+    if (!result.ok) return;
+    const { provider } = await result.json();
+    if (provider) await fetchQuotaForBackend(provider, true);
+  } catch { /* A disconnected host must not block transcript recovery. */ }
+}
+
 async function trackQuotaForPendingTurn(msgId, topic, agent) {
   const id = Number(msgId);
   if (!Number.isFinite(id) || id <= 0 || quotaTrackedMsgIds.has(id)) return;
@@ -12373,6 +12501,7 @@ async function resolveQuotaProvider(topicName, agentName) {
 
   const agents = await _acAgents();
   const agent = agents.find(a => a.name === agentName);
+  if (agent?.destination) return null;
   return agent?.provider || splitAgentRef(agent?.backend).provider || null;
 }
 
@@ -13232,7 +13361,8 @@ function initAntigravityQuota() {
 let statsPeriod = 'turn';
 let statsBreakdown = '';
 // anchor: null means "now"; otherwise an ISO timestamp the days/hours window ends at.
-let statsFilters = { days: -3, provider: [], agents: [], topics: [], adhoc: 'all', status: [], flow: 'all', anchor: null };
+let remoteStatsProviders = [];
+let statsFilters = { host: '', days: -3, provider: [], agents: [], topics: [], adhoc: 'all', status: [], flow: 'all', anchor: null };
 const STATS_STATUS_LABELS = { done: 'Complete', error: 'Error', cancelled: 'Cancelled', shell: 'Shell' };
 // statsFilters.days doubles as an hours flag: negative values mean
 // "-days" hours (e.g. -3 = 3h). Only the 'turn' grain offers sub-day ranges,
@@ -13358,6 +13488,8 @@ function _statsAppendPager(totalRows) {
 }
 
 function _setStatsTable(html) {
+  document.getElementById('stats-quota-note').hidden =
+    !_statsMeasureSelected('quota') && !_statsChartSeries().some(s => s.metric === 'quota');
   statsContent.innerHTML = `<div class="stats-table-scroll">${html}</div>`;
 }
 
@@ -13496,7 +13628,7 @@ const CHART_METRICS = {
   tokens_out:     { label: 'Tokens Out',     fn: r => (r.output_tokens || 0),    color: 'rgba(200,100,200,1)',  fill: 'rgba(200,100,200,0.08)' },
   tokens_total:   { label: 'Total Tokens',   fn: r => _statsInputTokens(r) + (r.output_tokens || 0), color: 'rgba(120,210,180,1)', fill: 'rgba(120,210,180,0.08)' },
   sessions:       { label: 'Sessions',       fn: r => (r.sessions || 0),         color: 'rgba(200,200,60,1)',   fill: 'rgba(200,200,60,0.08)'  },
-  quota:          { label: 'Quota Delta',    fn: r => (r.quota_delta || 0),      color: 'rgba(120,200,220,1)',  fill: 'rgba(120,200,220,0.08)' },
+  quota:          { label: 'Quota Delta',    fn: r => (r.quota_delta ?? null),      color: 'rgba(120,200,220,1)',  fill: 'rgba(120,200,220,0.08)' },
   duration:       { label: 'Duration (s)',   fn: r => (r.duration_ms || 0) / 1000, color: 'rgba(255,120,120,1)', fill: 'rgba(255,120,120,0.08)' },
   cache_read:     { label: 'Cache Read',     fn: r => _splitInputTokens(r).cacheRead,  color: 'rgba(90,180,255,1)',   fill: 'rgba(90,180,255,0.08)'  },
   cache_write:    { label: 'Cache Write',    fn: r => _splitInputTokens(r).cacheWrite, color: 'rgba(180,140,255,1)',  fill: 'rgba(180,140,255,0.08)' },
@@ -13516,7 +13648,7 @@ const STATS_METRIC_AGGS = {
   tokens_in: ['sum', 'avg', 'min', 'max', 'p50', 'p75', 'p95'],
   tokens_out: ['sum', 'avg', 'min', 'max', 'p50', 'p75', 'p95'],
   tokens_total: ['sum', 'avg', 'min', 'max', 'p50', 'p75', 'p95'],
-  quota: ['sum', 'avg', 'min', 'max', 'p50', 'p75', 'p95'],
+  quota: ['avg'],
   duration: ['avg', 'sum', 'min', 'max', 'p50', 'p75', 'p95'],
   cache_read: ['sum', 'avg', 'min', 'max', 'p50', 'p75', 'p95'],
   cache_write: ['sum', 'avg', 'min', 'max', 'p50', 'p75', 'p95'],
@@ -13598,7 +13730,7 @@ function _statsMetricValue(row, metric) {
   if (metric === 'tokens_out') return row.output_tokens || 0;
   if (metric === 'tokens_total') return _statsInputTokens(row) + (row.output_tokens || 0);
   if (metric === 'sessions') return row.sessions || 0;
-  if (metric === 'quota') return row.quota_delta || 0;
+  if (metric === 'quota') return row.quota_delta ?? null;
   if (metric === 'duration') return (row.duration_ms || 0) / 1000;
   if (metric === 'cache_read') return _splitInputTokens(row).cacheRead;
   if (metric === 'cache_write') return _splitInputTokens(row).cacheWrite;
@@ -13726,6 +13858,7 @@ function _statsChartSeriesValue(row, metric, agg) {
   if (statsPeriod === 'turn') return _statsMetricValue(row, metric);
   const field = _statsChartAggField(metric, agg);
   if (Object.prototype.hasOwnProperty.call(row, field) && row[field] != null) return row[field];
+  if (metric === 'quota') return row.quota_delta ?? null;
   if (metric === 'duration' && agg === 'avg' && row.duration_ms != null) return row.duration_ms / 1000;
   if (agg === 'sum') return _statsMetricValue(row, metric);
   const value = row[_statsChartAggField(metric, agg)];
@@ -13809,7 +13942,7 @@ const STATS_TABLE_MEASURES = [
   { key: 'error_turns', label: 'Errors', row: r => fmtNum(r.error_turns || 0), total: t => fmtNum(t.error_turns || 0) },
   { key: 'marked_bad', label: 'Bad Responses', row: r => fmtNum(r.marked_bad || 0), total: t => fmtNum(t.marked_bad || 0) },
   { key: 'new_input', label: 'New Input', row: r => _fmtToken(_splitInputTokens(r).newInput, _tokenInputKnown(r)), total: t => _fmtToken(t.new_input, t.tokens_in_known) },
-  { key: 'quota', label: 'Quota Delta', title: 'Observed account meter change; not exact attributed usage', row: r => _formatQuotaDelta(r.quota_delta), total: t => _formatQuotaDelta(t.quota) },
+  { key: 'quota', label: 'Quota Delta', title: 'Observed account meter change; not exact attributed usage', row: r => _formatQuotaDelta(r.quota_delta), total: t => t.quota == null ? '—' : `AVG ${_formatQuotaDelta(t.quota)}` },
   { key: 'sessions', label: 'Sessions', row: r => r.sessions || 0, total: t => t.sessions || 0 },
   { key: 'tokens_in', label: 'Tokens In', row: r => _fmtToken(_statsInputTokens(r), _tokenInputKnown(r)), total: t => _fmtToken(t.tokens_in, t.tokens_in_known) },
   { key: 'tokens_out', label: 'Tokens Out', row: r => _fmtToken(r.output_tokens, _tokenOutputKnown(r)), total: t => _fmtToken(t.tokens_out, t.tokens_out_known) },
@@ -13946,16 +14079,27 @@ function _statsMeasureTotals(totals, extra) {
     .map((m, i) => {
       var cls = '';
       if (extra && extra.colClass) cls = ` class="${extra.colClass(m, i)}"`;
-      return `<td${cls}>${_statsTableAggForMeasure(m.key) === 'sum' ? m.total(totals) : '—'}</td>`;
+      return `<td${cls}>${m.key === 'quota' || _statsTableAggForMeasure(m.key) === 'sum' ? m.total(totals) : '—'}</td>`;
     })
     .join('');
+}
+
+function _quotaAverage(rows) {
+  let sum = 0, count = 0;
+  for (const row of rows) {
+    if (row.quota_delta == null) continue;
+    const samples = row.quota_count ?? 1;
+    sum += row.quota_delta * samples;
+    count += samples;
+  }
+  return count ? sum / count : null;
 }
 
 function _statsTotals(rows) {
   const totals = {
     sessions: 0, turns: 0, done_turns: 0, error_turns: 0, cancelled_turns: 0,
     marked_bad: 0,
-    tokens_in: 0, tokens_out: 0, cost: 0, quota: null, duration: null,
+    tokens_in: 0, tokens_out: 0, cost: 0, quota: _quotaAverage(rows), duration: null,
     cache_read: 0, cache_write: 0, new_input: 0,
     tokens_in_known: false, tokens_out_known: false,
   };
@@ -13972,7 +14116,6 @@ function _statsTotals(rows) {
     totals.tokens_in += split.total;
     totals.tokens_out += r.output_tokens || 0;
     totals.cost += r.cost_usd || 0;
-    if (r.quota_delta != null) totals.quota = (totals.quota || 0) + r.quota_delta;
     if (r.duration_ms != null) totals.duration = (totals.duration || 0) + r.duration_ms;
     totals.cache_read += split.cacheRead;
     totals.cache_write += split.cacheWrite;
@@ -14158,26 +14301,37 @@ function _breakdownPivot(rows) {
   const { selected, selectedAgents, selectedTopics, labels } = _breakdownSelection(rows);
   const allSelected = selected.slice();
   const canSumTotals = statsChartAggY1 === 'sum';
+  const quotaBySeries = new Map();
   const periods = [...new Set(rows.map(r => r.period))].sort().reverse();
   const periodRows = periods.map(period => {
-    const values = Object.fromEntries(allSelected.map(key => [key, 0]));
+    const values = Object.fromEntries(allSelected.map(key => [key, statsChartY1 === 'quota' ? null : 0]));
+    const quotaByKey = new Map();
     let misc = canSumTotals ? 0 : null;
     let total = canSumTotals ? 0 : null;
     for (const row of rows) {
       if (row.period !== period) continue;
       const value = _statsChartSeriesValue(row, statsChartY1, statsChartAggY1);
+      if (value == null) continue;
       if (canSumTotals) total += value;
       const key = _statsSeriesKey(row);
       const selectedAgent = selectedAgents.includes(_agentBaseKey(_agentKey(row)));
       const selectedTopic = !statsBreakdown.startsWith('topic_') || selectedTopics.includes(row.topic || 'unknown');
-      if (selectedAgent && selectedTopic && allSelected.includes(key)) values[key] += value;
-      else if (canSumTotals) misc += value;
+      if (selectedAgent && selectedTopic && allSelected.includes(key)) {
+        if (statsChartY1 === 'quota') {
+          for (const groups of [quotaByKey, quotaBySeries]) {
+            if (!groups.has(key)) groups.set(key, []);
+            groups.get(key).push(row);
+          }
+        } else values[key] += value;
+      } else if (canSumTotals) misc += value;
     }
+    for (const [key, group] of quotaByKey) values[key] = _quotaAverage(group);
     return { period, values, misc, total };
   });
   const seriesTotals = new Map(allSelected.map(key => [
     key,
-    periodRows.reduce((sum, row) => sum + (row.values[key] || 0), 0),
+    statsChartY1 === 'quota' ? _quotaAverage(quotaBySeries.get(key) || [])
+      : periodRows.reduce((sum, row) => sum + (row.values[key] || 0), 0),
   ]));
   const visibleSelected = allSelected
     .slice()
@@ -14280,7 +14434,7 @@ function _syncStatsProviderMenu() {
   const toggle = document.getElementById('sf-provider-toggle');
   const menu = document.getElementById('sf-provider-menu');
   const selected = statsFilters.provider;
-  const providers = Object.keys(_providerMetadata);
+  const providers = [...new Set([...Object.keys(_providerMetadata), ...remoteStatsProviders])];
   for (const id of selected) {
     if (!providers.includes(id)) providers.push(id);
   }
@@ -14307,6 +14461,7 @@ function _syncStatsProviderMenu() {
 }
 
 function _resetStatsDimensionFilters() {
+  statsFilters.host = '';
   statsFilters.provider = [];
   _syncStatsProviderMenu();
   statsFilters.topics = [];
@@ -14410,6 +14565,7 @@ function _statsQueryParams({ includeTz = false } = {}) {
   }
   if (includeTz) params.set('tz_offset_minutes', new Date().getTimezoneOffset());
   if (statsFilters.anchor) params.set('anchor', statsFilters.anchor);
+  if (statsFilters.host) params.set('host', statsFilters.host);
   if (statsFilters.provider.length) params.set('provider', statsFilters.provider.join(','));
   if (statsFilters.agents.length) params.set('agent', statsFilters.agents.join(','));
   if (statsFilters.topics.length) params.set('topic', statsFilters.topics.join(','));
@@ -14427,6 +14583,7 @@ function _statsState() {
     version: 1,
     time: { period: statsPeriod, days: statsFilters.days, anchor: statsFilters.anchor || null },
     dimensions: {
+      ...(statsFilters.host ? { host: { mode: 'selected', values: [statsFilters.host] } } : {}),
       provider: { mode: statsFilters.provider.length ? 'selected' : 'all', values: [...statsFilters.provider] },
       topic: { mode: statsFilters.topics.length ? 'selected' : 'auto_top', values: [...statsFilters.topics] },
       agent: { mode: statsFilters.agents.length ? 'selected' : 'auto_top', values: [...statsFilters.agents] },
@@ -14495,6 +14652,7 @@ function _applyStatsState(state) {
   _statsDurationAutoAddedForTurn = false;
   _statsBreakdownColumnSort = _normalizeStatsBreakdownSort(state?.breakdown?.sort);
   const dims = state?.dimensions || {};
+  statsFilters.host = dims.host?.values?.[0] || '';
   statsFilters.provider = dims.provider?.mode === 'selected' ? [...(dims.provider.values || [])] : [];
   _syncStatsProviderMenu();
   statsFilters.topics = dims.topic?.mode === 'selected' ? [...(dims.topic.values || [])] : [];
@@ -14820,7 +14978,7 @@ function _renderBreakdownChart(rows) {
     const color = STATS_SERIES_COLORS[i % STATS_SERIES_COLORS.length];
     return {
       label: pivot.labels.get(key) || key,
-      data: chronological.map(r => r.values[key] || 0),
+      data: chronological.map(r => r.values[key]),
       borderColor: color,
       backgroundColor: color.replace(',1)', ',0.08)'),
       yAxisID: 'y1',
@@ -15342,9 +15500,15 @@ function renderProcPopup(processes, queued) {
       btn.disabled = true; btn.textContent = '…';
       try {
         if (btn.dataset.msgid) {
-          await cancelRealtimeMessage(
+          const result = await cancelRealtimeMessage(
             parseInt(btn.dataset.msgid), btn.dataset.topic, btn.dataset.agent, 'status_popup_stop',
           );
+          if (result.pending) {
+            const bubble = messages.querySelector('.msg-thinking[data-msg-id="' + Number(btn.dataset.msgid) + '"]');
+            if (bubble) showPendingCancellation(bubble, btn.dataset.msgid);
+            else reportComposerError('Waiting for remote cancellation. Open the turn to abandon tracking.');
+            return;
+          }
           // This stop button can cancel a turn that has no live "thinking"
           // bubble watching it on screen (e.g. a background/idle session), so
           // nothing else refreshes its turn count — do it here too, same as
@@ -15608,6 +15772,15 @@ async function loadStats() {
 
   await fetch('/stats/filters').then(r => r.json()).then(data => {
     if (sequence !== statsLoadSequence) return;
+    remoteStatsProviders = data.providers || [];
+    const host = document.getElementById('sf-host');
+    const hosts = new Set(data.hosts || []);
+    if (statsFilters.host && statsFilters.host !== 'local') hosts.add(statsFilters.host);
+    host.replaceChildren(new Option('All Hosts', ''), new Option('Local', 'local'),
+      ...Array.from(hosts, name => new Option(name, name)));
+    host.parentElement.hidden = !hosts.size && !statsFilters.host;
+    host.value = statsFilters.host;
+    host.classList.toggle('active', !!statsFilters.host);
     _renderStatsMultiMenu(document.getElementById('sf-agent-menu'), data.agents, statsFilters.agents, '@');
     _renderStatsMultiMenu(document.getElementById('sf-topic-menu'), data.topics, statsFilters.topics, '#');
     _updateStatsFilterLabels();
@@ -15812,7 +15985,7 @@ function renderAgentBreakdownStats(rows) {
   const miscHeader = hasMisc ? `<th class="stats-misc-col" title="${escapeHtml(miscTitle)}">Misc</th>` : '';
   const bodyRows = _statsPageSlice(pivot.periodRows).map(row => {
     const cells = pivot.selected
-      .map(key => `<td class="stats-series-col">${_formatStatsMetricValue(row.values[key] || 0, metric)}</td>`)
+      .map(key => `<td class="stats-series-col">${_formatStatsMetricValue(row.values[key], metric)}</td>`)
       .join('');
     return `<tr>
       <td class="stats-sticky-left">${_statsPeriodLabel(row.period)}</td>
@@ -15908,6 +16081,12 @@ function initStats() {
   document.getElementById('sf-adhoc').addEventListener('change', e => {
     statsFilters.adhoc = e.target.value;
     _updateStatsFilterLabels();
+    _markStatsPresetDirty();
+    loadStats();
+  });
+
+  document.getElementById('sf-host').addEventListener('change', e => {
+    statsFilters.host = e.target.value;
     _markStatsPresetDirty();
     loadStats();
   });
@@ -16911,6 +17090,7 @@ document.addEventListener('keydown', event => {
   if (event.defaultPrevented || !(event.ctrlKey || event.metaKey)
       || event.altKey || event.key.toLowerCase() !== 'f') return;
   if (!document.getElementById('view-settings')?.classList.contains('active')
+      || document.getElementById('configuration-panel').hidden
       || document.querySelector('.modal.open, dialog.media-viewer[open]') || !_configCmView
       || !_configCmView.dom.querySelector('.config-find-input')) return;
   event.preventDefault();
@@ -17218,6 +17398,11 @@ function renderAgentTable(agents) {
         [a.name, runtimeText, a.model, a.cwd].filter(Boolean).join(' ').toLowerCase().includes(filterQuery))
     : agentRows;
   const rows = visibleRows.map(({ a, ref, runtime, runtimeText }) => {
+    if (a.destination) return `<tr>
+      <td><span class="agent-name">${escapeHtml(a.name)}</span></td>
+      <td class="col-runtime">Remote Squid</td>
+      <td colspan="4">${escapeHtml(a.destination)}</td>
+    </tr>`;
     const model = a.model || '';
     const effortConfig = _harnessMetadata[runtime.harness]?.effort || {};
     const effortLevels = effortConfig.models?.[model] ?? effortConfig.providers?.[runtime.provider] ?? effortConfig.levels ?? {};
@@ -17383,6 +17568,7 @@ function initAliases() {
   document.getElementById('af-model').addEventListener('input', () => syncEffortControl('af'));
   const afHomeMode = document.getElementById('af-home-mode');
   afHomeMode.addEventListener('change', () => _updateHomeModeIcon(afHomeMode));
+  setupPeerSettings();
   document.getElementById('config-editor-reload').addEventListener('click', () => {
     if (!deferForUnsavedChanges(configDraft, loadConfigYaml)) void loadConfigYaml();
   });
@@ -17628,6 +17814,199 @@ async function _acTopics() {
     }
   } catch { /* A later lookup can retry. */ }
   return _topicsCache || [];
+}
+
+let peerKeyDraft = null;
+
+function setupPeerSettings() {
+  const panel = document.getElementById('peer-settings');
+  const status = panel.querySelector('[role=status]');
+  const secret = panel.querySelector('#peer-secret');
+  const keyForm = panel.querySelector('#peer-key-form');
+  const hostForm = panel.querySelector('#peer-host-form');
+  const list = panel.querySelector('#peer-list');
+  let generation = 0;
+  let unacknowledged = false;
+  const hideKey = () => {
+    generation++;
+    unacknowledged = false;
+    secret.hidden = true;
+    secret.querySelector('input').value = '';
+  };
+  peerKeyDraft = {
+    isDirty: () => unacknowledged,
+    discard: hideKey,
+    warning: {
+      header: 'Remote Hosts', title: 'Discard the one-time API key?',
+      copy: 'Leaving hides the key permanently, even if it is still being generated. It stays active until revoked.',
+      cancelLabel: 'Stay here', confirmLabel: 'Discard key',
+    },
+  };
+  async function request(path = '', body, method = body ? 'POST' : 'GET') {
+    const response = await fetch('/config/peers' + path, {
+      method, headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body),
+    });
+    const data = await response.json();
+    if (!response.ok) throw new Error(data.error || 'Unable to load remote settings.');
+    return data;
+  }
+  async function run(action) {
+    if (panel.getAttribute('aria-busy') === 'true') return;
+    panel.setAttribute('aria-busy', 'true');
+    status.textContent = 'Working…';
+    try {
+      await action();
+      status.textContent = '';
+    } catch (err) {
+      status.textContent = err.message;
+    } finally {
+      panel.removeAttribute('aria-busy');
+    }
+  }
+  function button(label, handler) {
+    const el = document.createElement('button');
+    el.type = 'button';
+    el.textContent = label;
+    el.onclick = () => run(handler);
+    return el;
+  }
+  async function load(updateAgents = false) {
+    const { keys, hosts } = await request();
+    list.replaceChildren();
+    for (const item of [...keys, ...hosts]) {
+      const row = document.createElement('div');
+      const label = document.createElement('span');
+      const key = !!item.id;
+      label.textContent = key ? 'API key · ' + item.name :
+        item.host + (item.checked ? ' · Last connected ' + new Date(item.checked).toLocaleString() : '') +
+        (item.agents.length ? '' : ' · No local agents');
+      row.append(label);
+      if (!key) row.append(button('Refresh', async () => {
+        try {
+          await request('/hosts', { prefix: item.prefix, refresh: true });
+          await load(true);
+        } catch (error) {
+          label.textContent = item.host + ' · Refresh failed · Showing saved settings';
+          throw error;
+        }
+      }));
+      const verb = key ? 'Revoke' : 'Disconnect';
+      row.append(button(verb, async () => {
+        if (!await confirmRestartWithRunningPrompts([], {
+          header: 'Remote Hosts', title: verb + ' ' + (item.name || item.host) + '?',
+          copy: 'Running work may continue remotely. You may lose access to pending results.',
+          confirmLabel: verb,
+        })) return;
+        await request(key ? '/keys/' + item.id : '/hosts/' + item.prefix, undefined, 'DELETE');
+        if (key && secret.querySelector('input').value.startsWith('sqd_' + item.id + '_')) hideKey();
+        await load(!key);
+      }));
+      if (!key) for (const agent of item.agents) {
+        const line = document.createElement('div');
+        line.className = 'peer-agent';
+        const detail = document.createElement('span');
+        const alias = '@' + item.prefix + '_' + agent;
+        const provider = item.providers?.[agent];
+        const account = item.accounts?.[agent];
+        detail.textContent = alias + (provider ? ' · ' + item.prefix + '/' + provider : ' · Provider unavailable');
+        if (account?.changed) detail.textContent += ' · Provider or login changed';
+        if (account?.local) detail.textContent += ' · Shared with ' + account.local;
+        else if (Number.isFinite(account?.used)) detail.textContent += ' · ' + account.used + '% used at discovery';
+        line.append(detail);
+        if (account?.choices?.length) {
+          const select = document.createElement('select');
+          select.setAttribute('aria-label', 'Quota account for ' + alias);
+          select.append(new Option('Keep separate', ''), ...account.choices.map(id => new Option('Share with ' + id, id)));
+          select.value = account.local || '';
+          select.onchange = () => run(async () => {
+            try {
+              await request('/mapping', { prefix: item.prefix, agent, provider: select.value });
+              await load();
+            } catch (error) {
+              select.value = account.local || '';
+              throw error;
+            }
+          });
+          line.append(select);
+        }
+        row.append(line);
+      }
+      list.append(row);
+    }
+    if (updateAgents) {
+      _agentsCache = null;
+      await _acAgents();
+    }
+  }
+  const tabs = document.querySelectorAll('#settings-tabs [role=tab]');
+  for (const tab of tabs) {
+    tab.onclick = () => {
+      if (tab.getAttribute('aria-selected') === 'true') return;
+      if (deferForUnsavedChanges(peerKeyDraft, () => tab.click())) return;
+      for (const item of tabs) {
+        const selected = item === tab;
+        item.setAttribute('aria-selected', String(selected));
+        item.tabIndex = selected ? 0 : -1;
+        document.getElementById(item.getAttribute('aria-controls')).hidden = !selected;
+      }
+      document.getElementById('config-editor-actions').hidden = !panel.hidden;
+      if (panel.hidden) {
+        hideKey();
+        hostForm.reset();
+        _configCmView?.requestMeasure();
+      } else run(() => load());
+    };
+    tab.onkeydown = event => {
+      if (!['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(event.key)) return;
+      event.preventDefault();
+      const next = event.key === 'Home' ? tabs[0] : event.key === 'End' ? tabs[1] :
+        tab === tabs[0] ? tabs[1] : tabs[0];
+      next.focus();
+      next.click();
+    };
+  }
+  keyForm.onsubmit = event => {
+    event.preventDefault();
+    run(async () => {
+      if (!secret.hidden) {
+        throw new Error('Select Done before generating another API key.');
+      }
+      const id = ++generation;
+      unacknowledged = true;
+      let data;
+      try {
+        data = await request('/keys', { name: keyForm.elements.keyName.value });
+      } catch (error) {
+        if (id === generation) hideKey();
+        throw error;
+      }
+      keyForm.reset();
+      if (id === generation && !panel.hidden) {
+        secret.querySelector('input').value = data.token;
+        secret.hidden = false;
+      }
+      await load();
+    });
+  };
+  secret.querySelector('button').onclick = async () => {
+    const field = secret.querySelector('input');
+    try {
+      const id = generation;
+      await navigator.clipboard.writeText(field.value);
+      if (id !== generation) return;
+      unacknowledged = false;
+      status.textContent = 'Key copied.';
+    } catch { field.select(); status.textContent = 'Copy the selected key.'; }
+  };
+  secret.querySelector('button:last-child').onclick = hideKey;
+  hostForm.onsubmit = event => {
+    event.preventDefault();
+    run(async () => {
+      await request('/hosts', Object.fromEntries(new FormData(hostForm)));
+      hostForm.reset();
+      await load(true);
+    });
+  };
 }
 
 async function _acAgents() {
@@ -18550,7 +18929,7 @@ const MEASURE_DEFAULT_AGG = {
   turns: 'sum', sessions: 'sum', cost: 'sum',
   tokens_in: 'sum', tokens_out: 'sum', tokens_total: 'sum',
   cache_read: 'sum', cache_write: 'sum', new_input: 'sum',
-  quota: 'sum', duration: 'sum',
+  quota: 'avg', duration: 'sum',
   marked_bad: 'sum',
   cache_hit_rate: 'avg', avg_tokens_turn: 'sum',
 };
@@ -18571,7 +18950,7 @@ function _measureRowValue(row, measure) {
     case 'new_input': return _splitInputTokens(row).newInput;
     case 'cache_hit_rate': return _cacheHitRate(row) || 0;
     case 'avg_tokens_turn': return _avgTokensPerTurn(row) || 0;
-    case 'quota': return row.quota_delta || 0;
+    case 'quota': return row.quota_delta ?? null;
     case 'marked_bad': return row.marked_bad || 0;
     case 'duration': return (row.duration_ms || 0) / 1000;
     default: return 0;
@@ -18579,6 +18958,7 @@ function _measureRowValue(row, measure) {
 }
 
 function _aggregateRows(rows, measure, agg) {
+  if (measure === 'quota' && (agg === 'avg' || agg === 'sum')) return _quotaAverage(rows);
   if (!rows.length) return 0;
   const vals = rows.map(r => _measureRowValue(r, measure)).filter(v => v != null);
   if (!vals.length) return 0;
@@ -19333,7 +19713,11 @@ function makeTraceToolBlock(tool) {
   scroll.className = 'diff-scroll';
   const pre = document.createElement('pre');
   pre.className = 'trace-tool-pre';
-  pre.textContent = tool.name === 'Bash' ? (tool.command || '') : JSON.stringify(tool, null, 2);
+  if (tool.name === 'Remote GitDiff' && typeof tool.input?.diff === 'string') {
+    pre.textContent = tool.input.diff;
+  } else {
+    pre.textContent = tool.name === 'Bash' ? (tool.command || '') : JSON.stringify(tool, null, 2);
+  }
   scroll.appendChild(pre);
   body.appendChild(scroll);
   if (tool.name === 'Bash' && tool.command) {

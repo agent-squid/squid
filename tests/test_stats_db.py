@@ -1907,9 +1907,20 @@ def test_grouped_stats_include_quota_delta(tmp_path, monkeypatch):
     by_agent = stats_db.get_stats_by_agent(days=0)
 
     assert by_topic[0]["cost_usd"] == 0.75
-    assert by_topic[0]["quota_delta"] == 3.0
+    assert by_topic[0]["quota_delta"] == 1.5
     assert by_agent[0]["cost_usd"] == 0.75
-    assert by_agent[0]["quota_delta"] == 3.0
+    assert by_agent[0]["quota_delta"] == 1.5
+
+
+def test_quota_average_excludes_missing_but_counts_zero():
+    agg = stats_db._stats_empty_aggregate()
+    stats_db._stats_add_payload_to_aggregate(agg, {})
+    assert stats_db._stats_finalize_aggregate(agg)["quota_delta"] is None
+    for delta in (0, 2, 5):
+        stats_db._stats_add_payload_to_aggregate(agg, {"quota_delta": delta})
+    result = stats_db._stats_finalize_aggregate(agg)
+    assert result["quota_count"] == 3
+    assert result["quota_delta"] == 7 / 3
 
 
 def test_quota_delta_preserves_negative_meter_changes(tmp_path, monkeypatch):
@@ -1961,8 +1972,9 @@ def test_aggregated_chart_quota_reads_message_quota_delta(tmp_path, monkeypatch)
         ],
     )
 
-    assert rows[0]["quota_delta"] == 3.0
-    assert rows[0]["chart_quota_sum"] == 3.0
+    assert rows[0]["quota_delta"] == 1.5
+    assert rows[0]["quota_count"] == 2
+    assert "chart_quota_sum" not in rows[0]
     assert rows[0]["chart_quota_avg"] == 1.5
 
 
@@ -3132,3 +3144,20 @@ def test_aggregated_stats_filters_recorded_provider(tmp_path, monkeypatch):
         assert sum(row["input_tokens"] for row in grouped) == 52
         assert sum(row["output_tokens"] for row in grouped) == 5
         assert sum(row["output_tokens"] for row in grouped_stats(days=7)) == 10
+
+
+def test_get_messages_by_ids_includes_labelled_error_turns(tmp_path, monkeypatch):
+    monkeypatch.setattr(stats_db, "_DB_PATH", tmp_path / "squid.db")
+    stats_db.init_db()
+
+    user_id = stats_db.insert_user_message("squid", "codex", "hi")
+    error_id = stats_db.insert_assistant_message("squid", "codex", user_id, adhoc=False)
+    stats_db.update_assistant_message(error_id, "You've hit your usage limit.", "session-1", "error")
+    pending_user_id = stats_db.insert_user_message("squid", "codex", "later")
+    pending_id = stats_db.insert_assistant_message("squid", "codex", pending_user_id, adhoc=False)
+
+    assert stats_db.get_messages_by_ids([error_id, pending_id]) == [
+        {"role": "user", "content": "hi", "topic": "squid", "agent": "codex"},
+        {"role": "assistant", "content": "[This turn failed with an error]\nYou've hit your usage limit.",
+         "topic": "squid", "agent": "codex"},
+    ]

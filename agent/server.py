@@ -74,6 +74,7 @@ from .stats_db import get_usage_stats
 from .topic_queue import TopicDispatcher
 from .context_sync import sync_now, maybe_sync
 from .topics import normalize_topic_slug
+from . import remote_squid, peer_settings
 from .memory import (
     _split_frontmatter,
     ensure_topic_memory_placeholder,
@@ -341,7 +342,7 @@ def _public_agent_config(agent_config: dict) -> dict:
 
 
 def _public_agent_map() -> dict:
-    return {agent["name"]: agent for agent in (_public_agent_config(a) for a in list_agents()) if agent.get("name")}
+    return {**remote_squid.aliases(), **{a["name"]: _public_agent_config(a) for a in list_agents() if a.get("name")}}
 
 
 _check_deps()
@@ -418,6 +419,7 @@ async def _lifespan(_app: FastAPI):
 async def _server_lifespan(_app: FastAPI):
     from .context import runtime_templates
     runtime_templates()
+    peer_settings.initialize()
     from . import continuations, watch_launch
     from .watch_config import load_watch_configuration
     legacy_watches = _cfg.get('watches')
@@ -456,6 +458,7 @@ async def _server_lifespan(_app: FastAPI):
         await asyncio.to_thread(_sync_pi_agents_models_store)
         from .task_publication import recover as recover_task_publications
         await _recover_orphaned_pending_on_startup()
+        remote_squid.recover()
         # Watch turns reconcile their own linked evidence, including ambiguous
         # interrupted work, even when execution has been disabled after restart.
         from .watch_dispatch import WatchDispatch
@@ -500,6 +503,7 @@ async def _server_lifespan(_app: FastAPI):
         yield
     finally:
         continuations.configure(False)
+        await remote_squid.shutdown()
         await _cancel_background_task(publication_recovery)
         await _cancel_background_task(route_maintenance)
         await _cancel_background_task(continuation_maintenance)
@@ -536,6 +540,7 @@ from . import instance_auth
 
 app = FastAPI(title="Squid", version=SQUID_VERSION, lifespan=_lifespan)
 app.include_router(instance_auth.router)
+app.include_router(peer_settings.router)
 
 
 # These specific endpoints verify existing turn or host-control credentials
@@ -1155,8 +1160,13 @@ async def _prepare_chat_turn(
     watch_run_id: Optional[str] = None,
     task_workspace: Optional[dict] = None,
     task_id: Optional[str] = None,
+    peer_roots: Optional[list[str]] = None,
+    peer_provider: Optional[str] = None,
     provider_confirmation: Optional[tuple[str, str, Optional[str]]] = None,
 ) -> Union[dict, JSONResponse]:
+    if remote_squid.peer_lane(topic) and peer_roots is None:
+        return JSONResponse({"error": "reserved_peer_topic"}, status_code=403)
+    aliases = remote_squid.aliases()
     native_shell = message.lstrip().startswith("!")
     try:
         rule = None if native_shell else provider_policy.rule_for(topic)
@@ -1166,7 +1176,7 @@ async def _prepare_chat_turn(
     resolved_agent = agent
     agent_config = {}
     if agent:
-        agent_config = get_agent(agent) or {}
+        agent_config = get_agent(agent) or aliases.get(agent) or {}
         if not agent_config:
             return JSONResponse(
                 {"error": f"Agent '{agent}' not found. Create it first via /config/agents."},
@@ -1175,7 +1185,7 @@ async def _prepare_chat_turn(
     else:
         sticky_agent = (get_topic(topic) or {}).get("agent")
         if sticky_agent:
-            agent_config = get_agent(sticky_agent) or {}
+            agent_config = get_agent(sticky_agent) or aliases.get(sticky_agent) or {}
             resolved_agent = sticky_agent
 
         def preference(candidate):
@@ -1191,11 +1201,14 @@ async def _prepare_chat_turn(
             return 1 if decision == "provider_approval_required" else 2
 
         sticky_rank = preference(agent_config) if rule else (0 if agent_config else 3)
-        if sticky_rank:
+        if sticky_rank and agent_config.get("harness") != "squid":
             default = get_default_agent()
             if default and (not agent_config or preference(default) < sticky_rank):
                 resolved_agent = default["name"]
                 agent_config = default
+
+    if resolved_agent in aliases and agent_config.get("harness") != "squid":
+        return JSONResponse({"error": "remote_alias_conflicts_with_local_agent"}, status_code=409)
 
     def policy_error(decision, provider_id, **extra):
         return JSONResponse({
@@ -1203,14 +1216,37 @@ async def _prepare_chat_turn(
             "topic": topic, "agent": resolved_agent, "provider": provider_id, **extra,
         }, status_code=409 if decision == "provider_approval_required" else 403)
 
-    try:
-        harness, provider, backend, resolved_runtime = _resolve_agent_runtime(agent_config)
-    except ValueError as exc:
-        if rule and rule.deny:
+    remote = agent_config.get("harness") == "squid"
+    if remote:
+        if (source != "human" or peer_roots is not None or native_shell or _is_backend_native_chat_command(message)
+                or flow_run_id or flow_route or watch_run_id or task_workspace is not None or task_id
+                or override_cwd or loop_passes or attached_paths):
+            return JSONResponse({"error": "remote_requires_standalone_prompt"}, status_code=403)
+        endpoint = agent_config["destination"]
+        try:
+            pairing = remote_squid.pairing("outgoing", endpoint.split("/")[0])
+        except PermissionError as exc:
+            return JSONResponse({"error": str(exc)}, status_code=403)
+        provider = pairing.get("providers", {}).get(endpoint.split("/")[1])
+        if rule and not provider:
             return policy_error("provider_unverified", None)
-        return JSONResponse({"error": str(exc)}, status_code=400)
-    provider_id = resolved_runtime.provider.id if rule else None
+        harness, backend, resolved_runtime = "squid", "squid", None
+    else:
+        try:
+            harness, provider, backend, resolved_runtime = _resolve_agent_runtime(agent_config)
+        except ValueError as exc:
+            if rule and rule.deny:
+                return policy_error("provider_unverified", None)
+            return JSONResponse({"error": str(exc)}, status_code=400)
+    if peer_provider and (remote or resolved_runtime.provider.id != peer_provider):
+        return JSONResponse({"error": "Remote provider changed. Refresh the host."}, status_code=409)
+    provider_id = resolved_runtime.provider.id if rule and not remote else None
+    if remote and provider:
+        namespace = pairing.get("prefix") or endpoint.split("/")[0]
+        provider_id = f"{namespace}/{provider}"
     decision = rule.decision(provider_id) if rule else None
+    if remote and rule and not decision and provider_id not in (rule.allow or ()):
+        decision = "provider_approval_required"
     if loop_passes and loop_passes > 1 and decision == "provider_approval_required":
         return JSONResponse({
             "error": "loop_requires_provider_without_per_turn_approval",
@@ -1236,7 +1272,7 @@ async def _prepare_chat_turn(
                                 status_code=409)
     if codex_binding and codex_binding.account == codex_subscription.CLAUDE_UNVERIFIED:
         return JSONResponse({"error": codex_subscription.CLAUDE_UNVERIFIED_DETAIL}, status_code=409)
-    runtime_fingerprint = (
+    runtime_fingerprint = (endpoint + remote_squid.identity(pairing) + (provider or "")) if remote else (
         codex_subscription.session_fingerprint(resolved_runtime.fingerprint, codex_binding)
         if codex_binding is not None else resolved_runtime.fingerprint
     )
@@ -1278,7 +1314,7 @@ async def _prepare_chat_turn(
     resume_session_id: Optional[str] = None
     cwd: Optional[str] = agent_cwd
 
-    if not native_shell and not adhoc and resolved_agent:
+    if not remote and not native_shell and not adhoc and resolved_agent:
         stored = get_topic_session(topic, resolved_agent)
         if stored:
             stored_fingerprint = stored.get("runtime_fingerprint")
@@ -1306,8 +1342,12 @@ async def _prepare_chat_turn(
             topic, lookback, agent=resolved_agent, excluded_ids=lookback_excluded_ids
         )
 
-    memory_config = topic_memory_squid_config(topic)
-    code_roots = memory_config.get("code_roots") or []
+    if peer_roots is not None:
+        code_roots = peer_roots
+    elif remote:
+        code_roots = []
+    else:
+        code_roots = topic_memory_squid_config(topic).get("code_roots") or []
     if native_shell:
         # Native commands use the resolved lane cwd, matching where the model
         # starts, but bypass per-turn worktree creation and synchronization.
@@ -1495,6 +1535,9 @@ async def _prepare_chat_turn(
             "Files:\n" + "\n".join(f"- {path}" for path in attached_paths),
         ])
 
+    if remote:
+        remote_squid.register(asst_msg_id, resolved_agent, endpoint, topic, effective_message, adhoc, context_history, pairing)
+
     if loop_passes is not None:
         from . import continuations
         loop_route = f"#{topic}"
@@ -1655,6 +1698,11 @@ async def stream_response(
     approved_runtime: Optional[provider_policy.Runtime] = None,
     context_ids: Optional[list[int]] = None,
 ) -> AsyncGenerator[str, None]:
+    if harness == "squid":
+        response = await message_events(asst_msg_id)
+        async for event in response.body_iterator:
+            yield event
+        return
     meta_payload = {
         "agent": agent,
         "harness": harness,
@@ -1933,6 +1981,8 @@ async def run_cmd(req: CmdRequest):
     if req.command == "stop_msg":
         drained = 0
         if req.msg_id:
+            if remote_squid.cancel(req.msg_id):
+                return JSONResponse({"ok": True, "pending": True})
             from . import continuations
             loop_rows = await asyncio.to_thread(continuations.cancel_loop_for_message, req.msg_id)
             mark_assistant_cancelled(req.msg_id, "Cancelled")
@@ -1951,12 +2001,16 @@ async def run_cmd(req: CmdRequest):
         return JSONResponse({"ok": True, "killed": killed, "drained": drained})
     if req.command == "stop":
         killed = dispatcher.stop_topic(topic, agent=req.agent, adhoc=req.adhoc)
+        pending = remote_squid.cancel_topic(topic, req.agent, req.adhoc, lifo=req.adhoc is True)
         log.info("cmd stop topic=%s agent=%s adhoc=%s source=%s killed=%s", topic, req.agent, req.adhoc, req.source or "unspecified", killed)
-        return JSONResponse({"ok": True, "killed": killed})
+        return JSONResponse({"ok": True, "killed": killed, **({"remote_pending": pending} if pending else {})})
     if req.command == "stopall":
         from . import continuations
         await asyncio.to_thread(continuations.cancel_topic_loops, topic, req.agent, req.adhoc)
         result = dispatcher.stopall_topic(topic, agent=req.agent, adhoc=req.adhoc)
+        pending = remote_squid.cancel_topic(topic, req.agent, req.adhoc)
+        if pending:
+            result["remote_pending"] = pending
         log.info(
             "cmd stopall topic=%s agent=%s adhoc=%s source=%s killed=%s drained=%s",
             topic,
@@ -2916,7 +2970,7 @@ async def get_session(topic: str, agent: str):
     topic = _normalize_topic_response(topic)
     if isinstance(topic, JSONResponse):
         return topic
-    if not get_agent(agent):
+    if not get_agent(agent) and agent not in remote_squid.aliases():
         return JSONResponse({"error": f"agent not found: {agent}"}, status_code=404)
     stored = get_topic_session(topic, agent)
     if not stored:
@@ -3099,11 +3153,13 @@ def update_localfile_favorite(req: LocalfileFavoriteRequest, request: Request):
 
 @app.get("/config/agents")
 async def get_agents():
-    return JSONResponse([_public_agent_config(agent) for agent in list_agents()])
+    return JSONResponse(list(_public_agent_map().values()))
 
 
 @app.post("/config/agents")
 async def create_agent(req: AgentRequest):
+    if req.name in remote_squid.aliases():
+        return JSONResponse({"error": "Name reserved by remote_agents"}, status_code=409)
     if not req.harness:
         return JSONResponse({"error": "harness is required"}, status_code=400)
     harness, provider = req.harness, req.provider
@@ -3244,10 +3300,11 @@ async def usage_stats(
     chart_aggs: str = "",
     anchor: str = "",
     provider: str = "",
+    host: str = "",
 ):
     chart_series = _parse_chart_series(chart_metrics, chart_aggs)
     if period == "turn":
-        return JSONResponse(get_stats_by_turn(days=days, hours=hours, agent=agent, topic=topic, adhoc=adhoc, flow=flow, status=status, anchor=anchor or None, provider=provider))
+        return JSONResponse(get_stats_by_turn(days=days, hours=hours, agent=agent, topic=topic, adhoc=adhoc, flow=flow, status=status, anchor=anchor or None, provider=provider, host=host))
     if group == "time" and breakdown in {"agent", "agent_session", "topic_agent", "topic_agent_session"}:
         return JSONResponse(get_stats_by_breakdown(
             period=period,
@@ -3263,12 +3320,12 @@ async def usage_stats(
             # only the first requested metric is meaningful here.
             chart_series=chart_series[:1],
             anchor=anchor or None,
-            provider=provider,
+            provider=provider, host=host,
         ))
     if group == "topic":
-        return JSONResponse(get_stats_by_topic(days=days, agent=agent, topic=topic, adhoc=adhoc, flow=flow, anchor=anchor or None, provider=provider))
+        return JSONResponse(get_stats_by_topic(days=days, agent=agent, topic=topic, adhoc=adhoc, flow=flow, anchor=anchor or None, provider=provider, host=host))
     if group == "agent":
-        return JSONResponse(get_stats_by_agent(days=days, agent=agent, topic=topic, adhoc=adhoc, flow=flow, anchor=anchor or None, provider=provider))
+        return JSONResponse(get_stats_by_agent(days=days, agent=agent, topic=topic, adhoc=adhoc, flow=flow, anchor=anchor or None, provider=provider, host=host))
     return JSONResponse(get_aggregated_stats(
         period=period,
         days=days,
@@ -3280,7 +3337,7 @@ async def usage_stats(
         tz_offset_minutes=tz_offset_minutes,
         chart_series=chart_series,
         anchor=anchor or None,
-        provider=provider,
+        provider=provider, host=host,
     ))
 
 
@@ -3311,6 +3368,13 @@ class AnnotationRequest(BaseModel):
     msg_id: int
     kind: str = Field(..., min_length=1)
     payload: dict = Field(default_factory=dict)
+
+
+@app.post("/chat/{msg_id}/abandon")
+async def abandon_remote_turn(msg_id: int):
+    if not await remote_squid.abandon(msg_id):
+        return JSONResponse({"error": "No pending remote cancellation."}, status_code=409)
+    return {"ok": True}
 
 
 @app.post("/chat/{msg_id}/quota-delta")
@@ -5930,13 +5994,15 @@ async def _realtime_chat_start(payload: dict, browser_session_id: Optional[str] 
             "msg_id": prepared["asst_msg_id"],
         }
     await maybe_sync()
-    task = asyncio.create_task(_run_realtime_chat(prepared), name=f"squid-ws-chat-{prepared['asst_msg_id']}")
-    _realtime_chat_tasks.add(task)
-    task.add_done_callback(_realtime_chat_tasks.discard)
+    # Remote registration already started the observer. Only SSE needs a stream reader.
+    if prepared.get("harness") != "squid":
+        task = asyncio.create_task(_run_realtime_chat(prepared), name=f"squid-ws-chat-{prepared['asst_msg_id']}")
+        _realtime_chat_tasks.add(task)
+        task.add_done_callback(_realtime_chat_tasks.discard)
     binding = prepared.get("codex_binding")
     return {"ok": True, "msg_id": prepared["asst_msg_id"], "flow_run_id": flow_run_id,
             "task_id": prepared.get("task_id"), "context_ids": prepared.get("context_ids", []),
-            "provider": prepared.get("provider"),
+            "provider": prepared.get("provider"), **({"remote": True} if prepared.get("harness") == "squid" else {}),
             **({"dedicated_codex": binding.dedicated} if binding else {})}
 
 
@@ -6135,6 +6201,8 @@ async def _handle_realtime_mutation(websocket: WebSocket, frame: dict, principal
         source = raw_source if isinstance(raw_source, str) and re.fullmatch(r"[a-z0-9_]{1,64}", raw_source) else "unspecified"
         if not isinstance(msg_id, int):
             result = {"ok": False, "error": "invalid_frame"}
+        elif remote_squid.cancel(msg_id):
+            result = {"ok": True, "pending": True, "msg_id": msg_id}
         else:
             from . import continuations
             loop_rows = await asyncio.to_thread(continuations.cancel_loop_for_message, msg_id)
@@ -6159,6 +6227,11 @@ async def _handle_realtime_mutation(websocket: WebSocket, frame: dict, principal
         result = await asyncio.to_thread(save_realtime_request, principal, request_id, message_type, fingerprint, result)
     await _realtime_send(outbound, {"v": 1, "type": "command.result", "request_id": request_id, "payload": result}, principal, last_acked_cursor)
     return attach
+
+
+@app.websocket("/ws/peer/v1")
+async def peer_socket(websocket: WebSocket):
+    await remote_squid.serve(websocket)
 
 
 @app.websocket("/ws/v1")

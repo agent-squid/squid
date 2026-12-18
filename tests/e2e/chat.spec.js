@@ -1271,6 +1271,37 @@ test.describe('response bubble', () => {
     });
   }
 
+  test('typesets inline and display LaTeX while preserving code and prices', async ({ page }) => {
+    const formula = String.raw`Escapes arr\[0\] and fn\(x\). Inline \(P=|\alpha|^2\) and $x_i$.
+
+\[
+\boxed{P=\det\begin{pmatrix}a & -b\\b & a\end{pmatrix}=a^2+b^2}
+\]
+
+$$y^2$$
+
+\[
+a~x
+- b
+\]
+
+Use $HOME/.config:$PATH. Prices $5 and $10.` + '\n\n`$x$`\n\n```tex\n$$z$$\n```';
+    await page.route('**/chat', r => r.fulfill({
+      status: 200, headers: SSE_HEADERS, body: sse(META, { data: formula }, DONE),
+    }));
+    await sendMsg(page);
+    const response = page.locator(RESPONSE);
+    await expect(response).toContainText('Escapes arr[0] and fn(x).');
+    await expect(response.locator('.katex')).toHaveCount(5);
+    await expect(response.locator('.katex-display')).toHaveCount(3);
+    await expect(response.locator('.katex-display .mtable')).toBeVisible();
+    await expect(response.locator('code')).toHaveText(['$x$', '$$z$$']);
+    await expect(response).toContainText('Use $HOME/.config:$PATH. Prices $5 and $10.');
+    await expect(response.locator('.katex-display annotation').last()).toHaveText('a~x - b');
+    await page.evaluate(() => document.fonts.ready);
+    expect(await page.evaluate(() => document.fonts.check('16px KaTeX_Main'))).toBe(true);
+  });
+
   test('renders response tildes literally instead of strikethrough', async ({ page }) => {
     await page.route('**/chat', r => r.fulfill({
       status: 200,
