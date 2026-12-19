@@ -246,9 +246,9 @@ def _hosts(conn, *, reporting=False):
                    aliasPrefix=stem, aliases=aliases)
 
 
-def hosts():
+def hosts(*, reporting=False):
     with store() as conn:
-        return list(_hosts(conn))
+        return list(_hosts(conn, reporting=reporting))
 
 
 def reporting_aliases():
@@ -379,7 +379,7 @@ def settings():
     with store() as conn:
         keys = [dict(row) for row in conn.execute("SELECT id,name FROM peer_keys ORDER BY name")]
     from .providers import PROVIDERS
-    items = hosts()
+    items = hosts(reporting=True)
     for item in items:
         record = outgoing(item["host"])
         if not record:
@@ -400,6 +400,10 @@ def settings():
                 seen_accounts.add(pool)
             item["accounts"][agent] = dict(local=name, choices=choices, used=used, gauge=profile.get("gauge"),
                                             changed=profile.get("changed", False))
+        matches = {a: account["local"] for a, account in item["accounts"].items()}
+        item.update(_saved_review(record["providers"], record["profiles"], record["mappings"], matches,
+                                  (item["importProviders"], item["removed"]), item["aliasPrefix"],
+                                  item["aliases"], record["token"], record["epoch"]))
     return {"keys": keys, "hosts": items}
 
 
@@ -490,6 +494,100 @@ async def discover(host, token):
         return hello["epoch"], agents, profiles
 
 
+def _review_matches(profiles, token):
+    # Dedicated login probes may run a CLI. Keep them outside the SQLite transaction.
+    fingerprints = {}
+    return {agent: match_profile(profile, token, fingerprints=fingerprints)
+            for agent, profile in profiles.items() if profile.get("account")}
+
+
+def _refresh_review(agents, profiles, old_agents, old_profiles, mappings, choices, matches, selection, stem, overrides):
+    from .providers import PROVIDERS
+
+    allowed, removed = selection
+    groups = {}
+    for agent in sorted(agents.keys() | old_agents.keys()):
+        provider = agents[agent] if agent in agents else old_agents[agent]
+        group = groups.setdefault(provider, dict(provider=provider, agents=[], changes=[], manual=[],
+                                                  enabled=allowed is None or provider in allowed,
+                                                  automatic=[], choices=[], local=""))
+        if agent not in agents:
+            group["changes"].append(f"Removed · {agent}")
+            continue
+        profile = profiles.get(agent, {})
+        old = old_profiles.get(agent, {})
+        alias = _alias(agent, stem, overrides)
+        label = "@" + alias["name"]
+        if not alias["enabled"]:
+            label += " (disabled)"
+        group["agents"].append(dict(name=agent, label=label, selected=agent not in removed))
+        if agent not in old_agents:
+            group["changes"].append(f"Added · {label}")
+        elif old_agents[agent] != provider:
+            group["changes"].append(f"Changed · {label} from {old_agents[agent] or 'unknown'}")
+        elif any(old.get(k) != profile.get(k) for k in
+                 ("account", "gauge", "subscription_harness", "agent_uid", "revision")):
+            group["changes"].append(f"Changed · {label}")
+        if profile.get("account"):
+            local = matches[agent]
+            status = f"Matched automatically · {local}" if local else "No local account match · Separate"
+            if status not in group["automatic"]:
+                group["automatic"].append(status)
+        elif provider and profile.get("gauge"):
+            group["manual"].append(agent)
+        elif "No meter · Separate" not in group["automatic"]:
+            group["automatic"].append("No meter · Separate")
+
+    for provider, group in groups.items():
+        manual = group["manual"]
+        if not manual:
+            continue
+        group["choices"] = [name for name, local in PROVIDERS.items()
+                            if all(_compatible(profiles[a], local) for a in manual)]
+        values = {mappings.get(a, "") for a in manual}
+        group["mixed"] = len(values) > 1
+        group["suggested"] = provider in group["choices"] and all(
+            (provider, profiles[a]["gauge"]) not in choices for a in manual)
+        group["local"] = provider if group["suggested"] else mappings.get(manual[0], "")
+    return dict(groups=list(groups.values()))
+
+
+def _saved_review(agents, profiles, mappings, matches, selection, stem, overrides, token, epoch):
+    existing = {(agents[a], p.get("gauge")) for a, p in profiles.items()}
+    review = _refresh_review(agents, profiles, agents, profiles, mappings, existing,
+                             matches, selection, stem, overrides)
+    state = [epoch, agents, profiles, mappings, selection, stem, review]
+    review["review"] = hmac.new(token.encode(), json.dumps(state, sort_keys=True).encode(),
+                                "sha256").hexdigest()
+    return review
+
+
+def _review_imports(groups, selections, current):
+    allowed, removed = current
+    if not isinstance(selections, list) or len(selections) != len(groups):
+        return None
+    providers = set(allowed or [])
+    excluded = set(removed)
+    restrict = allowed is not None
+    for group, choice in zip(groups, selections):
+        if not isinstance(choice, dict) or not isinstance(choice.get("enabled"), bool):
+            return None
+        names = {a["name"] for a in group["agents"]}
+        skip = choice.get("excluded")
+        if not isinstance(skip, list) or not all(isinstance(a, str) and a in names for a in skip):
+            return None
+        if not names:
+            continue
+        if choice["enabled"]:
+            providers.add(group["provider"])
+            excluded.difference_update(names)
+            excluded.update(skip)
+        else:
+            restrict = True
+            providers.discard(group["provider"])
+    return (sorted(providers, key=str) if restrict else None, sorted(excluded))
+
+
 @router.post("/hosts")
 async def add(body: dict):
     prefix = body.get("prefix")
@@ -499,6 +597,12 @@ async def add(body: dict):
     with store() as conn:
         saved = conn.execute("SELECT peer_hosts.*, profiles FROM peer_hosts "
                              "JOIN peer_profiles USING(prefix,epoch) WHERE prefix=?", (prefix,)).fetchone()
+    cached = body.get("cached") is True
+    reviewing = cached or "preview" in body or "review" in body or "targets" in body
+    if reviewing and (not saved or body.get("refresh") is not True):
+        return JSONResponse({"error": "Refresh an existing connection."}, 409)
+    if reviewing and not (body.get("preview") is True or isinstance(body.get("review"), str)):
+        return JSONResponse({"error": "Missing refresh preview."}, 400)
     providers = body.get("importProviders")
     if not _valid_providers(providers):
         return JSONResponse({"error": "Invalid provider selection."}, 400)
@@ -519,7 +623,12 @@ async def add(body: dict):
         if not re.fullmatch(r"[a-z0-9.-]+:[0-9]{1,5}", host) or not 0 < int(host.split(":")[1]) <= 65535:
             return JSONResponse({"error": "Enter a hostname with an optional port."}, 400)
     try:
-        epoch, agents, profiles = await discover(host, token)
+        if cached:
+            epoch, agents, profiles = saved["epoch"], json.loads(saved["agents"]), json.loads(saved["profiles"])
+        else:
+            epoch, agents, profiles = await discover(host, token)
+        if reviewing:
+            matches = await asyncio.to_thread(_review_matches, profiles, token)
         names = _reserved_names()
         with store(write=True) as conn:
             previous = conn.execute("SELECT * FROM peer_profiles WHERE prefix=?", (prefix,)).fetchone()
@@ -530,7 +639,7 @@ async def add(body: dict):
             overrides = json.loads(alias_row["overrides"]) if alias_row else {}
             if not saved and providers is not None:
                 conn.execute("INSERT INTO peer_imports VALUES (?,?,?)", (prefix, json.dumps(providers), "[]"))
-            if error := _conflict(conn, prefix, agents, stem, overrides, names):
+            if not reviewing and (error := _conflict(conn, prefix, agents, stem, overrides, names)):
                 conn.rollback()
                 return error
             mappings = {}
@@ -569,16 +678,71 @@ async def add(body: dict):
                     local = get_provider(target) if target else None
                     if local and _compatible(profile, local):
                         mappings[agent] = target
+                if reviewing:
+                    selection = _selection(conn, prefix)
+                    if cached:
+                        mappings = previous_mappings.copy()
+                        review = _saved_review(agents, profiles, mappings, matches, selection, stem, overrides, token, epoch)
+                        revision = review.pop("review")
+                    else:
+                        review = _refresh_review(agents, profiles, old_agents, old_profiles, mappings, choices,
+                                                 matches, selection, stem, overrides)
+                        # Recheck both sides on confirmation. Meter readings can drift while reviewing.
+                        stable = {a: {k: v for k, v in p.items() if k != "used"} for a, p in profiles.items()}
+                        state = [host, epoch, old_agents, old_profiles, previous_mappings, agents, stable,
+                                 selection, stem, overrides, review]
+                        revision = hmac.new(token.encode(), json.dumps(state, sort_keys=True).encode(),
+                                            "sha256").hexdigest()
+                    if body.get("preview") is True:
+                        return dict(review=revision, **review)
+                    if body["review"] != revision:
+                        return JSONResponse({"error": "Settings changed. Refresh again to review."}, 409)
+                    if "imports" in body:
+                        selection = _review_imports(review["groups"], body["imports"], selection)
+                        if selection is None:
+                            return JSONResponse({"error": "Invalid agent selection."}, 400)
+                        if body.get("allProviders") is True:
+                            if any(g["agents"] and not c["enabled"] for g, c in zip(review["groups"], body["imports"])):
+                                return JSONResponse({"error": "Conflicting provider selection."}, 400)
+                            selection = (None, selection[1])
+                        elif body.get("allProviders") is False and selection[0] is None:
+                            selection = (list(dict.fromkeys(agents.values())), selection[1])
+                    targets = body.get("targets")
+                    if not isinstance(targets, list) or len(targets) != len(review["groups"]):
+                        return JSONResponse({"error": "Missing quota decisions."}, 400)
+                    for group, target in zip(review["groups"], targets):
+                        if target is None:
+                            if (group["choices"] and not group["mixed"] and
+                                    (selection[0] is None or group["provider"] in selection[0])):
+                                return JSONResponse({"error": "Missing quota decision."}, 400)
+                            continue
+                        if not group["choices"] or (target != "" and target not in group["choices"]):
+                            return JSONResponse({"error": "Invalid quota choice."}, 400)
+                        for agent in group["manual"]:
+                            if target:
+                                mappings[agent] = target
+                            else:
+                                mappings.pop(agent, None)
+                    if "imports" in body:
+                        conn.execute("INSERT OR REPLACE INTO peer_imports VALUES (?,?,?)",
+                                     (prefix, json.dumps(selection[0]), json.dumps(selection[1])))
+                    if error := _conflict(conn, prefix, agents, stem, overrides, names):
+                        conn.rollback()
+                        return error
                 # Discovery runs outside the transaction. Reject a stale provider list
                 # rather than pairing it with another refresh's quota mappings.
                 changed = conn.execute("UPDATE peer_hosts SET agents=? WHERE prefix=? AND token=? AND host=? AND agents=?",
                                        (json.dumps(agents), prefix, token, host, saved["agents"]))
                 if not changed.rowcount:
+                    conn.rollback()
                     return JSONResponse({"error": "The connection changed during refresh."}, 409)
             else:
                 conn.execute("INSERT INTO peer_hosts VALUES(?,?,?,?,?)",
                              (host, prefix, token, epoch, json.dumps(agents)))
                 conn.execute("INSERT INTO peer_aliases VALUES (?,?,?)", (prefix, stem, "{}"))
+            if cached:
+                conn.execute("UPDATE peer_profiles SET mappings=? WHERE prefix=?", (json.dumps(mappings), prefix))
+                return {"ok": True}
             conn.execute("INSERT OR REPLACE INTO peer_profiles VALUES(?,?,?,?,strftime('%Y-%m-%dT%H:%M:%SZ','now'))",
                          (prefix, epoch, json.dumps(profiles), json.dumps(mappings)))
     except sqlite3.IntegrityError:

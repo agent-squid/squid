@@ -420,7 +420,7 @@ desktop turns in conversations shared with that key.
    turns are separate. Use **Refresh** to update the list after agents
    change. Agent definitions and provider logins stay on the remote host.
 
-Under **Remotes → Agent imports**, choose providers and select **Apply providers**.
+Under **Remotes**, choose providers on the host and select **Save**.
 This updates the local list immediately and applies to future refreshes.
 Select **All providers, including new ones** to follow every provider.
 Discovery still fetches the full catalog. Import choices do not restrict the
@@ -433,8 +433,8 @@ remove it from mentions. Disabled agents remain in the list.
 
 Choose **✕** and confirm **Remove locally** to remove an agent from both the table
 and mentions. This preserves the remote definition and past messages.
-Refresh skips that remote agent name until you select **Restore** under
-**Remotes → Agent imports**. Its provider must also be selected.
+To restore it, expand the agent count under its provider in **Remotes**,
+check the agent and select **Save**.
 
 In **Remotes**,
 expand **Alias prefix** on a connected host to change its default prefix.
@@ -547,9 +547,17 @@ the two hosts' totals together because both retain the same execution.
 
 ### Sharing quota across hosts
 
-In **Agents → Remotes**, select **Refresh** to update the host’s providers
-and available Codex and Claude meter readings. Each reading is a snapshot
-taken at discovery.
+In **Agents → Remotes**, select **Refresh** to review agent changes and
+quota sharing by provider. Expand the selected agent count under a provider
+to choose individual agents. New agents are selected by default for enabled
+providers. Previously excluded agents stay unchecked. One quota choice
+covers all eligible agents under that provider.
+
+For a new provider group without a remote fingerprint, Squid
+suggests sharing with a compatible local provider of the same ID. Verify
+that both use the same quota. Existing groups keep their current choices.
+After **Refresh**, **Save** rechecks the host and saves the changes and
+available meter readings. You can also edit saved selections offline. **Cancel** leaves the saved settings untouched.
 
 Squid compares pairing-specific account fingerprints for identifiable Codex
 and dedicated Claude logins with the same gauge type. A match groups new

@@ -361,13 +361,30 @@ test('dedicated AGY profile opens setup and keeps quick OAuth available', async 
   await expect(page.locator('#codex-device-login')).toBeHidden();
 });
 
+function savedPeer(host) {
+  const groups = [...new Set(Object.values(host.providers))].map(provider => {
+    const names = host.agents.filter(a => host.providers[a] === provider);
+    const accounts = names.map(a => host.accounts?.[a]);
+    return { provider, enabled: !host.importProviders || host.importProviders.includes(provider),
+      agents: names.map(name => ({ name, label: '@' + (host.aliases?.[name]?.name || host.prefix + '_' + name),
+        selected: !host.removed?.includes(name) })),
+      choices: accounts[0]?.choices || [], manual: host.accounts ? names : [], changes: [], automatic: [],
+      local: accounts[0]?.local || '', mixed: new Set(accounts.map(a => a?.local)).size > 1 };
+  });
+  return { ...host, groups, review: 'saved' };
+}
+
 test('remote settings show a generated key once and list discovered aliases', async ({ page }) => {
   await mockApp(page);
   let hosts = [];
-  await page.route('**/config/peers', r => r.fulfill({ json: { keys: [{ id: "abc", name: "Office" }], hosts } }));
+  await page.route('**/config/peers', r => r.fulfill({ json: { keys: [{ id: "abc", name: "Office" }], hosts: hosts.map(savedPeer) } }));
   await page.route('**/config/peers/keys', r => r.fulfill({ json: { token: 'one-time-value' } }));
   await page.route('**/config/peers/hosts', r => {
-    const { host, prefix, importProviders } = r.request().postDataJSON();
+    const { host, prefix, importProviders, cached, targets } = r.request().postDataJSON();
+    if (cached) {
+      hosts[0].accounts.codex.local = targets[0];
+      return r.fulfill({ json: { ok: true } });
+    }
     expect(importProviders).toEqual(['remote', 'work']);
     hosts = [{ host, prefix, agents: ['codex', 'review'], providers: { codex: 'remote', review: 'remote' },
       accounts: { codex: { gauge: 'codex', choices: ['personal'] },
@@ -403,21 +420,25 @@ test('remote settings show a generated key once and list discovered aliases', as
   await panel.getByLabel('Remote API key').fill('test-token');
   await panel.getByLabel('Providers (optional)').fill('remote, work');
   await panel.getByText('Add host').click();
-  await expect(outgoing.locator('#peer-list')).toContainText('@desk_codex, @desk_review');
+  await expect(outgoing.locator('#peer-list')).toContainText('@desk_review');
   for (const width of [900, 375]) {
     await page.setViewportSize({ width, height: 850 });
     await expect(panel).toBeVisible();
+    await expect(panel.locator('.peer-host[open]')).toHaveCount(1);
+    await expect(panel.locator('.peer-providers')).toBeVisible({ visible: width > 700 });
     expect(await panel.evaluate(el => el.scrollWidth <= el.clientWidth)).toBe(true);
   }
-  await page.route('**/config/peers/mapping', r => {
-    expect(r.request().postDataJSON()).toEqual({ prefix: 'desk', remote: 'remote', gauge: 'codex', provider: 'personal' });
-    hosts[0].accounts.codex.local = 'personal';
-    return r.fulfill({ json: { ok: true } });
-  });
   await expect(panel.locator('select')).toHaveCount(1);
-  await expect(panel.locator('option:checked')).toHaveText('Mixed — choose one');
+  await expect(panel.locator('option:checked')).toHaveText('Keep mixed settings');
+  await outgoing.locator('summary').filter({ hasText: 'Alias prefix' }).click();
+  await outgoing.getByLabel('New prefix').fill('r');
+  const pending = outgoing.getByLabel('Unsaved changes');
+  await expect(pending).toBeVisible();
   await panel.getByLabel('Quota account for desk/remote').selectOption('personal');
-  await expect(panel.locator('#peer-list')).toContainText('Shared with personal');
+  await outgoing.getByText('Save prefix').click();
+  await expect(panel.getByRole('status')).toContainText('Save or cancel provider changes');
+  await panel.locator('.peer-review').getByText('Save', { exact: true }).click();
+  await expect(panel.locator('option:checked')).toHaveText('Share with personal');
   await expect(panel.getByLabel('Remote API key')).toHaveValue('');
   await page.route('**/config/peers/aliases', r => {
     const { aliasPrefix } = r.request().postDataJSON();
@@ -426,10 +447,11 @@ test('remote settings show a generated key once and list discovered aliases', as
       [agent, { name: aliasPrefix + agent, enabled: true }]));
     return r.fulfill({ json: { ok: true } });
   });
-  await outgoing.locator('summary').filter({ hasText: 'Alias prefix' }).click();
-  await outgoing.getByLabel('New prefix').fill('r');
+  await expect(outgoing.getByLabel('New prefix')).toHaveValue('r');
+  await expect(pending).toBeVisible();
   await outgoing.getByText('Save prefix').click();
-  await expect(outgoing.locator('#peer-list')).toContainText('@rcodex, @rreview');
+  await expect(pending).toBeHidden();
+  await expect(outgoing.locator('#peer-list')).toContainText('@rreview');
 });
 
 test('desktop agent form keeps Save on the same row and explains fields', async ({ page }) => {
@@ -552,14 +574,23 @@ test('remote account choices follow manual refresh and retain the remote gauge',
   const host = { host: 'desk:443', prefix: 'desk', agents: ['worker'],
     providers: { worker: 'enterprise' }, accounts: { worker: account } };
   const requests = [];
-  await page.route('**/config/peers', r => r.fulfill({ json: { keys: [], hosts: [host] } }));
-  await page.route('**/config/peers/mapping', r => {
+  let releaseSave;
+  const saving = new Promise(resolve => { releaseSave = resolve; });
+  await page.route('**/config/peers', r => r.fulfill({ json: { keys: [], hosts: [savedPeer(host), savedPeer({ ...host, prefix: "second", host: "second:443" })] } }));
+  await page.route('**/config/peers/hosts', async r => {
     requests.push(r.request().postDataJSON());
-    account.local = 'claude_personal';
-    return r.fulfill({ json: { ok: true } });
-  });
-  await page.route('**/config/peers/hosts', r => {
-    requests.push(r.request().postDataJSON());
+    if (requests.at(-1).cached) {
+      await saving;
+      account.local = requests.at(-1).targets[0];
+      return r.fulfill({ json: { ok: true } });
+    }
+    if (requests.at(-1).preview) return r.fulfill({ json: {
+      review: 'snapshot', groups: [{ provider: 'enterprise', enabled: true, agents: [
+          { name: 'worker', label: '@desk_worker', selected: true },
+          { name: 'review', label: '@desk_review', selected: true }],
+        changes: ['Added · @desk_review'], automatic: [], manual: ['worker', 'review'],
+        choices: ['codex_personal'], local: 'codex_personal' }],
+    } });
     Object.assign(account, { local: null, choices: ['codex_personal'], changed: true });
     return r.fulfill({ json: { ok: true } });
   });
@@ -567,16 +598,67 @@ test('remote account choices follow manual refresh and retain the remote gauge',
   await page.evaluate(() => switchView('agents'));
   await page.getByRole('tab', { name: 'Remotes' }).click();
   const panel = page.locator('#peer-settings');
+  const desk = panel.locator('[data-prefix="desk"] > summary');
+  const second = panel.locator('[data-prefix="second"] > summary');
+  await expect(panel.locator('.peer-host[open]')).toHaveCount(0);
+  await expect(desk.locator('code')).toHaveText('desk_');
+  await expect(desk).toContainText('1 provider · 1 agent');
+  await page.setViewportSize({ width: 390, height: 844 });
+  await expect(desk.locator('.peer-agents')).toBeVisible();
+  expect((await desk.boundingBox()).height).toBeGreaterThanOrEqual(48);
+  expect(await panel.locator('#peer-list').evaluate(el => parseFloat(getComputedStyle(el).marginTop))).toBeGreaterThan(0);
+  await page.setViewportSize({ width: 1280, height: 800 });
+  await desk.click();
+  await second.click();
   const choice = panel.getByLabel('Quota account for desk/enterprise');
   await expect(choice.locator('option')).toHaveText(['Keep separate', 'Share with claude_personal']);
   await choice.selectOption('claude_personal');
-  await expect(panel).toContainText('Shared with claude_personal');
-  expect(requests).toEqual([{ prefix: 'desk', remote: 'enterprise', gauge: 'squid', provider: 'claude_personal' }]);
-  await panel.getByRole('button', { name: 'Refresh', exact: true }).click();
+  const editor = panel.locator('[data-prefix="desk"] .peer-review');
+  const other = panel.locator('[data-prefix="second"] .peer-review');
+  await other.getByLabel('enterprise', { exact: true }).uncheck();
+  await second.click();
+  await expect(second).toContainText('0 providers · 0 agents');
+  await expect(second.getByLabel('Unsaved changes')).toBeVisible();
+  await second.click();
+  expect(requests).toHaveLength(0);
+  await editor.getByText('Save', { exact: true }).click();
+  try {
+    await expect(panel.locator('[data-prefix="desk"] > div')).toHaveJSProperty('inert', true);
+    await expect(panel.locator('[data-prefix="second"] > div')).toHaveJSProperty('inert', false);
+  } finally {
+    releaseSave();
+  }
+  await expect(editor.getByText('Save', { exact: true })).toBeDisabled();
+  expect(requests[0]).toMatchObject({ cached: true, targets: ['claude_personal'] });
+  const refresh = panel.locator('[data-prefix="desk"]').getByRole('button', { name: 'Refresh', exact: true });
+
+  await refresh.click();
+  await expect(editor.locator('select')).toHaveCount(1);
+  await expect(editor).toContainText('Added · @desk_review');
+  await editor.getByRole('button', { name: 'Cancel' }).click();
+  await expect(choice).toHaveValue('claude_personal');
+  expect(requests).toHaveLength(2);
+  await refresh.click();
+  await editor.getByText('2 of 2 agents selected').click();
+  await expect(desk).toContainText('2 agents');
+  await editor.getByLabel('@desk_review').uncheck();
+  await expect(desk).toContainText('1 agent');
+  await expect(editor.locator('summary')).toHaveText('1 of 2 agents selected');
+  await editor.getByLabel('enterprise', { exact: true }).uncheck();
+  await expect(editor.locator('select')).toBeHidden();
+  await expect(editor.locator('summary')).toBeHidden();
+  await editor.getByLabel('enterprise', { exact: true }).check();
+  await expect(editor.getByLabel('@desk_review')).not.toBeChecked();
+  await editor.locator('select').selectOption('');
+  await page.setViewportSize({ width: 740, height: 320 });
+  await expect(page.locator('#restart-modal')).toBeHidden();
+  await editor.getByRole('button', { name: 'Save' }).click();
   await expect(choice.locator('option')).toHaveText(['Keep separate', 'Share with codex_personal']);
   await expect(choice).toHaveValue('');
   await expect(panel).toContainText('Provider or login changed');
-  expect(requests[1]).toEqual({ prefix: 'desk', refresh: true });
+  await expect(other.getByLabel('enterprise', { exact: true })).not.toBeChecked();
+  expect(requests[1]).toEqual({ prefix: 'desk', refresh: true, preview: true });
+  expect(requests[3]).toEqual({ prefix: 'desk', refresh: true, review: 'snapshot', cached: false, allProviders: false, imports: [{ enabled: true, excluded: ['review'] }], targets: [''] });
 });
 
 test('shared composer shows both ends, updates status and clears private routes', async ({ page }) => {
@@ -615,7 +697,7 @@ test('remove locally, restore and choose remote providers on mobile', async ({ p
   await mockApp(page);
   const host = { prefix: 'desk', host: 'desk:443', agents: ['a', 'b'],
     providers: { a: 'work', b: 'personal' }, removed: [], importProviders: null };
-  await page.route('**/config/peers', r => r.fulfill({ json: { keys: [], hosts: [host] } }));
+  await page.route('**/config/peers', r => r.fulfill({ json: { keys: [], hosts: [savedPeer(host)] } }));
   await page.route('**/config/agents', r => r.fulfill({ json: host.agents
     .filter(a => !host.removed.includes(a) && (!host.importProviders || host.importProviders.includes(host.providers[a])))
     .map(a => ({ name: 'desk_' + a, destination: 'desk:443/' + a, remoteAgent: a,
@@ -625,6 +707,12 @@ test('remove locally, restore and choose remote providers on mobile', async ({ p
     expect(data.prefix).toBe('desk');
     if ('providers' in data) host.importProviders = data.providers;
     else host.removed = data.remove ? [data.agent] : [];
+    return r.fulfill({ json: { ok: true } });
+  });
+  await page.route('**/config/peers/hosts', r => {
+    const { imports, allProviders } = r.request().postDataJSON();
+    host.removed = imports.flatMap(group => group.excluded);
+    host.importProviders = allProviders ? null : ['work', 'personal'].filter((_, i) => imports[i].enabled);
     return r.fulfill({ json: { ok: true } });
   });
   await page.goto('/');
@@ -640,12 +728,12 @@ test('remove locally, restore and choose remote providers on mobile', async ({ p
   await expect(list).not.toContainText('desk_a');
   await page.locator('#remote-hosts-tab').click();
   const imports = page.locator('.peer-imports');
-  await imports.locator('summary').click();
-  await imports.getByText('Restore a').click();
+  await imports.locator('summary').first().click();
+  await imports.getByLabel('@desk_a').check();
+  await imports.getByText('Save', { exact: true }).click();
   await expect(list).toContainText('desk_a');
-  await imports.locator('summary').click();
   await imports.getByLabel('personal').uncheck();
-  await imports.getByText('Apply providers').click();
+  await imports.getByText('Save', { exact: true }).click();
   await expect(list).not.toContainText('desk_b');
   expect(host.importProviders).toEqual(['work']);
   await page.locator('#agents-tab').click();

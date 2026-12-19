@@ -709,9 +709,9 @@ def test_settings_probes_once_per_provider_and_pairing(monkeypatch):
     from agent import peer_settings as peers, providers
     provider = SimpleNamespace(gauge=SimpleNamespace(type="claude"))
     monkeypatch.setattr(providers, "PROVIDERS", {"local": provider})
-    monkeypatch.setattr(peers, "hosts", lambda: [{"host": "desk"}, {"host": "vm"}])
+    monkeypatch.setattr(peers, "hosts", lambda **kw: [dict(host=h, aliasPrefix=h, aliases={}, importProviders=None, removed=[]) for h in ("desk", "vm")])
     monkeypatch.setattr(peers, "outgoing", lambda host: dict(
-        token=host, checked="", mappings={}, providers={"a": "remote", "b": "remote"},
+        token=host, epoch="epoch", checked="", mappings={}, providers={"a": "remote", "b": "remote"},
         profiles={name: {"gauge": "claude", "account": host} for name in ["a", "b"]}))
     probe = Mock(side_effect=lambda provider, token: token)
     monkeypatch.setattr(peers, "fingerprint", probe)
@@ -1333,3 +1333,92 @@ def test_local_peer_imports_survive_refresh_and_check_restored_names(tmp_path, m
     peers.remove("desk")
     assert asyncio.run(peers.add(body)) == {"ok": True}
     assert "desk_writer" in peers.destinations()
+
+
+def test_refresh_review(tmp_path, monkeypatch):
+    import asyncio
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+    from agent import instance_auth, peer_settings as peers, providers
+
+    credentials = instance_auth.InstanceCredentials(tmp_path / "credentials")
+    monkeypatch.setattr(instance_auth, "instance_credentials", lambda: credentials)
+    monkeypatch.setattr(peers.stats_db, "list_agents", lambda: [])
+    monkeypatch.setattr(providers, "PROVIDERS", {"work": SimpleNamespace(gauge=SimpleNamespace(type="codex"))})
+    monkeypatch.setattr(peers, "fingerprint", lambda *_: "local")
+    agents = {"old": "other"}
+    profiles = {}
+    monkeypatch.setattr(peers, "discover", AsyncMock(return_value=("epoch", agents, profiles)))
+    host = "desk:443"
+    token = "sqd_" + "a" * 24 + "_" + "b" * 64
+    assert asyncio.run(peers.add(dict(prefix="desk", host=host, token=token))) == {"ok": True}
+    agents.clear()
+    agents.update(a="work", b="work", c="work")
+    profiles.update(a=dict(gauge="codex"), b=dict(gauge="codex", account="other"),
+                    c=dict(gauge="codex", account="local"))
+
+    def refresh(**kwargs):
+        return asyncio.run(peers.add(dict(prefix="desk", refresh=True, **kwargs)))
+
+    preview = refresh(preview=True)
+    assert peers.outgoing(host)["providers"] == {"old": "other"}
+    work, removed = preview["groups"]
+    assert removed["changes"] == ["Removed · old"]
+    assert work["suggested"] and work["local"] == "work"
+    assert work["manual"] == ["a"]
+    assert work["automatic"] == ["No local account match · Separate", "Matched automatically · work"]
+    profiles["b"]["account"] = "changed"
+    assert refresh(review=preview["review"], targets=["work", None]).status_code == 409
+    agents["d"] = "work"
+    profiles["d"] = dict(gauge="codex")
+    revision = refresh(preview=True)["review"]
+    assert refresh(review=revision, targets=["work", "work"]).status_code == 400
+    assert refresh(review=revision, targets=[None, None]).status_code == 400
+    assert refresh(preview=False).status_code == 400
+    assert peers.outgoing(host)["providers"] == {"old": "other"}
+    profiles["a"]["used"] = 42
+    assert refresh(review=revision, targets=["", None]) == {"ok": True}
+    preview = refresh(preview=True)
+    work, = preview["groups"]
+    assert not work["suggested"] and not work["local"]
+    assert work["manual"] == ["a", "d"]
+    assert refresh(review=preview["review"], targets=["work"]) == {"ok": True}
+    assert peers.outgoing(host)["mappings"] == {"a": "work", "d": "work"}
+
+    agents["extra"] = "other"
+    monkeypatch.setattr(peers.stats_db, "list_agents", lambda: [{"name": "desk_extra"}])
+    preview = refresh(preview=True)
+    imports = [dict(enabled=True, excluded=["d"]), dict(enabled=True, excluded=[])]
+    save = dict(review=preview["review"], targets=["", None], imports=imports)
+    assert refresh(**save).status_code == 409
+    assert peers.hosts()[0]["removed"] == []
+    assert peers.outgoing(host)["mappings"] == {"a": "work", "d": "work"}
+    imports[1]["excluded"] = ["a"]
+    assert refresh(**save).status_code == 400
+    imports[1]["excluded"] = ["extra"]
+    assert refresh(**save) == {"ok": True}
+    assert peers.outgoing(host)["mappings"] == {}
+    assert peers.hosts()[0]["importProviders"] is None
+    assert peers.hosts()[0]["removed"] == ["d", "extra"]
+    agents["new"] = "work"
+    preview = refresh(preview=True)
+    work, other = preview["groups"]
+    assert {a["name"] for a in work["agents"] if a["selected"]} == {"a", "b", "c", "new"}
+    imports[0] = dict(enabled=False, excluded=[])
+    assert refresh(review=preview["review"], targets=[None, None], imports=imports) == {"ok": True}
+    assert peers.hosts()[0]["importProviders"] == ["other"]
+    assert peers.hosts()[0]["removed"] == ["d", "extra"]
+    assert not refresh(preview=True)["groups"][0]["enabled"]
+
+    saved = peers.settings()["hosts"][0]
+    offline = AsyncMock(side_effect=OSError)
+    monkeypatch.setattr(peers, "discover", offline)
+    imports[0] = dict(enabled=True, excluded=["d"])
+    changes = dict(cached=True, review=saved["review"], imports=imports,
+                   allProviders=True, targets=["work", None])
+    assert refresh(**changes) == {"ok": True}
+    offline.assert_not_awaited()
+    assert peers.hosts()[0]["importProviders"] is None
+    assert peers.outgoing(host)["mappings"] == {"a": "work", "d": "work"}
+    assert peers.outgoing(host)["checked"] == saved["checked"]
+    assert refresh(**changes).status_code == 409

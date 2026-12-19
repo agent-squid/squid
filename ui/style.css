@@ -2095,6 +2095,7 @@ body {
 }
 #config-editor-path { color: var(--text-dim); }
 #peer-settings {
+  --peer-row-gap: 1rem;
   flex: 1;
   min-height: 0;
   overflow: auto;
@@ -2140,28 +2141,43 @@ body {
 }
 #peer-settings form button { height: 2.5rem; background: var(--accent); color: var(--bg); border: none; }
 #peer-settings button:hover { filter: brightness(1.12); }
-#peer-secret:not([hidden]), #peer-keys > div, #peer-list > div, .peer-provider {
+#peer-secret:not([hidden]), #peer-keys > div, .peer-host > div, .peer-provider {
   display: flex; flex-wrap: wrap; align-items: center; gap: .5rem;
-  margin-top: 1rem; padding-top: .875rem; border-top: 1px solid var(--border);
+  margin-top: var(--peer-row-gap); padding-top: .875rem; border-top: 1px solid var(--border);
 }
 #peer-settings span, #peer-secret input { flex: 1 1 12rem; overflow-wrap: anywhere; }
 #peer-secret span { flex-basis: 100%; color: var(--accent-light); }
+#peer-list:not(:empty) { margin-top: var(--peer-row-gap); }
+.peer-host { border-top: 1px solid var(--border); }
+.peer-host > summary {
+  cursor: pointer; color: var(--text-muted); overflow-wrap: anywhere;
+  padding-block: var(--peer-row-gap); font-size: 1rem;
+}
+.peer-host > summary code { background: var(--code-bg); border-radius: var(--radius-sm); padding: .1em .4em; }
+.peer-host[open]:not(:last-child) { padding-bottom: var(--peer-row-gap); }
+.peer-host > div { margin-top: 0; }
+.peer-counts { float: right; font-size: .875rem; line-height: 1.5rem; }
+.peer-pending { color: var(--accent-light); }
 #peer-list strong { color: var(--text); overflow-wrap: anywhere; }
 #peer-list .peer-prefix { flex-basis: 100%; min-width: 0; }
-#peer-list .peer-prefix summary { color: var(--accent-light); cursor: pointer; overflow-wrap: anywhere; }
+#peer-list .peer-prefix summary, .peer-review summary { color: var(--accent-light); cursor: pointer; overflow-wrap: anywhere; }
 #peer-list .peer-imports label { display: flex; gap: .5rem; align-items: center; margin: .5rem 0; overflow-wrap: anywhere; }
 #peer-list .peer-imports input { width: 1rem; height: 1rem; margin: 0; flex-shrink: 0; }
 #peer-list .peer-imports button { margin: .25rem .5rem .25rem 0; overflow-wrap: anywhere; }
 #peer-list .peer-provider { flex-basis: 100%; margin-top: 0; padding-top: .5rem; }
 #peer-list .peer-provider span { display: block; }
+.peer-review, .peer-controls { flex-basis: 100%; min-width: 0; overflow-wrap: anywhere; }
+.peer-review .peer-provider > * { flex-basis: 100%; max-width: 100%; }
+.peer-controls:not([hidden]) { display: grid; gap: .5rem; }
 #peer-list select { width: 13rem; }
 #peer-settings [role=status]:not(:empty) {
   position: sticky; bottom: 0; background: var(--surface-2); padding: .6rem 1rem;
 }
 @container (max-width: 700px) {
+  .peer-providers { display: none; }
   #peer-settings form, #peer-settings #peer-host-form { grid-template-columns: 1fr; }
   #peer-settings input, #peer-settings select { font-size: 1rem; }
-  #peer-list select, #peer-list > div > span { width: 100%; flex-basis: 100%; }
+  #peer-list select, .peer-host > div > span { width: 100%; flex-basis: 100%; }
 }
 #stats-filters .sf-field[hidden] { display: none; }
 #peer-settings [role=status] { color: var(--text); }

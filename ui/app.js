@@ -17979,31 +17979,163 @@ function setupPeerSettings() {
     el.onclick = () => run(handler);
     return el;
   }
-  async function load(updateAgents = false) {
+  async function saveHost(row, path, body) {
+    // Reload replaces the editor. Prevent edits after the request snapshot.
+    row.inert = true;
+    try {
+      await request(path, body);
+      await load(true, body.prefix, path === '/hosts');
+    } finally {
+      row.inert = false;
+    }
+  }
+  function updatePending(host) {
+    const pending = host.querySelector('.peer-prefix[data-dirty], .peer-review[data-pending]');
+    host.querySelector('.peer-pending').hidden = !pending;
+  }
+  function editProviders(content, item, preview = null) {
+    const { groups, review } = structuredClone(preview || item);
+    const prefix = item.prefix;
+    content.replaceChildren();
+    delete content.dataset.dirty;
+    const all = document.createElement('input');
+    all.type = 'checkbox';
+    all.checked = item.importProviders == null;
+    const allLabel = document.createElement('label');
+    allLabel.append(all, 'All providers, including new ones');
+    const note = document.createElement('p');
+    note.textContent = (preview ? (groups.some(g => g.changes.length) ? 'Review changes. ' : 'No agent changes. ') : '') +
+      'Share usage only for accounts that use the same quota.';
+    content.append(note, allLabel);
+    const providers = [];
+    all.onchange = () => {
+      for (const { provider, update } of providers) {
+        provider.checked = all.checked;
+        update();
+      }
+    };
+    const imports = [];
+    const targets = groups.map(group => {
+      const row = document.createElement('div');
+      row.className = 'peer-provider';
+      const controls = document.createElement('div');
+      controls.className = 'peer-controls';
+      const heading = document.createElement('strong');
+      heading.textContent = group.provider || 'Unknown provider';
+      const choice = { enabled: group.enabled, excluded: [] };
+      imports.push(choice);
+      content.append(row);
+      if (group.agents.length) {
+        const provider = document.createElement('input');
+        provider.type = 'checkbox';
+        provider.checked = group.enabled;
+        const title = document.createElement('label');
+        title.append(provider, heading);
+        const details = document.createElement('details');
+        const summary = document.createElement('summary');
+        details.append(summary);
+        row.append(title);
+        controls.append(details);
+        const update = () => {
+          choice.enabled = provider.checked;
+          choice.excluded = group.agents.filter(a => !a.selected).map(a => a.name);
+          summary.textContent = (group.agents.length - choice.excluded.length) + ' of ' + group.agents.length + ' agents selected';
+          controls.hidden = !provider.checked;
+          const select = row.querySelector('select');
+          if (select) select.disabled = !provider.checked;
+        };
+        providers.push({ provider, update });
+        provider.onchange = () => {
+          if (!provider.checked) all.checked = false;
+          update();
+        };
+        for (const agent of group.agents) {
+          const label = document.createElement('label');
+          const check = document.createElement('input');
+          check.type = 'checkbox';
+          check.checked = agent.selected;
+          check.onchange = () => { agent.selected = check.checked; update(); };
+          label.append(check, agent.label);
+          details.append(label);
+        }
+        update();
+      } else row.append(heading);
+      function line(text, parent = controls) {
+        const detail = document.createElement('span');
+        detail.textContent = text;
+        parent.append(detail);
+      }
+      group.changes.forEach(change => line(change, row));
+      row.append(controls);
+      if (!preview) {
+        const accounts = group.agents.map(a => item.accounts?.[a.name]);
+        const used = accounts.find(a => Number.isFinite(a?.used))?.used;
+        if (used != null) line(used + '% used at discovery');
+        if (accounts.some(a => a?.changed)) line('Provider or login changed');
+      }
+      group.automatic.forEach(status => line(status));
+      if (!group.manual.length) return null;
+      if (!group.choices.length) {
+        line('No compatible meter · Separate');
+        return null;
+      }
+      if (group.automatic.length) line('Manual choice for ' + group.manual.join(', '));
+      line(group.suggested ? 'Same ID only. Verify the account.' : 'No remote fingerprint');
+      const select = document.createElement('select');
+      select.append(new Option('Keep separate', ''), ...group.choices.map(id => new Option('Share with ' + id, id)));
+      select.disabled = !choice.enabled;
+      select.setAttribute('aria-label', 'Quota account for ' + prefix + '/' + heading.textContent);
+      if (group.mixed) select.prepend(new Option('Keep mixed settings', '', true, true));
+      else select.value = group.local;
+      controls.append(select);
+      return select;
+    });
+    const cancel = button('Cancel', () => editProviders(content, item));
+    const save = button('Save', async () => {
+      await saveHost(content.parentElement, '/hosts', { prefix, refresh: true, cached: !preview, review, imports,
+        allProviders: all.checked, targets: targets.map((select, i) =>
+          !select || select.disabled || (groups[i].mixed && select.selectedIndex === 0) ? null : select.value) });
+    });
+    const summary = content.closest('.peer-host').querySelector('summary');
+    function updateCounts() {
+      const selected = groups.filter((group, i) => group.agents.length && imports[i].enabled);
+      const count = selected.reduce((n, group) => n + group.agents.filter(a => a.selected).length, 0);
+      summary.querySelector('.peer-providers').textContent = selected.length + (selected.length === 1 ? ' provider · ' : ' providers · ');
+      summary.querySelector('.peer-agents').textContent = count + (count === 1 ? ' agent' : ' agents');
+      if (preview || content.dataset.dirty) content.dataset.pending = 'true';
+      else delete content.dataset.pending;
+      updatePending(content.closest('.peer-host'));
+    }
+    updateCounts();
+    cancel.disabled = save.disabled = !preview;
+    content.onchange = () => {
+      content.dataset.dirty = 'true';
+      updateCounts();
+      cancel.disabled = save.disabled = false;
+    };
+    content.append(cancel, save);
+  }
+  async function load(updateAgents = false, onlyHost = null, retainPrefix = false) {
     const { keys, hosts } = await request();
     keyList.replaceChildren();
-    list.replaceChildren();
+    const existing = new Map([...list.children].map(host => [host.dataset.prefix, host]));
+    if (!onlyHost) list.replaceChildren();
     for (const item of [...keys, ...hosts]) {
+      if (onlyHost && !item.id && item.prefix !== onlyHost) continue;
       const row = document.createElement('div');
       const label = document.createElement('span');
       const key = !!item.id;
-      if (!key) {
-        const title = document.createElement('strong');
-        title.textContent = item.prefix;
-        row.append(title);
-      }
       label.textContent = key ? 'API key · ' + item.name :
         item.host + (item.checked ? ' · Last connected ' + new Date(item.checked).toLocaleString() : '') +
         (item.agents.length ? '' : ' · No local agents');
       row.append(label);
+      const editor = document.createElement('div');
+      editor.className = 'peer-review peer-imports';
       if (!key) row.append(button('Refresh', async () => {
-        try {
-          await request('/hosts', { prefix: item.prefix, refresh: true });
-          await load(true);
-        } catch (error) {
-          label.textContent = item.host + ' · Refresh failed · Showing saved settings';
-          throw error;
-        }
+        if (editor.dataset.dirty) throw new Error('Save or cancel your changes before refreshing.');
+        const preview = await request('/hosts', { prefix: item.prefix, refresh: true, preview: true });
+        if (editor.dataset.dirty) throw new Error('Save or cancel your changes before refreshing.');
+        editProviders(editor, item, preview);
       }));
       const verb = key ? 'Revoke' : 'Disconnect';
       row.append(button(verb, async () => {
@@ -18026,107 +18158,48 @@ function setupPeerSettings() {
         <label>New prefix<input name="stem" required maxlength="41" autocapitalize="none"></label>
         <button>Save prefix</button></form><p>Custom aliases stay the same.</p>`;
       const prefixForm = prefixEditor.querySelector('form');
-      prefixForm.elements.stem.value = item.aliasPrefix || item.prefix + '_';
+      const savedStem = item.aliasPrefix || item.prefix + '_';
+      prefixForm.elements.stem.value = savedStem;
+      prefixForm.elements.stem.oninput = () => {
+        if (prefixForm.elements.stem.value !== savedStem) prefixEditor.dataset.dirty = 'true';
+        else delete prefixEditor.dataset.dirty;
+        updatePending(host);
+      };
       prefixEditor.querySelector('summary').textContent = 'Alias prefix · ' + prefixForm.elements.stem.value;
       prefixForm.onsubmit = event => {
         event.preventDefault();
         run(async () => {
-          await request('/aliases', { prefix: item.prefix, aliasPrefix: prefixForm.elements.stem.value.trim() });
-          await load(true);
+          if (editor.dataset.pending) throw new Error('Save or cancel provider changes before saving the prefix.');
+          await saveHost(row, '/aliases', { prefix: item.prefix, aliasPrefix: prefixForm.elements.stem.value.trim() });
         });
       };
       row.append(prefixEditor);
-      const imports = document.createElement('details');
-      imports.className = 'peer-prefix peer-imports';
-      imports.innerHTML = `<summary>Agent imports</summary>
-        <p>Choose which remote providers supply agents now and on future refreshes. Quota settings are separate.</p>`;
-      const all = document.createElement('input');
-      all.type = 'checkbox';
-      all.checked = item.importProviders == null;
-      const allLabel = document.createElement('label');
-      allLabel.append(all, 'All providers, including new ones');
-      imports.append(allLabel);
-      const choices = new Map();
-      const providers = new Set([...item.agents.map(a => item.providers?.[a] ?? null), ...(item.importProviders || [])]);
-      for (const provider of providers) {
-        const label = document.createElement('label');
-        const check = document.createElement('input');
-        check.type = 'checkbox';
-        check.checked = all.checked || item.importProviders.includes(provider);
-        check.onchange = () => { all.checked = false; };
-        choices.set(provider, check);
-        label.append(check, provider || 'Provider unavailable');
-        imports.append(label);
+      const previous = existing.get(item.prefix);
+      if (!onlyHost && previous?.querySelector('.peer-pending:not([hidden])')) {
+        list.append(previous);
+        continue;
       }
-      all.onchange = () => { for (const check of choices.values()) check.checked = all.checked; };
-      const updateImports = async changes => {
-        await request('/imports', { prefix: item.prefix, ...changes });
-        await load(true);
-      };
-      imports.append(button('Apply providers', () => updateImports({
-        providers: all.checked ? null : [...choices].filter(([, check]) => check.checked).map(([id]) => id),
-      })));
-      for (const agent of item.removed || []) {
-        imports.append(button('Restore ' + agent, () => updateImports({ agent, remove: false })));
+      const host = document.createElement('details');
+      host.className = 'peer-host';
+      host.dataset.prefix = item.prefix;
+      host.open = previous?.open ?? (hosts.length === 1 || onlyHost === item.prefix);
+      const summary = document.createElement('summary');
+      summary.innerHTML = `<strong></strong> <code></code>
+        <span class="peer-counts"><span class="peer-providers"></span><span class="peer-agents"></span>
+        <span class="peer-pending" role="img" aria-label="Unsaved changes" title="Unsaved changes" hidden>●</span></span>`;
+      summary.querySelector('strong').textContent = item.prefix;
+      summary.querySelector('code').textContent = prefixForm.elements.stem.value;
+      host.append(summary, row);
+      row.append(editor);
+      editProviders(editor, item);
+      const draft = retainPrefix && previous?.querySelector('.peer-prefix[data-dirty]');
+      if (draft) {
+        prefixEditor.open = draft.open;
+        prefixForm.elements.stem.value = draft.querySelector('input').value;
+        prefixForm.elements.stem.oninput();
       }
-      row.append(imports);
-      const groups = new Map();
-      for (const agent of item.agents) {
-        const provider = item.providers?.[agent];
-        const account = item.accounts?.[agent];
-        const manual = !!(provider && account?.choices?.length);
-        const id = JSON.stringify([provider, account?.gauge, manual, manual ? null : account?.local]);
-        if (!groups.has(id)) groups.set(id, { provider, account, manual, agents: [] });
-        groups.get(id).agents.push(agent);
-      }
-      for (const { provider, account, manual, agents } of groups.values()) {
-        const line = document.createElement('div');
-        line.className = 'peer-provider';
-        const detail = document.createElement('span');
-        const title = document.createElement('strong');
-        title.textContent = provider ? item.prefix + '/' + provider : 'Provider unavailable';
-        detail.append(title);
-        const accounts = agents.map(agent => item.accounts?.[agent]);
-        const mixed = new Set(accounts.map(a => a?.local || '')).size > 1;
-        const used = accounts.find(a => Number.isFinite(a?.used))?.used;
-        if (accounts.some(a => a?.changed)) detail.append(' · Provider or login changed');
-        if (!mixed && account?.local) detail.append(' · Shared with ' + account.local);
-        else if (used != null) detail.append(' · ' + used + '% used at discovery');
-        const aliases = document.createElement('span');
-        aliases.textContent = agents.map(agent => {
-          if (item.removed?.includes(agent)) return agent + ' (removed locally)';
-          if (item.importProviders && !item.importProviders.includes(item.providers?.[agent] ?? null)) {
-            return agent + ' (provider excluded)';
-          }
-          const alias = item.aliases?.[agent];
-          return '@' + (alias?.name || item.prefix + '_' + agent) + (alias?.enabled === false ? ' (disabled)' : '');
-        }).join(', ');
-        detail.append(aliases);
-        line.append(detail);
-        if (manual) {
-          const select = document.createElement('select');
-          select.setAttribute('aria-label', 'Quota account for ' + title.textContent);
-          select.append(new Option('Keep separate', ''), ...account.choices.map(id => new Option('Share with ' + id, id)));
-          if (mixed) {
-            const option = new Option('Mixed — choose one', '', true, true);
-            option.disabled = true;
-            select.prepend(option);
-          } else select.value = account.local || '';
-          const initial = select.selectedIndex;
-          select.onchange = () => run(async () => {
-            try {
-              await request('/mapping', { prefix: item.prefix, remote: provider, gauge: account.gauge, provider: select.value });
-              await load();
-            } catch (error) {
-              select.selectedIndex = initial;
-              throw error;
-            }
-          });
-          line.append(select);
-        }
-        row.append(line);
-      }
-      list.append(row);
+      if (onlyHost && previous) previous.replaceWith(host);
+      else list.append(host);
     }
     if (updateAgents) {
       _agentsCache = null;
@@ -18207,7 +18280,7 @@ function setupPeerSettings() {
       else delete data.importProviders;
       await request('/hosts', data);
       hostForm.reset();
-      await load(true);
+      await load(true, data.prefix);
     });
   };
 }
