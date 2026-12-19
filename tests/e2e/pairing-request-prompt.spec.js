@@ -1,7 +1,6 @@
 const { test, expect } = require('@playwright/test');
 
-// See boot-logo.spec.js / stats-aggregates.spec.js: the app's own SW
-// controllerchange handler force-reloads the page mid-test if left enabled.
+// Keep service worker caching out of the mocked routes.
 test.use({ serviceWorkers: 'block' });
 
 async function mockApp(page) {

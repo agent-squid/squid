@@ -1,12 +1,6 @@
 const { test, expect } = require('@playwright/test');
 
-// The app registers a service worker (ui/sw.js) on window 'load'. The new
-// tests below deliberately hold the page open for over a second while
-// waiting on delayed mocked routes — long enough in practice for the SW to
-// register, update-check, and (if its cached version differs from a prior
-// test run's) trigger app.js's own controllerchange -> location.reload(),
-// silently restarting the whole scenario mid-test. Block it, matching the
-// existing precedent in stats-aggregates.spec.js.
+// Keep service worker caching out of the mocked routes.
 test.use({ serviceWorkers: 'block' });
 
 function todayKey() {

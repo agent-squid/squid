@@ -71,22 +71,14 @@ if ('serviceWorker' in navigator) {
     navigator.serviceWorker.register('/sw.js').then(reg => {
       // Mobile PWAs (esp. iOS standalone) rarely re-check for SW updates on relaunch,
       // so force a check on load and whenever the app regains foreground.
-      reg.update();
+      const checkForUpdate = () => reg.update().catch(() => {});
+      checkForUpdate();
       document.addEventListener('visibilitychange', () => {
-        if (document.visibilityState === 'visible') reg.update();
+        if (document.visibilityState === 'visible') checkForUpdate();
       });
     }).catch(() => {});
   });
-  let swRefreshing = false;
-  navigator.serviceWorker.addEventListener('controllerchange', () => {
-    if (swRefreshing || clientRefreshInProgress) return;
-    swRefreshing = true;
-    if (sessionStorage.getItem('squid_skip_sw_reload')) {
-      sessionStorage.removeItem('squid_skip_sw_reload');
-      return;
-    }
-    window.location.reload();
-  });
+  // A new controller serves the next navigation. Keep the current chat open.
 }
 
 // isAtBottom() is strict, so a shrinking viewport (keyboard, composer growth)

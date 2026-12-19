@@ -18,7 +18,7 @@ test('offline cold launch runs Squid and reconnects without losing the draft', a
   let mismatchedShell = false;
   let sessionExpired = false;
   let recoveryChecks = 0;
-  let updatedShell = false;
+  let shellVersion = 0;
   let releaseInstall;
   const installGate = new Promise(resolve => { releaseInstall = resolve; });
 
@@ -51,10 +51,10 @@ test('offline cold launch runs Squid and reconnects without losing the draft', a
     if (contentType) {
       try {
         let data = await readFile(resolve(uiDir, '.' + filename));
-        if (updatedShell && pathname === '/sw.js') {
-          data = data.toString().replace(/squid-pwa-v[^']+/, 'squid-pwa-vrefresh-test');
+        if (shellVersion && pathname === '/sw.js') {
+          data = data.toString().replace(/squid-pwa-v[^']+/, `squid-pwa-vrefresh-test-${shellVersion}`);
         }
-        if (updatedShell && contentType === 'text/html') {
+        if (shellVersion === 2 && contentType === 'text/html') {
           if (pathname === '/index.html') await installGate;
           data = data.toString().replace('<body', '<body data-updated-shell="true"');
         }
@@ -99,7 +99,6 @@ test('offline cold launch runs Squid and reconnects without losing the draft', a
     const banner = page.locator('#connection-banner');
     // Wait for the initial worker claim, then control the test's reloads.
     await page.addInitScript(() => {
-      if (!navigator.serviceWorker.controller) sessionStorage.setItem('squid_skip_sw_reload', '1');
       const launches = Number(sessionStorage.getItem('testLaunches') || 0);
       sessionStorage.setItem('testLaunches', String(launches + 1));
     });
@@ -107,6 +106,7 @@ test('offline cold launch runs Squid and reconnects without losing the draft', a
     await page.waitForFunction(() => !!navigator.serviceWorker.controller);
     await expect(status).toContainText('Squid reachable');
 
+    expect(await page.evaluate(() => sessionStorage.getItem('testLaunches'))).toBe('1');
     mismatchedShell = true;
     await page.reload({ waitUntil: 'domcontentloaded' });
     await expect(page.locator('#app')).toBeVisible();
@@ -131,9 +131,23 @@ test('offline cold launch runs Squid and reconnects without losing the draft', a
     await expect(banner).toBeHidden();
     await expect(input).toHaveValue('offline draft');
 
-    updatedShell = true;
     const countLaunches = () => page.evaluate(() => Number(sessionStorage.getItem('testLaunches')));
     const launchesBeforeRefresh = await countLaunches();
+    // Install a real background update. A reload could also restore the draft.
+    shellVersion = 1;
+    await page.evaluate(async () => {
+      const workers = navigator.serviceWorker;
+      const registration = await workers.ready;
+      const changed = new Promise(resolve => {
+        workers.addEventListener('controllerchange', () => resolve(), { once: true });
+      });
+      await registration.update();
+      await changed;
+    });
+    await expect(input).toHaveValue('offline draft');
+    expect(await countLaunches()).toBe(launchesBeforeRefresh);
+
+    shellVersion = 2;
     await page.locator('#hamburger-btn').click();
     await page.locator('#hmenu-refresh').click();
     await page.waitForFunction(async () => !!(await navigator.serviceWorker.getRegistration()).installing);

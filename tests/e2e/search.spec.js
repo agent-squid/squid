@@ -27,7 +27,6 @@ async function mockBackend(page) {
 
 test('history search applies edited fields when focus leaves them', async ({ page }) => {
   await mockBackend(page);
-  await page.addInitScript(() => sessionStorage.setItem('squid_skip_sw_reload', '1'));
   const searches = [];
   await page.route('**/search?**', route => {
     searches.push(new URL(route.request().url()));

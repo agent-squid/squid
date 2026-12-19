@@ -1003,7 +1003,6 @@ test('ArrowUp previews prompt text and ArrowDown restores the draft', async ({ p
 for (const dismissal of ['Escape', 'outside click', 'close button']) {
   test(`recalled prompt and the current route survive ${dismissal} and reload`, async ({ page }) => {
     await mockBackend(page);
-    await page.addInitScript(() => sessionStorage.setItem('squid_skip_sw_reload', '1'));
     await page.goto('/');
     await page.evaluate(() => {
       setTopicChip('squid', 'codex');
