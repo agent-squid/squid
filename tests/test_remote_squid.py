@@ -1291,3 +1291,45 @@ def test_remote_loop_scope_pins_settings_across_passes(monkeypatch):
     config["model"] = "original"
     runtime.fingerprint = "second"
     assert not continuations.scope_matches(row, actual)
+
+
+def test_local_peer_imports_survive_refresh_and_check_restored_names(tmp_path, monkeypatch):
+    import asyncio
+    from unittest.mock import AsyncMock
+    from agent import instance_auth, peer_settings as peers, stats_db as db
+
+    credentials = instance_auth.InstanceCredentials(tmp_path / "credentials")
+    monkeypatch.setattr(instance_auth, "instance_credentials", lambda: credentials)
+    local = [{"name": "desk_private"}]
+    monkeypatch.setattr(db, "list_agents", lambda: local)
+    agents = {"writer": "work", "private": "personal", "legacy": None}
+    discover = AsyncMock(return_value=("epoch", agents, {}))
+    monkeypatch.setattr(peers, "discover", discover)
+    body = dict(prefix="desk", host="desk:443", token="sqd_" + "a" * 24 + "_" + "b" * 64)
+    assert asyncio.run(peers.add(dict(body, importProviders=["work"]))) == {"ok": True}
+    assert peers.destinations() == {"desk_writer": "desk:443/writer"}
+    assert peers.outgoing("desk:443")["providers"] == agents
+    assert peers.edit_imports(dict(prefix="desk", providers=None)).status_code == 409
+    assert peers.hosts()[0]["importProviders"] == ["work"]
+    assert peers.edit_imports(dict(prefix="desk", providers="work")).status_code == 400
+    edit = dict(prefix="desk", agent="writer")
+    assert peers.edit_alias(dict(edit, name="review", enabled=True)) == {"ok": True}
+    assert peers.edit_imports(dict(edit, remove=True)) == {"ok": True}
+    assert peers.hosts()[0]["aliases"] == {}
+    assert discover.await_count == 1
+    agents.update(new="work", other="future")
+    assert asyncio.run(peers.add(dict(prefix="desk", refresh=True))) == {"ok": True}
+    assert peers.destinations() == {"desk_new": "desk:443/new"}
+    local.append({"name": "review"})
+    assert peers.edit_imports(dict(edit, remove=False)).status_code == 409
+    assert peers.hosts()[0]["removed"] == ["writer"]
+    local.clear()
+    assert peers.edit_imports(dict(edit, remove=False)) == {"ok": True}
+    assert peers.destinations()["review"] == "desk:443/writer"
+    assert peers.edit_imports(dict(prefix="desk", providers=[])) == {"ok": True}
+    assert peers.destinations() == {}
+    assert peers.edit_imports(dict(prefix="desk", providers=None)) == {"ok": True}
+    assert len(peers.destinations()) == len(agents)
+    peers.remove("desk")
+    assert asyncio.run(peers.add(body)) == {"ok": True}
+    assert "desk_writer" in peers.destinations()

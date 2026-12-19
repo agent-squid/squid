@@ -698,7 +698,7 @@ test('files and settings share mobile top spacing below the nav', async ({ page 
   await page.locator('#hamburger-btn').click();
   await page.locator('#hamburger-menu').getByRole('button', { name: 'Files' }).click();
   await expect(page.locator('#file-modal-box')).toBeVisible();
-  const filesTop = await page.locator('#file-modal-box').evaluate(el => el.getBoundingClientRect().top);
+  const filesTop = await page.locator('#file-modal-header').evaluate(el => el.getBoundingClientRect().top + parseFloat(getComputedStyle(el).paddingTop));
 
   await page.locator('#hamburger-btn').click();
   await page.locator('#hamburger-menu').getByRole('button', { name: 'Settings' }).click();

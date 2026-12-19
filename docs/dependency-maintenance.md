@@ -48,6 +48,20 @@ Failed commands may leave a partially updated environment. Interrupted claims
 become ambiguous on startup and are never automatically replayed; inspect the
 saved outcome and request fresh maintenance if needed.
 
+## Troubleshooting
+
+- If a tool shim reports that no version is set, check that the package manager
+  resolves from the backing repository in the server’s environment. The host
+  inherits the server’s `PATH` and runs the command without a login shell.
+  For mise, check `mise current uv` and `uv --version` before retrying.
+- If **Settings** still shows the old Squid version after a source update,
+  check the installed version in the backing repository with
+  `.venv/bin/python -c 'from importlib.metadata import version; print(version("agentsquid"))'`.
+  The server reads package metadata at startup. After a successful `uv_sync`,
+  restart dev and confirm that `boot_time` changed in `/health`. Check the
+  version in Settings or the authenticated health response. The public health
+  response omits the version.
+
 This adds host routing, not OS write protection. Shared directories remain
 writable by same-user processes, and package-manager lifecycle scripts retain
 their usual host privileges. No private per-turn environments are introduced.

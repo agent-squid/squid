@@ -87,6 +87,18 @@ isolation through normal turn preparation. Git steps inspect the backing repo's
 current state; existing commits on the current branch are included in a push.
 The plan does not freeze the repository or expand the original authorization.
 
+For a requested dependency update, use a host-run
+[`dependency_sync` step](dependency-maintenance.md). The host records the
+command’s result and advances the sequence only on success. Put any requested
+restart in a later step.
+
+A successful installer has no Codex login of its own. When checking whether a
+dedicated Codex session can continue, Squid checks the model turns that led
+to the installer and skips the installer’s result. A missing or mismatched
+login on a required model turn still blocks reuse with `codex_account_changed`.
+That reason can mean Squid could not verify the login even if nobody switched
+accounts.
+
 For ordinary human continuations, the visible input contains the next action
 and current sync/sequence facts. Source message IDs carry the original request
 and sequence results separately from pins. At runner launch Squid reuses source

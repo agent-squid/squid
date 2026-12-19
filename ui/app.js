@@ -17127,12 +17127,19 @@ const configDraft = {
 
 // Settings may have focus on a toolbar button rather than in the editor.
 document.addEventListener('keydown', event => {
-  if (event.defaultPrevented || !(event.ctrlKey || event.metaKey)
-      || event.altKey || event.key.toLowerCase() !== 'f') return;
+  if (event.defaultPrevented || !(event.ctrlKey || event.metaKey) || event.altKey) return;
+  const key = event.key.toLowerCase();
+  if (key !== 'f' && (key !== 's' || event.shiftKey)) return;
   if (!document.getElementById('view-settings')?.classList.contains('active')
       || document.getElementById('configuration-panel').hidden
-      || document.querySelector('.modal.open, dialog.media-viewer[open]') || !_configCmView
-      || !_configCmView.dom.querySelector('.config-find-input')) return;
+      || document.querySelector('.modal.open, dialog.media-viewer[open]')) return;
+  if (key === 's') {
+    event.preventDefault();
+    event.stopPropagation();
+    if (!event.repeat) document.getElementById('config-editor-save').click();
+    return;
+  }
+  if (!_configCmView?.dom.querySelector('.config-find-input')) return;
   event.preventDefault();
   event.stopPropagation();
   _configCmView.dom.classList.add('config-find-open');
@@ -17409,7 +17416,45 @@ async function loadAgents() {
   renderAgentTable(agents);
 }
 
+let editingRemote = null;
+function setRemoteEditor(agent) {
+  const name = document.getElementById('af-name');
+  if (!agent && !editingRemote) return;
+  const draft = editingRemote?.draft ?? { name: name.value, title: name.title };
+  editingRemote = agent ? { agent, draft } : null;
+  document.getElementById('af-remote').hidden = !agent;
+  document.getElementById('af-runtime').disabled = !!agent;
+  document.getElementById('af-destination').textContent = agent?.destination || '';
+  document.getElementById('af-enabled').checked = agent?.enabled !== false;
+  document.getElementById('agent-form-status').textContent = '';
+  name.value = agent ? agent.name : draft.name;
+  name.title = agent ? 'Local alias for ' + agent.destination : draft.title;
+  if (agent) {
+    name.focus();
+    name.select();
+  }
+}
+
+async function updateRemoteAlias(agent, changes) {
+  const status = document.getElementById('agent-form-status');
+  try {
+    const response = await fetch(changes.remove ? '/config/peers/imports' : '/config/peers/aliases', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ prefix: agent.remoteHost, agent: agent.remoteAgent, ...changes }),
+    });
+    if (!response.ok) throw new Error((await response.json()).error || 'Could not update alias.');
+    if (editingRemote?.agent.destination === agent.destination) setRemoteEditor(null);
+    _agentsCache = null;
+    agentFilterQuery = '';
+    await Promise.all([loadAgents(), _acAgents()]);
+  } catch (error) {
+    status.textContent = error.message;
+  }
+}
+
 function renderAgentTable(agents) {
+  if (editingRemote && !agents.some(a => a.destination === editingRemote.agent.destination &&
+      a.remoteHost === editingRemote.agent.remoteHost)) setRemoteEditor(null);
   const listEl = document.getElementById('agents-list');
   if (!agents.length) {
     listEl.innerHTML = '<div class="empty">No agents yet. Add one below.</div>';
@@ -17442,7 +17487,9 @@ function renderAgentTable(agents) {
       <td><span class="agent-name">${escapeHtml(a.name)}</span></td>
       <td class="col-runtime">Remote Squid</td>
       <td class="agent-destination" colspan="3">${a.enabled === false ? 'Disabled · ' : ''}${escapeHtml(a.destination)}</td>
-      <td>${a.remoteHost ? `<button type="button" class="alias-edit" data-name="${escapeHtml(a.name)}">Edit alias</button>` : ''}</td>
+      <td>${a.remoteHost ? `
+        <button type="button" class="edit-btn" data-name="${escapeHtml(a.name)}" title="Edit alias" aria-label="Edit alias">✎</button>
+        <button type="button" class="del-btn" data-name="${escapeHtml(a.name)}" title="Remove locally" aria-label="Remove locally">✕</button>` : ''}</td>
     </tr>`;
     const model = a.model || '';
     const effortConfig = _harnessMetadata[runtime.harness]?.effort || {};
@@ -17503,43 +17550,6 @@ function renderAgentTable(agents) {
     </tr></thead>
     <tbody>${bodyHtml}</tbody>
   </table>`;
-
-  for (const button of listEl.querySelectorAll('.alias-edit')) {
-    button.onclick = () => {
-      const agent = agents.find(a => a.name === button.dataset.name);
-      const editor = document.createElement('form');
-      editor.className = 'alias-editor';
-      editor.innerHTML = `<label>Local alias <input name="alias" required autocapitalize="none" spellcheck="false"></label>
-        <label><input type="checkbox" name="enabled"> Enabled</label>
-        <button>Save</button><button type="button">Cancel</button><span role="status"></span>`;
-      editor.elements.alias.value = agent.name;
-      editor.elements.enabled.checked = agent.enabled;
-      editor.querySelector('[type=button]').onclick = () => editor.remove();
-      editor.onsubmit = async event => {
-        event.preventDefault();
-        const submit = editor.querySelector('button');
-        submit.disabled = true;
-        try {
-          const response = await fetch('/config/peers/aliases', {
-            method: 'POST', headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ prefix: agent.remoteHost, agent: agent.remoteAgent,
-              name: editor.elements.alias.value.trim(), enabled: editor.elements.enabled.checked }),
-          });
-          if (!response.ok) throw new Error((await response.json()).error || 'Could not save alias.');
-          _agentsCache = null;
-          agentFilterQuery = '';
-          await Promise.all([loadAgents(), _acAgents()]);
-        } catch (error) {
-          editor.querySelector('[role=status]').textContent = error.message;
-          submit.disabled = false;
-        }
-      };
-      listEl.querySelector('.alias-editor')?.remove();
-      listEl.querySelector('table').before(editor);
-      editor.elements.alias.select();
-      editor.scrollIntoView({ block: 'nearest' });
-    };
-  }
 
   const filterInput = document.getElementById('agent-filter');
   filterInput.addEventListener('input', () => {
@@ -17608,6 +17618,10 @@ function renderAgentTable(agents) {
 
   listEl.querySelectorAll('.edit-btn').forEach(btn => {
     btn.addEventListener('click', () => {
+      if (btn.closest('.remote-agent')) {
+        return setRemoteEditor(agents.find(a => a.name === btn.dataset.name));
+      }
+      setRemoteEditor(null);
       document.getElementById('af-name').value    = btn.dataset.name;
       document.getElementById('af-harness').value = btn.dataset.harness;
       const provider = setProviderOptions(btn.dataset.harness, btn.dataset.provider || null);
@@ -17625,6 +17639,15 @@ function renderAgentTable(agents) {
 
   listEl.querySelectorAll('.del-btn').forEach(btn => {
     btn.addEventListener('click', async () => {
+      if (btn.closest('.remote-agent')) {
+        const agent = agents.find(a => a.name === btn.dataset.name);
+        if (await confirmRestartWithRunningPrompts([], {
+          header: 'Agents', title: 'Remove @' + agent.name + ' locally?',
+          copy: 'The remote agent and history stay intact. Restore it under Remotes → Agent imports.',
+          confirmLabel: 'Remove locally',
+        })) await updateRemoteAlias(agent, { remove: true });
+        return;
+      }
       await fetch(`/config/agents/${btn.dataset.name}`, { method: 'DELETE' });
       _agentsCache = null;
       loadAgents();
@@ -17652,8 +17675,15 @@ function initAliases() {
   });
   document.getElementById('config-editor-save').addEventListener('click', saveConfigYaml);
 
+  document.getElementById('af-cancel').onclick = () => setRemoteEditor(null);
   document.getElementById('agent-form').addEventListener('submit', async (e) => {
     e.preventDefault();
+    if (editingRemote) {
+      return updateRemoteAlias(editingRemote.agent, {
+        name: document.getElementById('af-name').value.trim(),
+        enabled: document.getElementById('af-enabled').checked,
+      });
+    }
     const body = {
       name:      document.getElementById('af-name').value.trim(),
       ...selectedRuntime(),
@@ -18006,6 +18036,40 @@ function setupPeerSettings() {
         });
       };
       row.append(prefixEditor);
+      const imports = document.createElement('details');
+      imports.className = 'peer-prefix peer-imports';
+      imports.innerHTML = `<summary>Agent imports</summary>
+        <p>Choose which remote providers supply agents now and on future refreshes. Quota settings are separate.</p>`;
+      const all = document.createElement('input');
+      all.type = 'checkbox';
+      all.checked = item.importProviders == null;
+      const allLabel = document.createElement('label');
+      allLabel.append(all, 'All providers, including new ones');
+      imports.append(allLabel);
+      const choices = new Map();
+      const providers = new Set([...item.agents.map(a => item.providers?.[a] ?? null), ...(item.importProviders || [])]);
+      for (const provider of providers) {
+        const label = document.createElement('label');
+        const check = document.createElement('input');
+        check.type = 'checkbox';
+        check.checked = all.checked || item.importProviders.includes(provider);
+        check.onchange = () => { all.checked = false; };
+        choices.set(provider, check);
+        label.append(check, provider || 'Provider unavailable');
+        imports.append(label);
+      }
+      all.onchange = () => { for (const check of choices.values()) check.checked = all.checked; };
+      const updateImports = async changes => {
+        await request('/imports', { prefix: item.prefix, ...changes });
+        await load(true);
+      };
+      imports.append(button('Apply providers', () => updateImports({
+        providers: all.checked ? null : [...choices].filter(([, check]) => check.checked).map(([id]) => id),
+      })));
+      for (const agent of item.removed || []) {
+        imports.append(button('Restore ' + agent, () => updateImports({ agent, remove: false })));
+      }
+      row.append(imports);
       const groups = new Map();
       for (const agent of item.agents) {
         const provider = item.providers?.[agent];
@@ -18030,6 +18094,10 @@ function setupPeerSettings() {
         else if (used != null) detail.append(' · ' + used + '% used at discovery');
         const aliases = document.createElement('span');
         aliases.textContent = agents.map(agent => {
+          if (item.removed?.includes(agent)) return agent + ' (removed locally)';
+          if (item.importProviders && !item.importProviders.includes(item.providers?.[agent] ?? null)) {
+            return agent + ' (provider excluded)';
+          }
           const alias = item.aliases?.[agent];
           return '@' + (alias?.name || item.prefix + '_' + agent) + (alias?.enabled === false ? ' (disabled)' : '');
         }).join(', ');
@@ -18133,7 +18201,11 @@ function setupPeerSettings() {
   hostForm.onsubmit = event => {
     event.preventDefault();
     run(async () => {
-      await request('/hosts', Object.fromEntries(new FormData(hostForm)));
+      const data = Object.fromEntries(new FormData(hostForm));
+      const providers = data.importProviders.split(',').map(id => id.trim()).filter(Boolean);
+      if (providers.length) data.importProviders = providers;
+      else delete data.importProviders;
+      await request('/hosts', data);
       hostForm.reset();
       await load(true);
     });
@@ -21196,7 +21268,7 @@ function renderPinPanel() {
       </div>`;
     });
   } else {
-    html += '<div style="padding:0.5rem 0.8rem;color:#484858;font-size:0.78em">No pins yet.<br>Click <svg width="10" height="11" viewBox="0 0 32 32" fill="currentColor" aria-hidden="true" style="vertical-align:-0.1em"><path d="M25 21v1H8v-1l2-2L11 4L9 2V1h15v1l-2 2l1 15l2 2zM16 31h1l1-8h-3l1 8z"/></svg> on any response to add it.</div>';
+    html += '<div style="padding:0.5rem 0.8rem;color:#484858;font-size:var(--text-md)">No pins yet.<br>Click <svg width="10" height="11" viewBox="0 0 32 32" fill="currentColor" aria-hidden="true" style="vertical-align:-0.1em"><path d="M25 21v1H8v-1l2-2L11 4L9 2V1h15v1l-2 2l1 15l2 2zM16 31h1l1-8h-3l1 8z"/></svg> on any response to add it.</div>';
   }
 
   const attachedFiles = getCartFiles();
@@ -22705,7 +22777,7 @@ function openFileViewer(initialPath, initialLine, initialEndLine, inlineContaine
   closeBtn.title = 'Close';
   closeBtn.setAttribute('aria-label', 'Close');
   closeBtn.innerHTML = FV_ICON_CLOSE;
-  actions.append(folderStar, sortBtn, sortMenu, newFolderBtn, newFileBtn, uploadBtn, previewBtn, historyBtn, editBtn, renameBtn, deleteBtn, cancelBtn, saveBtn, copyBtn, closeBtn);
+  actions.append(folderStar, sortBtn, sortMenu, newFolderBtn, newFileBtn, uploadBtn, previewBtn, historyBtn, editBtn, saveBtn, renameBtn, cancelBtn, deleteBtn, copyBtn, closeBtn);
 
   // edit toolbar (shown only in edit mode, directly below the file viewer header)
   const editToolbar = document.createElement('div');
@@ -23593,15 +23665,48 @@ function openFileViewer(initialPath, initialLine, initialEndLine, inlineContaine
           : Math.max(dp[i + 1][j], dp[i][j + 1]);
       }
     }
+    const context = 3;
+    function appendContext(parent, start, end) {
+      for (let k = start; k < end; k++) {
+        const line = document.createElement('div');
+        line.className = 'diff-line';
+        line.textContent = '  ' + beforeLines[k];
+        parent.appendChild(line);
+      }
+    }
     let i = 0;
     let j = 0;
     while (i < m || j < n) {
-      const el = document.createElement('div');
       if (i < m && j < n && beforeLines[i] === afterLines[j]) {
-        el.className = 'diff-line';
-        el.textContent = '  ' + beforeLines[i++];
-        j++;
-      } else if (j < n && (i === m || dp[i][j + 1] >= dp[i + 1]?.[j])) {
+        const start = i;
+        const hasPreviousChange = i > 0 || j > 0;
+        while (i < m && j < n && beforeLines[i] === afterLines[j]) {
+          i++;
+          j++;
+        }
+        const gapStart = hasPreviousChange ? start + context : start;
+        const gapEnd = i < m || j < n ? i - context : i;
+        if (gapStart >= gapEnd) {
+          appendContext(container, start, i);
+          continue;
+        }
+        appendContext(container, start, gapStart);
+        const gap = document.createElement('details');
+        gap.className = 'diff-header';
+        const summary = document.createElement('summary');
+        summary.className = 'diff-line diff-file diff-header-summary';
+        const count = gapEnd - gapStart;
+        summary.textContent = count + (count === 1 ? ' unchanged line' : ' unchanged lines');
+        gap.appendChild(summary);
+        gap.addEventListener('toggle', () => {
+          if (gap.open && gap.childElementCount === 1) appendContext(gap, gapStart, gapEnd);
+        });
+        container.appendChild(gap);
+        appendContext(container, gapEnd, i);
+        continue;
+      }
+      const el = document.createElement('div');
+      if (j < n && (i === m || dp[i][j + 1] >= dp[i + 1]?.[j])) {
         el.className = 'diff-line diff-add';
         el.textContent = '+ ' + afterLines[j++];
       } else {
@@ -23662,9 +23767,9 @@ function openFileViewer(initialPath, initialLine, initialEndLine, inlineContaine
         diffWrap.hidden = true;
         const diffScroll = document.createElement('div');
         diffScroll.className = 'diff-scroll';
-        renderTextDiff(diffScroll, item.before, item.after);
         diffWrap.appendChild(diffScroll);
         diffBtn.addEventListener('click', () => {
+          if (!diffScroll.firstChild) renderTextDiff(diffScroll, item.before, item.after);
           diffWrap.hidden = !diffWrap.hidden;
           diffBtn.textContent = diffWrap.hidden ? 'Show diff' : 'Hide diff';
         });

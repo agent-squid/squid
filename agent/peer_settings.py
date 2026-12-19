@@ -25,7 +25,7 @@ def store(*, write=False):
     with instance_auth.instance_credentials()._connect() as conn:
         conn.row_factory = sqlite3.Row
         # CLI callers and isolated tests may open the store before server startup.
-        if not conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='peer_aliases'").fetchone():
+        if not conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='peer_imports'").fetchone():
             _create_tables(conn)
         if write and not conn.in_transaction:
             conn.execute("BEGIN IMMEDIATE")
@@ -44,6 +44,8 @@ def _create_tables(conn):
         mappings TEXT NOT NULL, checked TEXT NOT NULL)""")
     conn.execute("""CREATE TABLE IF NOT EXISTS peer_aliases (
         prefix TEXT PRIMARY KEY, stem TEXT NOT NULL, overrides TEXT NOT NULL)""")
+    conn.execute("""CREATE TABLE IF NOT EXISTS peer_imports (
+        prefix TEXT PRIMARY KEY, providers TEXT NOT NULL, removed TEXT NOT NULL)""")
     if conn.execute("SELECT 1 FROM peer_hosts WHERE prefix NOT IN (SELECT prefix FROM peer_profiles)").fetchone():
         conn.execute("""INSERT OR IGNORE INTO peer_profiles
                         SELECT prefix,epoch,'{}','{}','' FROM peer_hosts""")
@@ -218,15 +220,29 @@ def _alias(agent, stem, overrides):
     return {"name": override.get("name", stem + agent), "enabled": override.get("enabled", True)}
 
 
-def _hosts(conn):
+def _selection(conn, prefix):
+    row = conn.execute("SELECT providers,removed FROM peer_imports WHERE prefix=?", (prefix,)).fetchone()
+    return (json.loads(row["providers"]), json.loads(row["removed"])) if row else (None, [])
+
+
+def _included(agents, providers, removed):
+    excluded = set(removed)
+    allowed = None if providers is None else set(providers)
+    return [agent for agent, provider in agents.items()
+            if agent not in excluded and (allowed is None or provider in allowed)]
+
+
+def _hosts(conn, *, reporting=False):
     rows = conn.execute("SELECT host,prefix,agents,stem,overrides FROM peer_hosts "
                         "LEFT JOIN peer_aliases USING(prefix) ORDER BY prefix")
     for row in rows:
         stem = row["stem"] or row["prefix"] + "_"
         overrides = json.loads(row["overrides"] or "{}")
-        agents = list(json.loads(row["agents"]))
+        catalog = json.loads(row["agents"])
+        providers, removed = _selection(conn, row["prefix"])
+        agents = list(catalog) if reporting else _included(catalog, providers, removed)
         aliases = {agent: _alias(agent, stem, overrides) for agent in agents}
-        yield dict(host=row["host"], prefix=row["prefix"], agents=agents,
+        yield dict(host=row["host"], prefix=row["prefix"], agents=list(catalog), importProviders=providers, removed=removed,
                    aliasPrefix=stem, aliases=aliases)
 
 
@@ -239,7 +255,7 @@ def reporting_aliases():
     """Use one snapshot of the manual discovery cache for each statistics query."""
     labels = {}
     with store() as conn:
-        for host in _hosts(conn):
+        for host in _hosts(conn, reporting=True):
             row = conn.execute("SELECT epoch,profiles FROM peer_profiles WHERE prefix=?",
                                (host["prefix"],)).fetchone()
             if row:
@@ -265,12 +281,52 @@ def _conflict(conn, prefix, agents, stem, overrides, names):
     for other in _hosts(conn):
         if other["prefix"] != prefix:
             names.update(alias["name"] for alias in other["aliases"].values())
-    for agent in agents:
+    for agent in _included(agents, *_selection(conn, prefix)):
         name = _alias(agent, stem, overrides)["name"]
         if name in names:
             return JSONResponse({"error": f"Agent @{name} already exists. Choose another alias or prefix."}, 409)
         names.add(name)
     return None
+
+
+def _valid_providers(value):
+    return value is None or (isinstance(value, list) and all(
+        provider is None or isinstance(provider, str) for provider in value))
+
+
+@router.post("/imports")
+def edit_imports(body: dict):
+    prefix = body.get("prefix")
+    if not isinstance(prefix, str) or not _valid_providers(body.get("providers")):
+        return JSONResponse({"error": "Invalid provider selection."}, 400)
+    names = _reserved_names()
+    with store(write=True) as conn:
+        row = conn.execute("SELECT agents,stem,overrides FROM peer_hosts LEFT JOIN peer_aliases USING(prefix) "
+                           "WHERE prefix=?", (prefix,)).fetchone()
+        if not row:
+            return JSONResponse({"error": "Host no longer connected."}, 409)
+        agents = json.loads(row["agents"])
+        providers, removed = _selection(conn, prefix)
+        if "providers" in body:
+            providers = body["providers"]
+        elif isinstance(body.get("agent"), str) and isinstance(body.get("remove"), bool):
+            agent = body["agent"]
+            if body["remove"]:
+                if agent not in agents:
+                    return JSONResponse({"error": "Agent no longer available."}, 409)
+                if agent not in removed:
+                    removed.append(agent)
+            elif agent in removed:
+                removed.remove(agent)
+        else:
+            return JSONResponse({"error": "Invalid import settings."}, 400)
+        conn.execute("INSERT OR REPLACE INTO peer_imports VALUES (?,?,?)",
+                     (prefix, json.dumps(providers), json.dumps(removed)))
+        if error := _conflict(conn, prefix, agents, row["stem"] or prefix + "_",
+                              json.loads(row["overrides"] or "{}"), names):
+            conn.rollback()
+            return error
+    return {"ok": True}
 
 
 @router.post("/aliases")
@@ -401,6 +457,7 @@ def remove(prefix: str):
     with store() as conn:
         conn.execute("DELETE FROM peer_hosts WHERE prefix=?", (prefix,))
         conn.execute("DELETE FROM peer_aliases WHERE prefix=?", (prefix,))
+        conn.execute("DELETE FROM peer_imports WHERE prefix=?", (prefix,))
         # Retain only the identity pin so a replacement cannot inherit topic permissions.
         conn.execute("UPDATE peer_profiles SET profiles='{}', mappings='{}', checked='' WHERE prefix=?", (prefix,))
     return {"ok": True}
@@ -442,6 +499,9 @@ async def add(body: dict):
     with store() as conn:
         saved = conn.execute("SELECT peer_hosts.*, profiles FROM peer_hosts "
                              "JOIN peer_profiles USING(prefix,epoch) WHERE prefix=?", (prefix,)).fetchone()
+    providers = body.get("importProviders")
+    if not _valid_providers(providers):
+        return JSONResponse({"error": "Invalid provider selection."}, 400)
     requested_stem = body.get("aliasPrefix") or prefix.replace("-", "_") + "_"
     if not isinstance(requested_stem, str) or not ALIAS_PREFIX.fullmatch(requested_stem):
         return JSONResponse({"error": "Use letters, digits or underscores for the alias prefix."}, 400)
@@ -468,7 +528,10 @@ async def add(body: dict):
             alias_row = conn.execute("SELECT stem,overrides FROM peer_aliases WHERE prefix=?", (prefix,)).fetchone()
             stem = (alias_row["stem"] if alias_row else prefix + "_") if saved else requested_stem
             overrides = json.loads(alias_row["overrides"]) if alias_row else {}
+            if not saved and providers is not None:
+                conn.execute("INSERT INTO peer_imports VALUES (?,?,?)", (prefix, json.dumps(providers), "[]"))
             if error := _conflict(conn, prefix, agents, stem, overrides, names):
+                conn.rollback()
                 return error
             mappings = {}
             if saved:

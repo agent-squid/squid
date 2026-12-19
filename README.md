@@ -143,6 +143,17 @@ While an agent is running, Squid shows progress in a thought bubble instead of l
 
 After completion, the response carries usage metadata. Instead of guessing what a turn cost, you can inspect tokens, cache reads/writes, reasoning tokens where available, duration, cost, and quota deltas. The analytics view rolls this up by time, topic, and agent so you can see which lanes are expensive and which models are doing the most work.
 
+### Manage agents on mobile
+
+Open **Agents** and swipe horizontally inside the table to see each local
+agent’s runtime, model, home mode and working directory (**CWD**). Names stay
+pinned on the left and actions stay on the right. Column headers stay visible
+as you scroll down the table.
+
+Switch to **Harnesses** or **Providers** to browse the available options.
+Each list scrolls below the tabs. Use **[Remotes](#direct-remote-squid-agents)**
+to connect another Squid host.
+
 ### Use two Codex subscriptions
 
 Add a second Codex provider to the existing `providers:` section of
@@ -398,7 +409,9 @@ desktop turns in conversations shared with that key.
    leaves the key active until you revoke it.
 3. In the same settings on the connecting Squid, enter a short host name
    like `desk`, the address (for example `desktop.example.ts.net`, default
-   port 443), and the key. Select **Add host**. The client stores the key
+   port 443), and the key. Leave **Providers** blank to import all agents,
+   or enter comma-separated remote provider IDs such as `work, personal`.
+   Select **Add host**. The client stores the key
    in its private instance credential database and discovers the remote
    agents. Leave **Alias prefix** blank for `desk_`, or enter a literal
    prefix like `r` for `@rcodex` or `r_` for `@r_codex`. No restart is required.
@@ -407,9 +420,23 @@ desktop turns in conversations shared with that key.
    turns are separate. Use **Refresh** to update the list after agents
    change. Agent definitions and provider logins stay on the remote host.
 
-The **Agents** tab lists local and discovered agents together. Choose
-**Edit alias** to rename a remote agent locally or turn off **Enabled** to
-remove it from mentions. Disabled agents remain in the list. In **Remotes**,
+Under **Remotes → Agent imports**, choose providers and select **Apply providers**.
+This updates the local list immediately and applies to future refreshes.
+Select **All providers, including new ones** to follow every provider.
+Discovery still fetches the full catalog. Import choices do not restrict the
+remote API key or change quota mappings.
+
+The **Agents** tab lists local and imported agents together. Choose
+**✎** to edit a remote alias in the form at the bottom. Only the alias and
+**Enabled** are editable. Turn off **Enabled** and save to
+remove it from mentions. Disabled agents remain in the list.
+
+Choose **✕** and confirm **Remove locally** to remove an agent from both the table
+and mentions. This preserves the remote definition and past messages.
+Refresh skips that remote agent name until you select **Restore** under
+**Remotes → Agent imports**. Its provider must also be selected.
+
+In **Remotes**,
 expand **Alias prefix** on a connected host to change its default prefix.
 Refresh keeps local overrides. Changing aliases leaves provider rules and
 remote definitions intact. Update saved mentions that use the old names.

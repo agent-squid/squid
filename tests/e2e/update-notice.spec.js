@@ -173,7 +173,9 @@ test('manual update check is icon-only on mobile', async ({ page }) => {
 
   const box = await button.boundingBox();
   const reloadBox = await page.locator('#config-editor-reload').boundingBox();
-  expect(Math.round(box.width)).toBe(24);
+  expect(box.height).toBeGreaterThanOrEqual(30);
+  expect(box.width).toBe(box.height);
+  expect((await page.locator('#config-editor-save').boundingBox()).height).toBe(box.height);
   expect(Math.round(box.height)).toBe(Math.round(reloadBox.height));
 });
 

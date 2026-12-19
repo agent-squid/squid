@@ -41,6 +41,9 @@ Repository = "https://github.com/agent-squid/squid"
 [project.scripts]
 agentsquid = "agent.cli:main"
 
+[tool.hatch.build.targets.sdist]
+exclude = ["/test-results/", "/work/"]
+
 [tool.hatch.build.targets.wheel]
 packages = ["agent"]
 

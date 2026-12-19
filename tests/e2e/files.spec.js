@@ -1057,8 +1057,8 @@ test('file editor keeps controls at top, highlights generic suffix files, discar
         id: 7,
         file_path: '/tmp/work/config.yaml.example',
         edited_at: '2026-07-12T10:00:00Z',
-        before: 'server:\n  port: 8000\n',
-        after: 'server:\n  port: 9000\n',
+        before: '# hidden\n# first\n# second\nserver:\n  port: 8000\n',
+        after: '# hidden\n# first\n# second\nserver:\n  port: 9000\n',
       }],
     },
   }));
@@ -1223,6 +1223,14 @@ test('file editor keeps controls at top, highlights generic suffix files, discar
   await page.getByRole('button', { name: 'Show diff' }).click();
   await expect(page.locator('.fv-history-diff')).toContainText('-   port: 8000');
   await expect(page.locator('.fv-history-diff')).toContainText('+   port: 9000');
+  const gap = page.locator('.fv-history-diff summary');
+  await expect(gap).toHaveText('1 unchanged line');
+  const hiddenLine = page.locator('.fv-history-diff').getByText('# hidden', { exact: true });
+  await expect(hiddenLine).toBeHidden();
+  await gap.click();
+  await expect(hiddenLine).toBeVisible();
+  await gap.click();
+  await expect(hiddenLine).toBeHidden();
   await expect(page.getByRole('button', { name: 'Revert to this' })).toBeVisible();
 
   await page.evaluate(() => {

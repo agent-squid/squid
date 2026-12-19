@@ -29,7 +29,7 @@
   <link rel="stylesheet" href="/vendor/atom-one-dark.min.css" />
   <link rel="stylesheet" href="/vendor/xterm.css" />
   <link rel="stylesheet" href="/vendor/katex.min.css" />
-  <link rel="stylesheet" href="style.css?v=20261219-508" />
+  <link rel="stylesheet" href="style.css?v=20261219-526" />
   <script src="/vendor/highlight.min.js"></script>
   <script src="/vendor/katex.min.js"></script>
   <script src="/vendor/marked.min.js"></script>
@@ -345,7 +345,7 @@
           <div class="help-row"><code>/remote</code><span>show QR code for mobile / tablet access</span></div>
           <div class="help-row"><code>/login [claude|codex|cursor|opencode|agy]</code><span>open in-app CLI login panel — defaults to chipped agent</span></div>
           <div class="help-row"><code>/s, /search keywords…</code><span>search history — see Search how-to below for scope syntax</span></div>
-          <div class="help-row" style="color:#555;font-size:0.85em">Commands also work without <kbd>/</kbd> as exact bare words except /s.</div>
+          <div class="help-row" style="color:#555;font-size:var(--text-body)">Commands also work without <kbd>/</kbd> as exact bare words except /s.</div>
         </div>
         <div class="help-section">
           <div class="help-title">Search how-to (filter works same without keywords)</div>
@@ -888,23 +888,31 @@
       <div id="settings-agents" role="tabpanel" aria-labelledby="agents-tab">
         <div id="agents-list"></div>
         <form id="agent-form">
+          <div id="af-remote" hidden>
+            <label for="af-name">Local alias</label>
+            <span id="af-destination"></span>
+            <label><input type="checkbox" id="af-enabled"> Enabled</label>
+            <button type="button" id="af-cancel">Cancel</button>
+          </div>
           <div class="agent-form-row">
             <input id="af-name"    type="text" placeholder="name" spellcheck="false" required title="Agent name. Mention it as @name in chat to send a prompt to this agent. Saving an existing name updates that agent." />
-            <select id="af-harness" title="Harness: the agent CLI that runs the turn (for example Claude Code, Codex or OpenCode)."></select>
-            <select id="af-provider" title="Provider: the account or API used for billing and credentials. Only providers the selected harness supports are listed."></select>
-            <span class="agent-model-effort">
-            <input id="af-model"   type="text" placeholder="e.g. claude-haiku-4-5, claude-sonnet-4-6, claude-opus-4-7" spellcheck="false" title="Model ID passed to the harness. Leave blank to use the harness or provider default." />
-            <select id="af-model-picker" class="model-picker" title="Pick a known model" aria-label="Pick a known model" hidden></select>
-            <select id="af-effort" aria-label="Reasoning effort" title="Reasoning effort: how much the model thinks before answering. Default uses the model’s own setting. Only shown options are supported by the model."><option value="">Default</option></select>
-            </span>
-            <span class="home-mode-field" title="Sandboxed HOME: User Home (default, full environment inheritance) or Blank Home (isolated plugins/skills/settings/history; credential still symlinked from your real HOME).">
-              <span class="material-symbols-outlined home-mode-icon" aria-hidden="true">location_home</span>
-              <select id="af-home-mode" class="home-mode-select" aria-label="Sandboxed HOME">
-                <option value="user_home">User Home</option>
-                <option value="blank_home">Blank Home</option>
-              </select>
-            </span>
-            <input id="af-cwd" type="text" placeholder="/tmp/<user>/squid/…" spellcheck="false" aria-label="Working directory" title="Working directory where the agent runs. Leave blank to use Squid’s default directory; topic or task settings may override it." />
+            <fieldset id="af-runtime">
+              <select id="af-harness" title="Harness: the agent CLI that runs the turn (for example Claude Code, Codex or OpenCode)."></select>
+              <select id="af-provider" title="Provider: the account or API used for billing and credentials. Only providers the selected harness supports are listed."></select>
+              <span class="agent-model-effort">
+              <input id="af-model"   type="text" placeholder="e.g. claude-haiku-4-5, claude-sonnet-4-6, claude-opus-4-7" spellcheck="false" title="Model ID passed to the harness. Leave blank to use the harness or provider default." />
+              <select id="af-model-picker" class="model-picker" title="Pick a known model" aria-label="Pick a known model" hidden></select>
+              <select id="af-effort" aria-label="Reasoning effort" title="Reasoning effort: how much the model thinks before answering. Default uses the model’s own setting. Only shown options are supported by the model."><option value="">Default</option></select>
+              </span>
+              <span class="home-mode-field" title="Sandboxed HOME: User Home (default, full environment inheritance) or Blank Home (isolated plugins/skills/settings/history; credential still symlinked from your real HOME).">
+                <span class="material-symbols-outlined home-mode-icon" aria-hidden="true">location_home</span>
+                <select id="af-home-mode" class="home-mode-select" aria-label="Sandboxed HOME">
+                  <option value="user_home">User Home</option>
+                  <option value="blank_home">Blank Home</option>
+                </select>
+              </span>
+              <input id="af-cwd" type="text" placeholder="/tmp/<user>/squid/…" spellcheck="false" aria-label="Working directory" title="Working directory where the agent runs. Leave blank to use Squid’s default directory; topic or task settings may override it." />
+            </fieldset>
             <button type="submit" class="agent-save-btn" aria-label="Save agent" title="Save agent">
               <span class="agent-save-label">Save</span>
               <svg class="agent-save-icon" viewBox="0 0 24 24" aria-hidden="true">
@@ -955,6 +963,7 @@
             <label>Alias prefix<input name="aliasPrefix" placeholder="desk_" maxlength="41" autocapitalize="none"></label>
             <label>Host address<input name="host" placeholder="desk.example:443" required autocapitalize="none"></label>
             <label>Remote API key<input name="token" placeholder="Paste key from host" type="password" autocomplete="off" required></label>
+            <label>Providers (optional)<input name="importProviders" placeholder="All, or work, personal" autocapitalize="none" spellcheck="false"></label>
             <button>Add host</button>
           </form>
           <div id="peer-list"></div>
@@ -1041,6 +1050,6 @@
   <div id="app-tooltip"></div>
   <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.4/dist/chart.umd.min.js"></script>
   <script src="flow-lang.js?v=20261212-387"></script>
-  <script src="app.js?v=20261219-508"></script>
+  <script src="app.js?v=20261219-526"></script>
 </body>
 </html>

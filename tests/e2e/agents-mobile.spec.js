@@ -34,8 +34,42 @@ async function navigateToAgentsMobile(page) {
   await expect(page.locator('#view-agents')).toHaveClass(/active/);
 }
 
+async function expectAgentFormAtBottom(page) {
+  const view = await page.locator('#view-agents').boundingBox();
+  const form = await page.locator('#agent-form').boundingBox();
+  const list = await page.locator('#agents-list').boundingBox();
+  expect(view.y + view.height - form.y - form.height).toBeLessThan(32);
+  expect(form.y - list.y - list.height).toBeLessThan(10);
+  await expect(page.locator('#agent-form')).toBeInViewport({ ratio: 1 });
+}
+
 test.describe('agents view — mobile', () => {
   test.use({ viewport: { width: 390, height: 844 } }); // iPhone 14 size
+
+  test('mobile headers align with Files and Community has a small inset', async ({ page }) => {
+    await mockApp(page);
+    await page.goto('/');
+    await page.locator('#hamburger-btn').click();
+    await page.locator('#hamburger-menu').getByRole('button', { name: 'Files' }).click();
+    await expect(page.locator('#file-modal-box')).toBeVisible();
+    const files = await page.locator('#file-modal-box').boundingBox();
+    const contentTop = selector => page.locator(selector).evaluate(el =>
+      el.getBoundingClientRect().top + parseFloat(getComputedStyle(el).paddingTop));
+    const filesTop = await contentTop('#view-files #file-modal-header');
+    for (const [name, selector, inset = 0] of [
+      ['Agents', '#agents-tabs'], ['Topics', '#topics-header'], ['Stats', '#stats-presets'],
+      ['Community', '#view-community iframe', 2], ['Settings', '#config-editor-header'],
+      ['Squid Flow', '#view-flow > h4:first-child'],
+    ]) {
+      await page.locator('#hamburger-btn').click();
+      await page.locator('#hamburger-menu').getByRole('button', { name, exact: true }).click();
+      const header = page.locator(selector);
+      await expect(header).toBeVisible();
+      expect(Math.abs((await header.boundingBox()).y - files.y - inset), name).toBeLessThan(1);
+      if (name === 'Topics') expect(await contentTop('#topics-header-top')).toBeCloseTo(filesTop, 1);
+      if (name === 'Squid Flow') expect(await contentTop(selector)).toBeCloseTo(filesTop, 1);
+    }
+  });
 
   test('agent form fields layout in 2 rows', async ({ page }) => {
     await mockApp(page);
@@ -43,6 +77,7 @@ test.describe('agents view — mobile', () => {
     await navigateToAgentsMobile(page);
     await page.waitForSelector('#agents-list table');
 
+    await expectAgentFormAtBottom(page);
     const layout = await page.evaluate(() => {
       const row = document.querySelector('.agent-form-row');
       if (!row) return null;
@@ -332,7 +367,8 @@ test('remote settings show a generated key once and list discovered aliases', as
   await page.route('**/config/peers', r => r.fulfill({ json: { keys: [{ id: "abc", name: "Office" }], hosts } }));
   await page.route('**/config/peers/keys', r => r.fulfill({ json: { token: 'one-time-value' } }));
   await page.route('**/config/peers/hosts', r => {
-    const { host, prefix } = r.request().postDataJSON();
+    const { host, prefix, importProviders } = r.request().postDataJSON();
+    expect(importProviders).toEqual(['remote', 'work']);
     hosts = [{ host, prefix, agents: ['codex', 'review'], providers: { codex: 'remote', review: 'remote' },
       accounts: { codex: { gauge: 'codex', choices: ['personal'] },
         review: { gauge: 'codex', choices: ['personal'], local: 'personal' } } }];
@@ -365,6 +401,7 @@ test('remote settings show a generated key once and list discovered aliases', as
   await expect(panel.getByLabel('Alias prefix')).toHaveAttribute('placeholder', 'desk_');
   await outgoing.getByLabel('Host address').fill('kande-azure-2.kangaroo-betelgeuse.ts.net:443');
   await panel.getByLabel('Remote API key').fill('test-token');
+  await panel.getByLabel('Providers (optional)').fill('remote, work');
   await panel.getByText('Add host').click();
   await expect(outgoing.locator('#peer-list')).toContainText('@desk_codex, @desk_review');
   for (const width of [900, 375]) {
@@ -389,7 +426,7 @@ test('remote settings show a generated key once and list discovered aliases', as
       [agent, { name: aliasPrefix + agent, enabled: true }]));
     return r.fulfill({ json: { ok: true } });
   });
-  await outgoing.locator('summary').click();
+  await outgoing.locator('summary').filter({ hasText: 'Alias prefix' }).click();
   await outgoing.getByLabel('New prefix').fill('r');
   await outgoing.getByText('Save prefix').click();
   await expect(outgoing.locator('#peer-list')).toContainText('@rcodex, @rreview');
@@ -401,6 +438,7 @@ test('desktop agent form keeps Save on the same row and explains fields', async 
   await page.goto('/');
   await page.locator('.nav-tab[data-view="agents"]').click();
   await page.waitForSelector('#agents-list table');
+  await expectAgentFormAtBottom(page);
   const centers = await page.evaluate(() => ['#af-name', '#af-cwd', '.agent-form-row button[type=submit]']
     .map(selector => { const r = document.querySelector(selector).getBoundingClientRect(); return Math.round(r.top + r.height / 2); }));
   expect(Math.max(...centers) - Math.min(...centers)).toBeLessThanOrEqual(2);
@@ -490,10 +528,21 @@ test('Agents edits a remote alias locally and keeps disabled agents visible', as
   });
   await page.goto('/');
   await page.evaluate(() => switchView('agents'));
-  await page.getByRole('button', { name: 'Edit alias' }).click();
+  const edit = page.getByRole('button', { name: 'Edit alias' });
+  await expect(edit).toHaveText('✎');
+  await page.locator('#af-name').fill('draft');
+  await edit.click();
+  await expect(page.locator('#af-name')).toHaveValue('rcodex');
+  for (const id of ['harness', 'provider', 'model', 'model-picker', 'effort', 'home-mode', 'cwd']) {
+    await expect(page.locator('#af-' + id)).toBeDisabled();
+  }
+  await page.locator('#af-cancel').click();
+  await expect(page.locator('#af-name')).toHaveValue('draft');
+  await expect(page.locator('#af-cwd')).toBeEnabled();
+  await edit.click();
   await page.getByLabel('Local alias').fill('review');
-  await page.locator('.alias-editor input[type=checkbox]').uncheck();
-  await page.locator('.alias-editor').getByText('Save').click();
+  await page.locator('#af-enabled').uncheck();
+  await page.locator('#agent-form button[type=submit]').click();
   await expect(page.locator('#agents-list tr').filter({ hasText: 'review' })).toContainText('Disabled');
 });
 
@@ -559,4 +608,46 @@ test('shared composer shows both ends, updates status and clears private routes'
   await expect(line).toBeHidden();
   await page.evaluate(() => clearTopicChip());
   await expect(line).toBeHidden();
+});
+
+test('remove locally, restore and choose remote providers on mobile', async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 844 });
+  await mockApp(page);
+  const host = { prefix: 'desk', host: 'desk:443', agents: ['a', 'b'],
+    providers: { a: 'work', b: 'personal' }, removed: [], importProviders: null };
+  await page.route('**/config/peers', r => r.fulfill({ json: { keys: [], hosts: [host] } }));
+  await page.route('**/config/agents', r => r.fulfill({ json: host.agents
+    .filter(a => !host.removed.includes(a) && (!host.importProviders || host.importProviders.includes(host.providers[a])))
+    .map(a => ({ name: 'desk_' + a, destination: 'desk:443/' + a, remoteAgent: a,
+      remoteHost: 'desk', enabled: true, harness: 'squid', backend: 'squid' })) }));
+  await page.route('**/config/peers/imports', r => {
+    const data = r.request().postDataJSON();
+    expect(data.prefix).toBe('desk');
+    if ('providers' in data) host.importProviders = data.providers;
+    else host.removed = data.remove ? [data.agent] : [];
+    return r.fulfill({ json: { ok: true } });
+  });
+  await page.goto('/');
+  await navigateToAgentsMobile(page);
+  const list = page.locator('#agents-list');
+  const remove = list.locator('tr').filter({ hasText: 'desk_a' }).getByRole('button', { name: 'Remove locally' });
+  await expect(remove).toHaveText('✕');
+  await remove.click();
+  await page.locator('#restart-modal-cancel').click();
+  expect(host.removed).toEqual([]);
+  await remove.click();
+  await page.locator('#restart-modal-confirm').click();
+  await expect(list).not.toContainText('desk_a');
+  await page.locator('#remote-hosts-tab').click();
+  const imports = page.locator('.peer-imports');
+  await imports.locator('summary').click();
+  await imports.getByText('Restore a').click();
+  await expect(list).toContainText('desk_a');
+  await imports.locator('summary').click();
+  await imports.getByLabel('personal').uncheck();
+  await imports.getByText('Apply providers').click();
+  await expect(list).not.toContainText('desk_b');
+  expect(host.importProviders).toEqual(['work']);
+  await page.locator('#agents-tab').click();
+  await expect(list).toContainText('desk_a');
 });

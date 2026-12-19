@@ -26,6 +26,23 @@ jobs:
         with:
           python-version: "3.x"
 
+      - name: Verify tag matches package version
+        run: |
+          python - <<'PY'
+          import os
+          import pathlib
+          import sys
+          import tomllib
+
+          tag = os.environ["GITHUB_REF_NAME"]
+          expected = tag.removeprefix("v")
+          with pathlib.Path("pyproject.toml").open("rb") as f:
+              actual = tomllib.load(f)["project"]["version"]
+          if actual != expected:
+              print(f"tag {tag!r} expects version {expected!r}, but pyproject.toml has {actual!r}")
+              sys.exit(1)
+          PY
+
       - name: Install build tools
         run: python -m pip install --upgrade build twine
 
