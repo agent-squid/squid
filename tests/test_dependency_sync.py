@@ -73,6 +73,29 @@ async def test_host_runs_in_backing_and_gates_next_step(setup, monkeypatch, code
     assert (next_step is not None) == (code == 0)
 
 
+@pytest.mark.asyncio
+async def test_host_sync_preserves_dedicated_account_check(setup, monkeypatch):
+    from agent.codex_subscription import Binding
+
+    repo, parent, _ = setup
+    home = repo / '.codex'
+    db.record_codex_provider_home(parent, str(home), 'original')
+    monkeypatch.setitem(deps.COMMANDS, 'uv_sync', (sys.executable, '-c', 'pass'))
+    await c.dispatch(ready(setup), None)
+    step = c.claim(set())
+    host = db.get_message(step['parent_id'])
+    origin = db.get_message(parent)
+    assert not db.get_codex_turn_bindings([host['id']])
+    binding = Binding(True, 0, home, 'original')
+    for history in (None, c._sequence_history(step)):
+        assert c._codex_context_matches(binding, host, origin, history)
+        replacement = Binding(True, 0, home, 'replacement')
+        assert not c._codex_context_matches(replacement, host, origin, history)
+        assert not c._codex_context_matches(None, host, origin, history)
+    unbound = db.insert_assistant_message('test', 'codex', origin['reply_to'])
+    assert not c._codex_context_matches(binding, db.get_message(unbound), origin, None)
+
+
 def test_failed_parent_never_runs(setup):
     repo, parent, token = setup
     c.create(token, body(repo))

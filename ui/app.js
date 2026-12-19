@@ -18080,7 +18080,7 @@ function setupPeerSettings() {
         item.tabIndex = selected ? 0 : -1;
         document.getElementById(item.getAttribute('aria-controls')).hidden = !selected;
       }
-      document.getElementById('view-agents').scrollTop = 0;
+      document.getElementById(tab.getAttribute('aria-controls')).scrollTop = 0;
       if (panel.hidden) {
         hideKey();
         hostForm.reset();

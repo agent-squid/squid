@@ -937,6 +937,15 @@ def _codex_context_matches(binding, parent, origin, history):
     """Allow automatic reuse only within the same recorded dedicated login."""
     source_ids = {parent['id'], origin['id']}
     source_ids.update(turn['id'] for turn in history or () if turn['role'] == 'assistant')
+    # Host installers have no login. Check the model turns that requested
+    # them, even when a regular session omits the sequence history.
+    if parent['id'] != origin['id']:
+        with _connection() as conn:
+            installers = conn.execute("""SELECT parent_id, child_id FROM continuations
+                WHERE origin_parent_id=? AND mode='dependency_sync' AND state='successful'""",
+                (origin['id'],)).fetchall()
+        source_ids.update(step['parent_id'] for step in installers)
+        source_ids.difference_update(step['child_id'] for step in installers)
     previous = db.get_codex_turn_bindings(list(source_ids))
     if binding is None or not binding.dedicated:
         return not previous

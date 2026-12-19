@@ -1,5 +1,8 @@
 const { test, expect } = require('@playwright/test');
 
+// Keep the PWA's first-install reload from interrupting mocked requests.
+test.use({ serviceWorkers: 'block' });
+
 async function mockApp(page) {
   await page.route('**/health', r => r.fulfill({ json: { status: 'ok', backends: {} } }));
   await page.route('**/config/agents', r => r.fulfill({ json: [] }));
@@ -527,7 +530,7 @@ test('agent form model picker hides when the provider has no suggested models', 
   await expect(page.locator('#af-model-picker')).toBeHidden();
 });
 
-test('mobile agents list hides cwd while edit still exposes it', async ({ page }) => {
+test('mobile agents list scrolls horizontally and keeps cwd editable', async ({ page }) => {
   await mockApp(page);
   await page.setViewportSize({ width: 390, height: 720 });
   const longModel = 'claude-sonnet-4-5-20260711-extra-long-mobile-overflow-check';
@@ -539,6 +542,7 @@ test('mobile agents list hides cwd while edit still exposes it', async ({ page }
   }}));
   await page.route('**/config/agents', r => r.fulfill({ json: [
     { name: 'haiku', backend: 'claude', model: longModel, cwd: '/tmp/work' },
+    ...Array.from({ length: 25 }, (_, i) => ({ name: `worker-${i}`, backend: 'claude' })),
   ]}));
 
   await page.goto('/');
@@ -546,12 +550,22 @@ test('mobile agents list hides cwd while edit still exposes it', async ({ page }
   await page.locator('#hamburger-menu').getByRole('button', { name: 'Agents' }).click();
 
   const row = page.locator('#agents-list tbody tr').filter({ hasText: 'haiku' });
-  await expect(row.locator('.col-cwd')).toBeHidden();
+  await expect(row.locator('.col-cwd')).toBeVisible();
   await expect(row.locator('.agent-model')).toHaveAttribute('title', longModel);
   await expect(row.locator('.agent-model')).toHaveText(longModel);
   await expect(row.locator('.agent-model')).toBeVisible();
   expect(await row.locator('.agent-model').evaluate(el => el.scrollWidth > el.clientWidth)).toBe(true);
-  expect(await page.locator('#agents-list').evaluate(el => el.scrollWidth <= el.clientWidth)).toBe(true);
+  const list = page.locator('#agents-list');
+  await list.evaluate(el => el.scrollTo(el.scrollWidth, 150));
+  await expect.poll(() => list.evaluate(el => el.scrollLeft > 0 && el.scrollTop > 0)).toBe(true);
+  for (const header of ['th:first-child', 'th:last-child']) {
+    expect(await list.locator(header).evaluate(th => {
+      const rect = th.getBoundingClientRect();
+      return th.contains(document.elementFromPoint(rect.x + rect.width / 2, rect.y + rect.height / 2));
+    })).toBe(true);
+  }
+  await list.evaluate(el => el.scrollTop = 0);
+  await expect(row.locator('.col-cwd')).toBeInViewport();
   expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);
 
   const saveButton = page.locator('#agent-form button[type="submit"]');
@@ -624,6 +638,29 @@ test('Agents tabs switch panels with arrow keys and wrap around', async ({ page 
     await tabs.nth(i).press('ArrowRight');
   }
   await expect(page.locator('#agent-form')).toBeVisible();
+});
+
+test('long Harnesses and Providers lists scroll below the tabs', async ({ page }) => {
+  await mockApp(page);
+  await page.goto('/');
+  await page.getByRole('button', { name: 'Agents' }).click();
+  for (const name of ['Harnesses', 'Providers']) {
+    await page.getByRole('tab', { name }).click();
+    const panel = page.getByRole('tabpanel', { name });
+    const bounds = await panel.evaluate(el => {
+      const spacer = document.createElement('div');
+      spacer.style.minHeight = '200vh';
+      el.append(spacer);
+      el.scrollTop = 100;
+      return {
+        scroll: el.scrollTop,
+        top: el.getBoundingClientRect().top,
+        tabsBottom: document.querySelector('#agents-tabs').getBoundingClientRect().bottom,
+      };
+    });
+    expect(bounds.scroll).toBe(100);
+    expect(bounds.top).toBeGreaterThanOrEqual(bounds.tabsBottom);
+  }
 });
 
 test('agents and settings omit redundant section titles', async ({ page }) => {

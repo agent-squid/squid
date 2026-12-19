@@ -381,7 +381,7 @@ body {
   margin-left: 0.4rem;
 }
 .flow-route-line-continuation { margin-left: 1.4rem; margin-top: -0.2rem; }
-#view-agents { overflow-y: auto; padding-bottom: 1rem; gap: 0.75rem; }
+#view-agents { overflow: hidden; padding-bottom: 1rem; gap: 0.75rem; }
 #view-settings { gap: 0; }
 #view-files { gap: 0; }
 #view-files #file-modal-box {
@@ -2058,7 +2058,7 @@ body {
 }
 .msg-modal-title-link:hover { text-decoration: underline; }
 #view-agents > [role=tabpanel][hidden] { display: none; }
-#view-agents > [role=tabpanel] { min-width: 0; }
+#view-agents > [role=tabpanel] { min-width: 0; min-height: 0; overflow: auto; }
 .settings-hint {
   color: var(--text-dim);
   flex-shrink: 0;
@@ -2077,7 +2077,7 @@ body {
   container-type: inline-size;
 }
 #agents-tabs { display: flex; flex-shrink: 0; gap: clamp(.25rem, 2vw, 1rem);
-  position: sticky; top: 0; z-index: 3; background: var(--bg); overflow-x: auto; border-bottom: 1px solid var(--border); }
+  background: var(--bg); overflow-x: auto; border-bottom: 1px solid var(--border); }
 #agents-tabs button {
   font-size: clamp(.75rem, 3.4vw, .9rem); flex: 0 0 auto;
   background: transparent; border: none; border-bottom: 2px solid transparent;
@@ -5810,9 +5810,6 @@ button {
     width: 100%;
   }
 
-  #agents-list table {
-    table-layout: fixed;
-  }
   #agents-list th,
   #agents-list td {
     padding-inline: 0.45rem;
@@ -6013,6 +6010,7 @@ button {
   text-align: center;
 }
 #agents-list thead th {
+  z-index: 3;
   color: var(--text-dim);
   font-weight: normal;
   border-bottom: 1px solid var(--surface-2);
@@ -6020,6 +6018,8 @@ button {
   top: 0;
   background: var(--surface);
 }
+#agents-list thead th:first-child,
+#agents-list thead th:last-child { z-index: 4; }
 #agents-list .agent-sort-btn {
   background: transparent;
   border: 0;
@@ -6910,8 +6910,6 @@ mark.search-kw-highlight {
 }
 
 @media (max-width: 768px) {
-  #view-agents { overflow-x: hidden; }
-
   .bcat-row {
     grid-template-columns: 7.5rem minmax(0, 1fr);
   }
@@ -6938,22 +6936,10 @@ mark.search-kw-highlight {
     background: var(--surface);
   }
 
-  #agents-list table { width: 100%; }
-  #agents-list tr {
-    display: grid; align-items: center;
-    grid-template-columns: 1fr 1.35fr 1fr 3.3rem 4.6rem;
-  }
-  #agents-list tr > :is(th, td):not(.col-cwd) {
-    width: auto; min-width: 0; overflow: hidden; text-overflow: ellipsis;
-    padding-inline: .2rem; position: static;
-  }
-  #agents-list .col-cwd { display: none; }
-  #agents-list .col-runtime, #agents-list .agent-destination {
-    white-space: normal; overflow-wrap: anywhere;
-  }
-  #agents-list .remote-agent .agent-destination { grid-column: span 2; }
+  #agents-list .agent-name { max-width: 6rem; }
+  #agents-list .agent-model { max-width: 12rem; }
+  #agents-list .col-cwd { min-width: 10rem; }
   #agents-list .alias-edit { padding-inline: .3rem; font-size: .75rem; }
-  #agents-list td[colspan="6"] { grid-column: 1 / -1; }
 
   #agent-form {
     padding: 0.3rem 0 0;
