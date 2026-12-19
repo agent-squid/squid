@@ -213,7 +213,7 @@ print(json.dumps({'harnesses': list_harnesses(), 'providers': providers, 'resolv
     assert harness['default_provider'] == provider_id
     assert harness['compatible_providers'] == [provider_id]
     assert harness['supported_apis'] == ['/native/antigravity']
-    assert provider['gauge']['type'] == ('static' if setup == 'custom' else 'antigravity')
+    assert provider['gauge']['type'] == ('static' if setup == 'custom' else 'squid')
     assert data['resolved']['protocol'] == 'oneshot-cli'
     if setup != 'fresh':
         assert set(data['providers']) == {'anthropic', provider_id}

@@ -68,6 +68,17 @@ def agent_revision(agent, topic, *, verify_claude=True):
     return hashlib.sha256(json.dumps(scope, sort_keys=True).encode()).hexdigest()
 
 
+def watch_revision(agent, topic, *, verify_claude=True):
+    from .peer_orchestration import target
+    from .stats_db import get_agent
+    if get_agent(agent):
+        return agent_revision(agent, topic, verify_claude=verify_claude)
+    revision = target(agent)
+    if not revision:
+        raise ValueError('unknown execution agent')
+    return revision
+
+
 def execution_grant(service, *, topic, watch_id, agent=None, flow_route=None, instructions, max_runs, max_attempts,
                     request_key, user_action, publication=None, enable_publication=False, external_actions=None,
                     use_proposed_external_actions=False):
@@ -79,14 +90,14 @@ def execution_grant(service, *, topic, watch_id, agent=None, flow_route=None, in
         flow_route, plan, revision = target(flow_route, topic)
         agent = plan[0]['agent']
     else:
-        revision = agent_revision(agent, topic)
+        revision = watch_revision(agent, topic)
     if (not all(_text(v) for v in (watch_id, agent, instructions, request_key, user_action))
             or type(max_runs) is not int or max_runs < 1
             or type(max_attempts) is not int or not 1 <= max_attempts <= max_runs):
         raise ValueError('invalid execution grant')
-    configuration = get_agent(agent)
-    if not configuration:
-        raise ValueError('unknown execution agent')
+    if publication is not None and any(not get_agent(name) for name in
+            ([step['agent'] for step in plan] if flow_route else [agent])):
+        raise ValueError('remote watch turns cannot publish local tasks')
     if external_actions is not None and not _text(external_actions):
         raise ValueError('external_actions must describe explicitly authorized actions and destinations (1–4096 characters)')
     if type(use_proposed_external_actions) is not bool or (use_proposed_external_actions and external_actions is not None):
@@ -172,7 +183,7 @@ def authorized(service, conn, watch, grant, *, now):
             from .watch_flows import target
             revision = target(grant['flow_route'], watch['topic'], verify_claude=False)[2]
         else:
-            revision = agent_revision(grant['agent'], watch['topic'], verify_claude=False) if grant is not None else None
+            revision = watch_revision(grant['agent'], watch['topic'], verify_claude=False) if grant is not None else None
         unchanged = grant is not None and grant['agent_revision'] == revision
     except (ValueError, KeyError):
         unchanged = False
@@ -468,6 +479,8 @@ def finish_dispatch(run_id, state=None, reason=None, *, pause_watch=False, now=N
                                        dict(id=child['id'], role='assistant', status='cancelled', watch_run_id=run_id))
             message = conn.execute('SELECT * FROM chat_messages WHERE id=?', (run['assistant_msg_id'],)).fetchone()
             if message and message['status'] == 'pending':
+                if conn.execute('UPDATE remote_turns SET cancel=1 WHERE msg_id=?', (message['id'],)).rowcount:
+                    return
                 conn.execute("UPDATE chat_messages SET status='cancelled',completed_at=strftime('%Y-%m-%dT%H:%M:%SZ','now') WHERE id=?", (message['id'],))
                 _insert_realtime_event(conn, 'message.changed', message['topic'], message['agent'], message['id'], None,
                                        dict(id=message['id'], role='assistant', status='cancelled', watch_run_id=run_id))
@@ -547,7 +560,9 @@ def settle(service, run_id, *, interrupted=False, queue_error=False):
                             or not authorized(service, conn, watch, grant, now=now)):
                         state, reason = 'partial', 'authorization_changed_before_settlement'
                 conn.execute('UPDATE watch_runs SET state=?,outcome=?,completed_at=? WHERE id=?', (state, reason, now, run_id))
-                if message and message['status'] == 'pending':
+                # Keep a remote mirror observable until cancellation and usage are confirmed.
+                if (message and message['status'] == 'pending' and not conn.execute(
+                        'UPDATE remote_turns SET cancel=1 WHERE msg_id=?', (message['id'],)).rowcount):
                     from .stats_db import _insert_realtime_event
                     terminal = 'cancelled' if state == 'deferred' else 'error'
                     conn.execute("UPDATE chat_messages SET status=?,content=COALESCE(NULLIF(content,''),?),completed_at=strftime('%Y-%m-%dT%H:%M:%SZ','now') WHERE id=?",

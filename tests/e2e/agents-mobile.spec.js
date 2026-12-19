@@ -186,6 +186,7 @@ for (const [harness, name, id, directory] of [
     await page.setViewportSize({ width: 390, height: 844 });
     await page.goto('/');
     await navigateToAgentsMobile(page);
+    await page.locator('#providers-tab').click();
     const catalog = page.locator('#providers-catalog');
     const host = catalog.locator('.bcat-row').filter({ hasText: `${name} Host` });
     await expect(host.getByText('Uses host login')).toBeVisible();
@@ -254,6 +255,7 @@ test('dedicated AGY profile opens setup and keeps quick OAuth available', async 
   await page.goto('/');
   await navigateToAgentsMobile(page);
 
+  await page.locator('#providers-tab').click();
   const catalogSetup = authRequest();
   await page.locator('#providers-catalog').getByRole('button', { name: 'Open AGY setup' }).click();
   expect((await catalogSetup).postDataJSON()).toMatchObject({ ...target, mode: 'setup' });
@@ -327,24 +329,28 @@ test('dedicated AGY profile opens setup and keeps quick OAuth available', async 
 test('remote settings show a generated key once and list discovered aliases', async ({ page }) => {
   await mockApp(page);
   let hosts = [];
-  await page.route('**/config/peers', r => r.fulfill({ json: { keys: [], hosts } }));
+  await page.route('**/config/peers', r => r.fulfill({ json: { keys: [{ id: "abc", name: "Office" }], hosts } }));
   await page.route('**/config/peers/keys', r => r.fulfill({ json: { token: 'one-time-value' } }));
   await page.route('**/config/peers/hosts', r => {
     const { host, prefix } = r.request().postDataJSON();
-    hosts = [{ host, prefix, agents: ['codex'], providers: { codex: 'remote' },
-      accounts: { codex: { choices: ['personal'] } } }];
+    hosts = [{ host, prefix, agents: ['codex', 'review'], providers: { codex: 'remote', review: 'remote' },
+      accounts: { codex: { gauge: 'codex', choices: ['personal'] },
+        review: { gauge: 'codex', choices: ['personal'], local: 'personal' } } }];
     return r.fulfill({ json: { ok: true } });
   });
   await page.goto('/');
-  await page.evaluate(() => switchView('settings'));
+  await page.evaluate(() => switchView('agents'));
   const panel = page.locator('#peer-settings');
-  const remote = page.getByRole('tab', { name: 'Remote Hosts' });
+  const remote = page.getByRole('tab', { name: 'Remotes' });
   await expect(panel).toBeHidden();
   await remote.click();
   await expect(page.locator('#config-editor-actions')).toBeHidden();
   await expect(page.locator('#config-editor-scroll')).toBeHidden();
-  await expect(page.locator('#settings-update-check')).toBeVisible();
-  await panel.getByLabel('Key name').fill('laptop');
+  await expect(page.locator('#settings-update-check')).toBeHidden();
+  const incoming = panel.getByRole('region', { name: 'Accept requests' });
+  const outgoing = panel.getByRole('region', { name: 'Send requests' });
+  await expect(incoming.getByText('API key · Office')).toBeVisible();
+  await incoming.getByLabel('Key name').fill('laptop');
   await panel.getByText('Generate API key').click();
   await expect(panel.getByLabel('New API key')).toHaveValue('one-time-value');
   await remote.press('ArrowLeft');
@@ -352,21 +358,41 @@ test('remote settings show a generated key once and list discovered aliases', as
   await expect(panel.getByLabel('New API key')).toHaveValue('one-time-value');
   await remote.press('ArrowLeft');
   await page.locator('#restart-modal-confirm').click();
-  await expect(page.locator('#config-editor-actions')).toBeVisible();
+  await expect(page.locator('#providers-tab')).toHaveAttribute('aria-selected', 'true');
   await remote.click();
   await expect(panel.getByLabel('New API key')).toHaveValue('');
   await panel.getByLabel('Host name').fill('desk');
-  await panel.getByLabel('Host address').fill('desktop.example');
+  await expect(panel.getByLabel('Alias prefix')).toHaveAttribute('placeholder', 'desk_');
+  await outgoing.getByLabel('Host address').fill('kande-azure-2.kangaroo-betelgeuse.ts.net:443');
   await panel.getByLabel('Remote API key').fill('test-token');
   await panel.getByText('Add host').click();
-  await expect(panel.locator('#peer-list')).toContainText('@desk_codex · desk/remote');
+  await expect(outgoing.locator('#peer-list')).toContainText('@desk_codex, @desk_review');
+  for (const width of [900, 375]) {
+    await page.setViewportSize({ width, height: 850 });
+    await expect(panel).toBeVisible();
+    expect(await panel.evaluate(el => el.scrollWidth <= el.clientWidth)).toBe(true);
+  }
   await page.route('**/config/peers/mapping', r => {
-    hosts[0].accounts.codex.local = r.request().postDataJSON().provider;
+    expect(r.request().postDataJSON()).toEqual({ prefix: 'desk', remote: 'remote', gauge: 'codex', provider: 'personal' });
+    hosts[0].accounts.codex.local = 'personal';
     return r.fulfill({ json: { ok: true } });
   });
-  await panel.getByLabel('Quota account for @desk_codex').selectOption('personal');
+  await expect(panel.locator('select')).toHaveCount(1);
+  await expect(panel.locator('option:checked')).toHaveText('Mixed — choose one');
+  await panel.getByLabel('Quota account for desk/remote').selectOption('personal');
   await expect(panel.locator('#peer-list')).toContainText('Shared with personal');
   await expect(panel.getByLabel('Remote API key')).toHaveValue('');
+  await page.route('**/config/peers/aliases', r => {
+    const { aliasPrefix } = r.request().postDataJSON();
+    hosts[0].aliasPrefix = aliasPrefix;
+    hosts[0].aliases = Object.fromEntries(hosts[0].agents.map(agent =>
+      [agent, { name: aliasPrefix + agent, enabled: true }]));
+    return r.fulfill({ json: { ok: true } });
+  });
+  await outgoing.locator('summary').click();
+  await outgoing.getByLabel('New prefix').fill('r');
+  await outgoing.getByText('Save prefix').click();
+  await expect(outgoing.locator('#peer-list')).toContainText('@rcodex, @rreview');
 });
 
 test('desktop agent form keeps Save on the same row and explains fields', async ({ page }) => {
@@ -401,7 +427,7 @@ test('remote quota refresh follows the recorded match and skips unknown accounts
   expect(calls).toEqual({ initial: null, reads: ['local_personal'] });
 });
 
-test('leaving Settings while key generation is pending requires confirmation', async ({ page }) => {
+test('leaving Agents while key generation is pending requires confirmation', async ({ page }) => {
   await mockApp(page);
   await page.route('**/config/peers', r => r.fulfill({ json: { keys: [], hosts: [] } }));
   let release;
@@ -411,8 +437,8 @@ test('leaving Settings while key generation is pending requires confirmation', a
     await r.fulfill({ json: { token: 'secret' } });
   });
   await page.goto('/');
-  await page.evaluate(() => switchView('settings'));
-  await page.getByRole('tab', { name: 'Remote Hosts' }).click();
+  await page.evaluate(() => switchView('agents'));
+  await page.getByRole('tab', { name: 'Remotes' }).click();
   await page.getByLabel('Key name').fill('desk');
   const started = page.waitForRequest('**/config/peers/keys');
   await page.getByText('Generate API key').click();
@@ -447,4 +473,90 @@ test('remote cancellation stays pending until explicitly abandoned', async ({ pa
   await bubble.getByText('Abandon locally').click();
   await page.locator('#restart-modal-confirm').click();
   await expect.poll(() => posts).toBe(1);
+});
+
+test('Agents edits a remote alias locally and keeps disabled agents visible', async ({ page }) => {
+  await mockApp(page);
+  const agent = { name: 'rcodex', backend: 'squid', harness: 'squid', destination: 'desk:443/codex',
+    remoteAgent: 'codex', remoteHost: 'desk', enabled: true };
+  await page.route('**/config/agents', route => route.fulfill({
+    json: route.request().headers()['x-squid-inventory'] || agent.enabled ? [agent] : [],
+  }));
+  await page.route('**/config/peers/aliases', route => {
+    const data = route.request().postDataJSON();
+    expect(data).toEqual({ name: 'review', enabled: false, prefix: 'desk', agent: 'codex' });
+    Object.assign(agent, { name: data.name, enabled: data.enabled });
+    return route.fulfill({ json: { ok: true } });
+  });
+  await page.goto('/');
+  await page.evaluate(() => switchView('agents'));
+  await page.getByRole('button', { name: 'Edit alias' }).click();
+  await page.getByLabel('Local alias').fill('review');
+  await page.locator('.alias-editor input[type=checkbox]').uncheck();
+  await page.locator('.alias-editor').getByText('Save').click();
+  await expect(page.locator('#agents-list tr').filter({ hasText: 'review' })).toContainText('Disabled');
+});
+
+test('remote account choices follow manual refresh and retain the remote gauge', async ({ page }) => {
+  await mockApp(page);
+  const account = { gauge: 'squid', choices: ['claude_personal'] };
+  const host = { host: 'desk:443', prefix: 'desk', agents: ['worker'],
+    providers: { worker: 'enterprise' }, accounts: { worker: account } };
+  const requests = [];
+  await page.route('**/config/peers', r => r.fulfill({ json: { keys: [], hosts: [host] } }));
+  await page.route('**/config/peers/mapping', r => {
+    requests.push(r.request().postDataJSON());
+    account.local = 'claude_personal';
+    return r.fulfill({ json: { ok: true } });
+  });
+  await page.route('**/config/peers/hosts', r => {
+    requests.push(r.request().postDataJSON());
+    Object.assign(account, { local: null, choices: ['codex_personal'], changed: true });
+    return r.fulfill({ json: { ok: true } });
+  });
+  await page.goto('/');
+  await page.evaluate(() => switchView('agents'));
+  await page.getByRole('tab', { name: 'Remotes' }).click();
+  const panel = page.locator('#peer-settings');
+  const choice = panel.getByLabel('Quota account for desk/enterprise');
+  await expect(choice.locator('option')).toHaveText(['Keep separate', 'Share with claude_personal']);
+  await choice.selectOption('claude_personal');
+  await expect(panel).toContainText('Shared with claude_personal');
+  expect(requests).toEqual([{ prefix: 'desk', remote: 'enterprise', gauge: 'squid', provider: 'claude_personal' }]);
+  await panel.getByRole('button', { name: 'Refresh', exact: true }).click();
+  await expect(choice.locator('option')).toHaveText(['Keep separate', 'Share with codex_personal']);
+  await expect(choice).toHaveValue('');
+  await expect(panel).toContainText('Provider or login changed');
+  expect(requests[1]).toEqual({ prefix: 'desk', refresh: true });
+});
+
+test('shared composer shows both ends, updates status and clears private routes', async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 844 });
+  await mockApp(page);
+  let status = 'Connected';
+  await page.route('**/config/peers/conversation?*', route => {
+    const query = new URL(route.request().url()).searchParams;
+    const topic = query.get('topic');
+    const agent = query.get('agent');
+    const json = topic === 'squid' && agent === 'desk_dev'
+      ? { host: 'desktop.example.ts.net:443', topic: 'squid.1.laptop', status }
+      : topic === 'squid.1.laptop' && agent === 'dev'
+        ? { host: 'This host', topic: 'squid', peer: 'laptop', status } : {};
+    return route.fulfill({ json });
+  });
+  await page.goto('/');
+  const line = page.locator('#input-area > #shared-conversation');
+  await page.evaluate(() => setTopicChip('squid', 'desk_dev'));
+  await expect(line).toHaveText('Shared · Runs on desktop.example.ts.net:443 · #squid.1.laptop · Connected');
+  expect(await line.evaluate(el => el.scrollWidth <= el.clientWidth)).toBe(true);
+  status = 'Offline';
+  await expect(line).toContainText('Offline', { timeout: 8500 });
+  await page.evaluate(() => setTopicChip('squid.1.laptop', 'dev'));
+  await expect(line).toHaveText('Shared · Runs here · laptop #squid · Offline');
+  await page.evaluate(() => setTopicChip('squid', 'dev'));
+  await expect(line).toBeHidden();
+  await page.evaluate(() => setTopicChip('squid', 'desk_dev', true));
+  await expect(line).toBeHidden();
+  await page.evaluate(() => clearTopicChip());
+  await expect(line).toBeHidden();
 });

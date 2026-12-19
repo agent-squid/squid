@@ -29,7 +29,7 @@
   <link rel="stylesheet" href="/vendor/atom-one-dark.min.css" />
   <link rel="stylesheet" href="/vendor/xterm.css" />
   <link rel="stylesheet" href="/vendor/katex.min.css" />
-  <link rel="stylesheet" href="style.css?v=20261218-502" />
+  <link rel="stylesheet" href="style.css?v=20261219-506" />
   <script src="/vendor/highlight.min.js"></script>
   <script src="/vendor/katex.min.js"></script>
   <script src="/vendor/marked.min.js"></script>
@@ -563,6 +563,7 @@
               </button>
             </div>
           </div>
+          <div id="shared-conversation" role="status" hidden></div>
           <textarea id="input" enterkeyhint="enter" placeholder="#topic or #topic@agent message…" rows="1"></textarea>
           <div id="composer-images" hidden></div>
           <div id="composer-error" class="code-roots-error" role="alert" hidden></div>
@@ -878,7 +879,13 @@
 
     <!-- ── AGENTS VIEW ───────────────────────────────────────────────────── -->
     <div id="view-agents" class="view">
-      <div id="settings-agents">
+      <div id="agents-tabs" role="tablist" aria-label="Agent management">
+        <button type="button" role="tab" id="agents-tab" aria-controls="settings-agents" aria-selected="true">Agents</button>
+        <button type="button" role="tab" id="harnesses-tab" aria-controls="harnesses-catalog" aria-selected="false" tabindex="-1">Harnesses</button>
+        <button type="button" role="tab" id="providers-tab" aria-controls="providers-panel" aria-selected="false" tabindex="-1">Providers</button>
+        <button type="button" role="tab" id="remote-hosts-tab" aria-controls="peer-settings" aria-selected="false" tabindex="-1">Remotes</button>
+      </div>
+      <div id="settings-agents" role="tabpanel" aria-labelledby="agents-tab">
         <div id="agents-list"></div>
         <form id="agent-form">
           <div class="agent-form-row">
@@ -909,10 +916,9 @@
             <span id="agent-form-status"></span>
           </div>
         </form>
-        <div class="agents-section-divider" aria-hidden="true"></div>
-        <span class="settings-label">Harnesses</span>
-        <div id="harnesses-catalog"></div>
-        <span class="settings-label">Providers</span>
+      </div>
+      <div id="harnesses-catalog" role="tabpanel" aria-labelledby="harnesses-tab" hidden></div>
+      <div id="providers-panel" role="tabpanel" aria-labelledby="providers-tab" hidden>
         <div id="agents-auth-panel">
           <div id="agents-auth-panel-header">
             <span id="agents-auth-panel-title">Operation</span>
@@ -924,6 +930,36 @@
         </div>
         <div id="agents-auth-panel-home" hidden></div>
         <div id="providers-catalog"></div>
+      </div>
+      <div id="peer-settings" role="tabpanel" aria-labelledby="remote-hosts-tab" hidden>
+        <section aria-labelledby="peer-incoming">
+          <h3 id="peer-incoming">Accept requests</h3>
+          <p>Generate a key here and give it to a trusted host so it can use this Squid’s agents.</p>
+          <form id="peer-key-form">
+            <label>Key name<input name="keyName" placeholder="e.g. Laptop" required maxlength="80"></label>
+            <button>Generate API key</button>
+          </form>
+          <p class="peer-warning">Each key grants access to all current and future local agents. They can run commands, edit files and incur charges.</p>
+          <div id="peer-secret" hidden>
+            <span>Copy this key now. It won’t be shown again.</span>
+            <input readonly aria-label="New API key" autocomplete="off">
+            <button type="button">Copy</button><button type="button">Done</button>
+          </div>
+          <div id="peer-keys"></div>
+        </section>
+        <section aria-labelledby="peer-outgoing">
+          <h3 id="peer-outgoing">Send requests</h3>
+          <p>Use a key generated on the other host. The alias prefix goes directly before each agent name. Use <code>r</code> for <code>@rcodex</code> or <code>r_</code> for <code>@r_codex</code>.</p>
+          <form id="peer-host-form" autocomplete="off">
+            <label>Host name<input name="prefix" placeholder="desk" required maxlength="40"></label>
+            <label>Alias prefix<input name="aliasPrefix" placeholder="desk_" maxlength="41" autocapitalize="none"></label>
+            <label>Host address<input name="host" placeholder="desk.example:443" required autocapitalize="none"></label>
+            <label>Remote API key<input name="token" placeholder="Paste key from host" type="password" autocomplete="off" required></label>
+            <button>Add host</button>
+          </form>
+          <div id="peer-list"></div>
+        </section>
+        <div role="status"></div>
       </div>
     </div>
 
@@ -953,11 +989,7 @@
         <button id="settings-update-copy" class="no-agent-copy" type="button">copy</button>
         <button id="settings-update-dismiss" type="button" aria-label="Dismiss update notice" title="Dismiss">×</button>
       </div>
-      <div id="settings-tabs" role="tablist" aria-label="Settings">
-        <button type="button" role="tab" id="configuration-tab" aria-controls="configuration-panel" aria-selected="true">Configuration</button>
-        <button type="button" role="tab" id="remote-hosts-tab" aria-controls="peer-settings" aria-selected="false" tabindex="-1">Remote Hosts</button>
-      </div>
-      <div id="configuration-panel" role="tabpanel" aria-labelledby="configuration-tab">
+      <div id="configuration-panel">
         <div id="config-load-error"></div>
         <div id="config-editor-status-line"><span id="config-editor-status"></span></div>
         <div class="settings-hint">Validated and backed up before saving. Most changes require a restart; file roots apply immediately. <span id="config-editor-path"></span></div>
@@ -965,27 +997,7 @@
           <div id="config-editor"></div>
         </div>
       </div>
-      <div id="peer-settings" role="tabpanel" aria-labelledby="remote-hosts-tab" hidden>
-        <p>Each key can prompt all current and future local agents. They can run commands, edit files and incur charges. Only share keys with trusted hosts.</p>
-        <form id="peer-key-form">
-          <input name="keyName" placeholder="Key name (e.g. laptop)" aria-label="Key name" required maxlength="80">
-          <button>Generate API key</button>
-        </form>
-        <div id="peer-secret" hidden>
-          <span>Copy this key now. It won’t be shown again.</span>
-          <input readonly aria-label="New API key" autocomplete="off">
-          <button type="button">Copy</button><button type="button">Done</button>
-        </div>
-        <p>Connect to another Squid over HTTPS. A host named desk makes its codex agent available as @desk_codex.</p>
-        <form id="peer-host-form" autocomplete="off">
-          <input name="prefix" placeholder="Host name (desk)" aria-label="Host name" required maxlength="40">
-          <input name="host" placeholder="Host address (host:port)" aria-label="Host address" required autocapitalize="none">
-          <input name="token" placeholder="Remote API key" aria-label="Remote API key" type="password" autocomplete="off" required>
-          <button>Add host</button>
-        </form>
-        <div role="status"></div>
-        <div id="peer-list"></div>
-      </div>
+
     </div>
 
     <!-- ── SQUID FLOW VIEW ──────────────────────────────────────────────────── -->
@@ -1029,6 +1041,6 @@
   <div id="app-tooltip"></div>
   <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.4/dist/chart.umd.min.js"></script>
   <script src="flow-lang.js?v=20261212-387"></script>
-  <script src="app.js?v=20261218-502"></script>
+  <script src="app.js?v=20261219-506"></script>
 </body>
 </html>

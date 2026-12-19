@@ -150,7 +150,21 @@ def scope_matches(row, actual=None):
     if not row['scope_json']:
         return False
     expected = json.loads(row['scope_json'])
-    return expected == current_scope(row['topic'], row['agent']) and (actual is None or expected == actual)
+    owner = json.loads(dict(row).get('owner_json') or '{}')
+    if owner.get('kind') == 'peer':
+        config = db.get_agent(row['agent']) or {}
+        if dict(row).get('loop_passes'):
+            from . import remote_squid, server
+            try:
+                runtime = server._resolve_agent_runtime(config)[3]
+            except (KeyError, ValueError):
+                return False
+            if expected.pop('peer_loop', None) != remote_squid.loop_pin(config, runtime):
+                return False
+        current = capture_scope(owner['roots'], config.get('cwd'))
+    else:
+        current = current_scope(row['topic'], row['agent'])
+    return expected == current and (actual is None or expected == actual)
 
 
 def check_execution_scope(msg_id, code_roots, configured_cwd, *, protocol='oneshot-cli'):
@@ -190,6 +204,8 @@ def authorization_error(conn, row, actual=None):
     clock = owners._service.clock if owner.get('kind') == 'watch' and owners._service else time.time
     if deadline is not None and clock() >= deadline:
         return 'sequence_deadline'
+    if owner['kind'] == 'peer' and row.get('mode') != 'isolated':
+        return 'owner_mode_not_authorized'
     if owner['kind'] != 'human' and row.get('mode', 'isolated') not in {'isolated','task_review','task_publication'}:
         return 'owner_mode_not_authorized'
     if row.get('mode') == 'dependency_sync':
@@ -477,6 +493,8 @@ def create(token, body):
         if not owners.valid(conn, credential['owner_json'], topic=parent['topic'], agent=parent['agent']):
             raise PermissionError('continuation_not_authorized')
         owner = json.loads(credential['owner_json'])
+        if owner['kind'] == 'peer' and any(step['mode'] != 'isolated' for step in steps):
+            raise PermissionError('continuation_not_authorized')
         if run_at is not None and (owner['kind'] != 'human' or any(step['mode'] != 'isolated' for step in steps)):
             raise PermissionError('continuation_not_authorized')
         if owner['kind'] != 'human' and any(step['mode'] == 'dependency_sync' for step in steps):
@@ -502,7 +520,7 @@ def create(token, body):
                 raise PermissionError('continuation_not_authorized')
             routes.reserve(conn, member['root_id'], len(steps), member['depth'] + len(steps))
         deadline = None
-        if owner['kind'] != 'human':
+        if owner['kind'] not in {'human', 'peer'}:
             if any(step['mode'] not in {'isolated','task_review','task_publication'} for step in steps):
                 raise PermissionError('continuation_not_authorized')
             # Reserve the entire declared sequence, across all Flow members.
@@ -669,6 +687,14 @@ def inspect(token, identifier=None, cancel=False):
                 raise ValueError('continuation_not_found')
         else:
             rows = conn.execute('SELECT * FROM continuations WHERE topic=? ORDER BY created DESC LIMIT 100', (topic['topic'],)).fetchall()
+        from .remote_squid import peer_lane
+        if peer_lane(topic['topic']) or conn.execute(
+                'SELECT 1 FROM peer_conversation_turns WHERE msg_id=?', (parent_id,)).fetchone():
+            credential = conn.execute('SELECT owner_json FROM continuation_credentials WHERE digest=?',
+                                      (hashlib.sha256(token.encode()).hexdigest(),)).fetchone()
+            rows = [r for r in rows if r['owner_json'] == credential['owner_json']]
+            if identifier and not rows:
+                raise ValueError('continuation_not_found')
         if cancel:
             origin = rows[0]['origin_parent_id'] or rows[0]['parent_id']
             # Persist the freeze before queue/process cancellation outside this transaction.
@@ -706,7 +732,8 @@ def complete(parent_id, success, reason):
         routes.finish_turn(conn, parent_id)
         has_sequence = conn.execute('SELECT 1 FROM continuations WHERE parent_id=? OR child_id=?', (parent_id, parent_id)).fetchone()
         has_route = conn.execute('SELECT 1 FROM route_requests WHERE parent_id=?', (parent_id,)).fetchone()
-        if not has_sequence and not has_route and not routes.membership(conn, parent_id):
+        if (not has_sequence and not has_route and not routes.membership(conn, parent_id)
+                and not conn.execute('SELECT 1 FROM peer_execution WHERE msg_id=?', (parent_id,)).fetchone()):
             return
         message = conn.execute('SELECT status FROM chat_messages WHERE id=?', (parent_id,)).fetchone()
         success = success and message is not None and message['status'] == 'done'
@@ -856,6 +883,13 @@ def link(identifier, child_id):
         if changed:
             from . import routes
             row = conn.execute('SELECT parent_id FROM continuations WHERE id=?', (identifier,)).fetchone()
+            shared = conn.execute('SELECT conversation_id FROM peer_conversation_turns WHERE msg_id=?',
+                                  (row['parent_id'],)).fetchone()
+            if shared:
+                from .peer_conversations import record_turn
+                record_turn(conn, shared[0], child_id)
+                conn.execute("INSERT INTO peer_desktop_profiles SELECT ?,profile FROM peer_desktop_profiles WHERE msg_id=?",
+                             (child_id, row['parent_id']))
             member = routes.membership(conn, row['parent_id'])
             if member:
                 conn.execute('INSERT OR IGNORE INTO route_turns VALUES(?,?,?,?)',
@@ -959,7 +993,7 @@ async def dispatch(row, dispatcher):
         _, _, grant, _ = await asyncio.to_thread(details, watch_run_id)
         original = dict(role='user', source='human', content=grant['instructions'])
     if (not parent or not origin or origin['status'] != 'done' or not original
-            or original['role'] != 'user' or original['source'] != 'human'):
+            or original['role'] != 'user' or original['source'] != ('peer' if owner['kind'] == 'peer' else 'human')):
         await asyncio.to_thread(fail, row['id'], 'original_request_unavailable')
         return
     prompt = (
@@ -995,6 +1029,8 @@ async def dispatch(row, dispatcher):
         await asyncio.to_thread(fail, row['id'], 'task_workspace_requires_publication_mode')
         return
     task_kwargs = {'task_id': task['id']} if task else {}
+    if owner['kind'] == 'peer':
+        task_kwargs = dict(peer_roots=owner['roots'], peer_provider=owner['provider'])
     prepared = await _prepare_chat_turn(message=prompt, topic=row['topic'], agent=row['agent'],
                                        adhoc=island, source='continuation', **task_kwargs)
     if isinstance(prepared, JSONResponse):
@@ -1038,6 +1074,8 @@ async def dispatch(row, dispatcher):
     kwargs = {key: prepared[key] for key in keys}
     kwargs['effort'] = prepared.get('effort')
     kwargs['codex_binding'] = binding
+    if owner['kind'] == 'peer' and row['loop_passes']:
+        kwargs['peer_runtime_fingerprint'] = json.loads(row['scope_json'])['peer_loop']['runtime']
     try:
         kwargs['response_timeout'] = await asyncio.to_thread(launch_timeout, prepared['asst_msg_id'],
                                                             kwargs['response_timeout'])

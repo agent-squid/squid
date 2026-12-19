@@ -886,6 +886,9 @@ async def _dispatch_claimed_durable_step(flow_run_id: str, step: dict) -> bool:
     running = False
     prepared = None
     try:
+        from . import peer_orchestration
+        if step.get('peer_revision') != peer_orchestration.target(dispatch['agent']):
+            raise RuntimeError('Flow destination changed')
         prepared = await _prepare_chat_turn(
             message=prompt, topic=dispatch["topic"], agent=dispatch["agent"],
             adhoc=dispatch["fresh"], lookback=0,
@@ -905,6 +908,11 @@ async def _dispatch_claimed_durable_step(flow_run_id: str, step: dict) -> bool:
         ):
             raise RuntimeError("claimed step could not enter running state")
         running = True
+        if prepared.get('peer_dispatch'):
+            if step.get('peer_revision') != peer_orchestration.target(dispatch['agent']):
+                raise RuntimeError('Flow destination changed')
+            peer_orchestration.start(prepared)
+            return True
         await maybe_sync()
         async for _event in stream_response(
             prepared["effective_message"], prepared["topic"], prepared["agent"],
@@ -925,6 +933,10 @@ async def _dispatch_claimed_durable_step(flow_run_id: str, step: dict) -> bool:
             from .stats_db import mark_assistant_cancelled
             mark_assistant_cancelled(prepared["asst_msg_id"], "Flow stopped")
             return False
+        if isinstance(prepared, dict) and prepared.get('peer_dispatch'):
+            from .stats_db import update_assistant_message
+            update_assistant_message(prepared['asst_msg_id'], 'Remote Flow dispatch failed', None,
+                                     'error', only_if_pending=True)
         log.exception("durable Flow dispatch failed flow_run_id=%s step_id=%s", flow_run_id, step["step_id"])
         transition_flow_step(
             flow_run_id, step["step_id"], "running" if running else "claimed",
@@ -1096,6 +1108,8 @@ def _reconcile_durable_step(step: dict, *, startup: bool) -> bool:
         )
 
     message_status = (message or {}).get("status")
+    if message_status == 'pending' and message.get('destination'):
+        return False
     from .routes import managed
     if managed(flow_run_id) and message_status == 'done':
         from . import stats_db
@@ -1164,7 +1178,9 @@ async def recover_durable_flows(*, startup: bool = False) -> dict[str, int]:
             message = get_message(step.get('assistant_msg_id')) if step.get('assistant_msg_id') else None
             if message and message['status'] in {'done', 'error', 'cancelled'}:
                 with stats_db._connection() as conn:
-                    has_descendants = conn.execute('SELECT 1 FROM continuations WHERE parent_id=? UNION ALL SELECT 1 FROM route_requests WHERE parent_id=?', (message['id'], message['id'])).fetchone()
+                    has_descendants = message.get('destination') or conn.execute(
+                        'SELECT 1 FROM continuations WHERE parent_id=? UNION ALL SELECT 1 FROM route_requests WHERE parent_id=?',
+                        (message['id'], message['id'])).fetchone()
                 if has_descendants:
                     recoverable.append(step)
 
@@ -1206,6 +1222,7 @@ async def drain_stopped_flows(dispatcher, flow_run_id=None):
                 FROM flow_runs r JOIN flow_steps s USING (flow_run_id)
                 JOIN chat_messages m ON m.id=s.assistant_msg_id
                 WHERE r.status='cancelled' AND r.cancellation_reason=?
+                  AND NOT EXISTS (SELECT 1 FROM remote_turns WHERE msg_id=m.id)
                   AND (? IS NULL OR r.flow_run_id=?)
                   AND m.status IN ('pending','cancelled')
             """, (FLOW_STOP_REASON, flow_run_id, flow_run_id))

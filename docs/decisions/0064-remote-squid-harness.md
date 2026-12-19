@@ -15,7 +15,7 @@ but leaves the local conversation without the result.
 ## Decision
 
 A `squid` harness connects to a remote host independently of providers.
-In Settings, register the host address and API key once under a short
+In **Agents → Remotes**, register the host address and API key once under a short
 name such as `desk`. Discovery maps local agents on that host to aliases
 such as `desk_codex`. Refresh the host to discover changes. Neither host
 needs preconfigured topics.
@@ -45,12 +45,35 @@ transport so Shore can carry the same operations later.
   worktree, queue, native session, usage and final sync outcome. Configure
   these on the remote host. A proxy turn skips local CLI launch, worktree
   creation and promotion. The initiator records the reported usage once.
-- Key remote sessions by authenticated peer, remote agent and dynamic
-  topic. Create session state lazily. Treat the topic as an opaque label.
-  Never use it to select a filesystem path, load a remote dashboard
-  topic's settings or resume a dashboard user's session. Use the remote
-  agent's configured working environment. Ad hoc turns leave the normal
-  session untouched. Keep native session IDs on the remote host.
+- Bind new shared sessions to the authenticated peer, origin database
+  epoch, topic and execution agent UID. Allocate a fresh dotted subtopic
+  on the execution host. Inherit its root memory and configuration while
+  keeping the session separate. Legacy lanes retain opaque hashed names.
+  Ad hoc turns leave the normal session untouched. Keep native session
+  IDs on the execution host.
+
+### Stable agent identity
+
+The execution database assigns each agent a random 128-bit ID. Updating
+configuration preserves it. Deletion removes the ID, so reusing the name
+creates a fresh identity and session lane. Migration assigns IDs to existing
+agents and preserves their original name-based lane hashes. New agents
+include the ID in the lane hash alongside peer, agent name and topic.
+
+Advertise the ID in discovery and return the admitted ID in the execution
+profile. When discovery supplied an ID, pin it in the durable request.
+Reject a mismatch on a new start and require manual refresh. An authenticated
+retry of a previously accepted request still observes its original execution.
+Recheck the identity before continuing a sequence.
+
+Store the verified ID with each mirror and inherit it on child turns.
+The execution database epoch and agent ID form the reporting identity.
+Resolve the current display alias from cached discovery when reading stats.
+Keep original transcript names intact. When the identity is retired or
+disconnected, use a destination label with an identity suffix. Historical
+turns without an ID stay in a separate legacy group by destination and
+database epoch. An old alias cannot prove which agent ran a past turn.
+Older peers continue to accept unpinned requests until upgraded and refreshed.
 
 ### Provider policy and account identity
 
@@ -60,7 +83,8 @@ topic, an unknown provider blocks dispatch, a qualified denial wins, and a
 remote provider outside the explicit allow list requires one-time human
 approval. The remote verifies the expected provider for new execution.
 Retain the database identity pin after disconnect so a different host
-cannot inherit the same name. A new host needs a new prefix.
+cannot inherit the same name. A replacement host needs a new host name. Changing the local alias prefix
+leaves provider permissions unchanged.
 
 Compare Codex subject and workspace or dedicated Claude login and
 organization using HMAC-SHA256 keyed by the pairing credential. A local
@@ -72,14 +96,38 @@ historic attribution when the discovery cache changes. Remote-only
 readings are snapshots taken at discovery. Follow [ADR-0023](0023-quota-deltas-are-observational.md)
 for overlapping usage. Do not attach a local quota delta to a remote turn.
 
+### Native subscription matching
+
+Discovery and execution profiles include `subscription_harness`. Manual
+choices require equal, known harnesses across gauges. The gauge retrieves
+usage independently.
+
+| Remote provider | Local provider | Derived subscription harnesses | Manual candidate if identity is unavailable |
+|---|---|---|---|
+| Claude with `claude` gauge | Enterprise Claude with `squid` gauge | Both `claudecode` | Yes |
+| Enterprise Claude with `squid` gauge | Enterprise Codex with `squid` gauge | `claudecode` and `codex` | No |
+
+Derive this value on the host that owns the provider. Squid already uses
+`Provider.subscription_harness` to select the native login CLI from
+subscription settings and supported APIs. An API-compatible custom endpoint
+can speak the same protocol. A missing value on both sides therefore gives
+no evidence of a shared service. Keep the existing gauge rule for older
+peers that omit the field until they are upgraded and refreshed.
+
+An agent’s configured harness and provider still determine how it runs.
+A matching subscription harness alone must never merge accounts, pool
+cooldowns or grant access. Require a matching fingerprint for automatic
+sharing. Allow explicit selection only when the remote identity is
+unavailable. Recheck compatibility on refresh and at execution.
+
 ### Harness contract
 
 The local Squid can be an always-on cloud VM and the remote host a
-desktop. The VM owns conversation history. Neither host needs to
+desktop. Both hosts retain the linked transcript. Neither host needs to
 replicate its database.
 
-- Local Squid assembles the prompt with approved topic memory and selected
-  context. Send it with the target agent, topic, ad hoc flag, expected
+- Local Squid assembles the prompt with selected context. Topic memory
+  stays local to each host. Send it with the target agent, topic, ad hoc flag, expected
   provider and unique request ID. Model and effort come from the remote
   configuration. Exclude environment variables, credentials and unrelated
   history.
@@ -94,6 +142,93 @@ replicate its database.
 - By default, edits, commands, tests and authorized Git operations happen
   on the desktop. A displayed diff does not change the VM's checkout.
   Never resolve remote tool paths against local files.
+
+### Remote continuation replay
+
+An initiating observer opts into sequence tracking on the initial v1
+request. Only an admitted root with this capability can receive a peer
+continuation credential. The execution host retains the original peer
+identity, provider and any file-based grant digest. Recheck the live key
+or file grant, agent, provider and repository scope at child admission
+and launch. Only bounded isolated steps are allowed. Keep the peer owner
+separate from human, Watch and Flow authority. Do not grant history,
+routing, scheduling, publication or backing-repository operations.
+
+Poll the original authenticated request until its completion gate resolves
+and a successor is linked or the sequence ends. Send only the declared
+step prompt and child ID alongside the final frame. A child observer
+replays the root request in observe-only mode and must prove the child
+belongs to that root through the execution host's continuation table.
+Never select by topic alone. A child requires a sequence-capable peer.
+
+The initiator atomically records the child prompt, pending response,
+parent link, inherited reporting mapping and independent cursor before
+finishing the parent. A repeated link resolves to the same local turn.
+Startup resumes pending observers, including children completed while
+offline. The normal filtered event stream supplies tools, usage and final
+content. Preserve child usage through replay expiry. The initiator creates
+no runnable continuation. Cancellation freezes pending successors on the
+execution host. A failed result or sync stops advancement and is reflected
+in the mirrored status.
+
+### Remote loops, Flows and Watches
+
+The execution host owns execution. The initiating host owns orchestration.
+A v1 request may carry `loop_passes` (1–31) with a loop prompt, or
+`automation` set to `flow` or `watch`, but not both. Each requires the
+agent UID, provider and an HMAC revision of the agent's harness, model,
+effort, cwd, home mode and runtime fingerprint. The revision is keyed by
+the pairing token, so it does not expose these settings. The execution host
+refuses the request if any part differs. It also refuses it if the agent
+changes during admission. The worker checks the admitted runtime fingerprint
+when it dequeues the request and again before launch, even without a topic
+provider policy. Loops require a sequence-capable peer and a
+one-shot agent. The execution host runs the passes under the peer owner.
+Each pass inherits a local digest of the admitted settings and the runtime
+fingerprint. A changed or missing pin blocks further passes, including
+after restart.
+
+The initiator stores a local revision for each remote member. It hashes the
+endpoint, host identity, agent UID, provider and profile revision. Flow
+steps store it as `peer_revision` and recheck it before preparation and
+again before dispatch. Watch grants store it as `agent_revision`, so the
+normal authorization check pauses the Watch when it changes. A Watch
+consumes its run grant after observation and before disclosure. It polls
+authorization during the turn and cancels the remote turn if the grant is
+withdrawn. Reconnect recovery rechecks authorization before starting an
+unacknowledged Watch request. A Flow or Watch turn finishes only after the
+execution host's completion gate resolves. A failed gate marks the mirrored
+answer as failed. Stopping a Flow or Watch sets the remote cancel flag
+instead of locally cancelling the pending answer. Automation turns cannot
+link peer continuations or publish local tasks. Usage is recorded once on
+each host. The initiator labels each turn's stats with its reporting
+provider.
+
+### Shared direct conversations
+
+Negotiate `shared` and `replay` over the authenticated peer socket for
+named keys. New sessioned direct requests pin the origin epoch and agent
+UID. Reserve an execution topic using the normalized key label as suffix,
+inserting a numeric component before it on collision. Persist the opaque
+conversation ID on both hosts. Keep pre-upgrade sessions on their old lanes.
+
+The execution host queues both authors through the same topic and agent
+FIFO. It evaluates desktop memory, code roots and provider policy at the
+dotted topic. The initiating host independently authorizes its own outbound
+prompts. Receiving history performs no dispatch or provider approval.
+
+Only explicitly enrolled desktop human turns and eligible isolated children
+enter the reverse feed. Verify key, origin epoch, conversation and live
+agent UID for listing, reads and cancellation. Bind imported prompt,
+assistant placeholder, execution identity, accounting mapping and position
+in one transaction. Reuse the existing filtered event observer and durable
+event cursor. Do not send native sessions, private launch instructions or
+credentials. Disconnects and revocation cannot retract delivered history.
+
+The composer reads `/config/peers/conversation` for its selected route.
+Both ends consider a link connected for ten seconds after an authenticated
+feed exchange. This is a liveness indication, not a delivery receipt.
+See the [implemented design and limits](../plans/adr-0064-shared-conversations.md).
 
 ### Optional shared workspace (future extension)
 
@@ -136,7 +271,7 @@ weaken browser origin checks or expose a general HTTP proxy.
 
 Each named API key grants discovery and start for all current and future
 local agents. Exclude proxy aliases. Scope observation, replay and cancellation
-to that key’s own turns. Show a new key once and store its digest on the
+to that key’s own turns and explicitly linked desktop turns. Show a new key once and store its digest on the
 issuer. Store the outgoing credential in the client’s private instance
 credential database. Verify TLS and bind the connection to the host database
 identity so certificate renewal does not require manual fingerprint updates.
@@ -180,6 +315,14 @@ sequences, supported event types, display-only remote tools and known final
 states. On a transient database lock, resume observation from the durable
 cursor. Report unexpected tracking failures locally without claiming the
 remote execution failed.
+
+Use the execution database epoch and remote assistant message ID as the
+execution identity. Serialize the first claim and its account mapping in
+one transaction. Reject a second local turn claiming that execution before
+mirroring any events. An identical numeric ID in another epoch is independent.
+Pin the reporting prefix when registering a new turn. Older pending rows
+without a saved prefix fall back to the pairing available during replay.
+Read historical provider and model fields from the recorded stats event.
 
 Store the latest peer stats event with its original sequence and timestamp
 in the same transaction as the event. Include that record when the event
@@ -227,10 +370,17 @@ For the default mode, use two isolated Squid instances and a deterministic test 
 the three messages above work with one alias and no preconfigured remote
 topics. Check that only the remote checkout changes, ad hoc turns isolate,
 and a second peer using the same topic cannot resume the first peer’s
-session. Verify that a matching dashboard topic has no effect. Drop the connection
+session. Verify root memory inheritance and isolation from existing dashboard sessions. Drop the connection
 before acknowledgement and during streaming, restart the client, and force
 replay expiry. Assert one remote execution and one local final answer.
 Exercise cancellation racing completion and a remote sync conflict.
+`tests/test_remote_squid.py::test_peer_recovery` runs two isolated
+instances over TLS. It covers recovery after a client kill and event-log
+expiry, as well as cancellation and follow-on sequences that succeed, fail
+or are cancelled. It also covers a remote loop that stops after two of three
+requested passes and a two-member remote Flow handoff with per-turn usage. `test_remote_watch_grant_and_usage` covers
+remote Watch agents and Flows. It also checks that agent replacement or
+grant revocation stops a run before it connects.
 
 Verify that revoked credentials, changed host identities, unknown agents,
 other peers' turn IDs and recursive aliases fail closed. Check that snapshots

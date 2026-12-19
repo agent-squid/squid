@@ -37,7 +37,7 @@ def _digest(value):
 
 def successors_enabled(encoded):
     try:
-        return json.loads(encoded).get('kind') in {'human', 'human_flow', 'watch', 'route'}
+        return json.loads(encoded).get('kind') in {'human', 'human_flow', 'watch', 'route', 'peer'}
     except (TypeError, ValueError, AttributeError):
         return False
 
@@ -106,6 +106,9 @@ def capture(conn, parent_id, *, service=None):
     from .routes import capture_owner, request_for_flow
     if parent['flow_run_id'] and request_for_flow(conn, parent['flow_run_id']):
         return capture_owner(conn, parent)
+    if parent['source'] == 'peer':
+        from .peer_sequences import owner
+        return owner(conn, parent)
     if parent['source'] == 'watch':
         return _watch(conn, parent, service or _service)
     if parent['flow_run_id']:
@@ -138,7 +141,7 @@ def valid(conn, encoded, *, topic, agent, service=None):
     """Recheck persisted provenance; missing/unknown owners never gain authority."""
     try:
         owner = json.loads(encoded)
-        if (not isinstance(owner, dict) or owner.get('kind') not in {'human', 'human_flow', 'watch', 'route'}
+        if (not isinstance(owner, dict) or owner.get('kind') not in {'human', 'human_flow', 'watch', 'route', 'peer'}
                 or owner.get('topic') != topic or owner.get('agent') != agent):
             return False
         current = capture(conn, owner.get('parent_id'), service=service)

@@ -16,16 +16,19 @@ from . import instance_auth, stats_db
 from .config import _cfg
 
 router = APIRouter(prefix="/config/peers")
+ALIAS_PREFIX = re.compile(r"[a-zA-Z0-9_]{1,41}")
 KEY = re.compile(r"sqd_([a-f0-9]{24})_[a-f0-9]{64}")
 
 
 @contextmanager
-def store():
+def store(*, write=False):
     with instance_auth.instance_credentials()._connect() as conn:
         conn.row_factory = sqlite3.Row
         # CLI callers and isolated tests may open the store before server startup.
-        if not conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='peer_profiles'").fetchone():
+        if not conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='peer_aliases'").fetchone():
             _create_tables(conn)
+        if write and not conn.in_transaction:
+            conn.execute("BEGIN IMMEDIATE")
         yield conn
 
 
@@ -39,6 +42,8 @@ def _create_tables(conn):
     conn.execute("""CREATE TABLE IF NOT EXISTS peer_profiles (
         prefix TEXT PRIMARY KEY, epoch TEXT NOT NULL, profiles TEXT NOT NULL,
         mappings TEXT NOT NULL, checked TEXT NOT NULL)""")
+    conn.execute("""CREATE TABLE IF NOT EXISTS peer_aliases (
+        prefix TEXT PRIMARY KEY, stem TEXT NOT NULL, overrides TEXT NOT NULL)""")
     if conn.execute("SELECT 1 FROM peer_hosts WHERE prefix NOT IN (SELECT prefix FROM peer_profiles)").fetchone():
         conn.execute("""INSERT OR IGNORE INTO peer_profiles
                         SELECT prefix,epoch,'{}','{}','' FROM peer_hosts""")
@@ -89,12 +94,23 @@ def fingerprint(provider, token):
         return hmac.new(token.encode(), f"{provider.gauge.type}/{account}".encode(), "sha256").hexdigest()
 
 
+def _compatible(profile, provider):
+    if "subscription_harness" not in profile:
+        return provider.gauge.type == profile.get("gauge")
+    harness = profile["subscription_harness"]
+    return bool(harness) and harness == provider.subscription_harness
+
+
 def match_profile(profile, token, manual=None, *, fingerprints=None):
     from .providers import PROVIDERS
     account = profile.get("account")
     if fingerprints is None:
         fingerprints = {}
     for name, provider in list(PROVIDERS.items()):
+        if not account:
+            if name == manual and _compatible(profile, provider):
+                return name
+            continue
         if provider.gauge.type != profile.get("gauge"):
             continue
         if account:
@@ -104,28 +120,27 @@ def match_profile(profile, token, manual=None, *, fingerprints=None):
                 fingerprints[name] = fingerprint(provider, token)
             if fingerprints[name] == account:
                 return name
-        if not account and name == manual:
-            return name
     return None
 
 
-def manual_target(record, agent, provider, gauge):
+def manual_target(record, agent, provider, execution):
     """Only use a mapping for the remote provider and meter it was made for."""
     from .providers import get_provider
     if not provider or record.get("providers", {}).get(agent) != provider:
         return None
     profile = record.get("profiles", {}).get(agent, {})
-    if profile.get("account") or not gauge or profile.get("gauge") != gauge:
+    if (profile.get("account") or execution.get("account") or not execution.get("gauge")
+            or profile.get("gauge") != execution["gauge"]):
         return None
     name = record.get("mappings", {}).get(agent)
     local = get_provider(name) if name else None
-    return name if local and local.gauge.type == gauge else None
+    return name if local and _compatible(profile, local) and _compatible(execution, local) else None
 
 
 def turn_mapping(mid):
     with stats_db._connection() as conn:
-        row = conn.execute("SELECT p.local_provider, p.account, r.endpoint, r.principal, "
-                           "json_extract(r.payload,'$.provider') AS provider FROM remote_progress p "
+        row = conn.execute("SELECT p.local_provider, p.account, r.endpoint, r.principal, r.agent_uid, "
+                           "json_extract(r.payload,'$.provider') AS provider, json_extract(r.payload,'$.reverse') AS reverse FROM remote_progress p "
                            "JOIN remote_turns r USING(msg_id) WHERE msg_id=?", (mid,)).fetchone()
     if not row or not row["local_provider"]:
         return {}
@@ -135,15 +150,53 @@ def turn_mapping(mid):
     record = outgoing(host)
     if not record or identity(record) != row["principal"]:
         return {}
+    if row["agent_uid"] and record.get("profiles", {}).get(agent, {}).get("agent_uid") != row["agent_uid"]:
+        return {}
     name = row["local_provider"]
     if row["account"]:
-        if fingerprint(get_provider(name), record["token"]) != row["account"]:
+        salt = "shared/" + hashlib.sha256(record["token"].encode()).hexdigest() if row["reverse"] else record["token"]
+        if fingerprint(get_provider(name), salt) != row["account"]:
             return {}
     else:
-        gauge = record["profiles"].get(agent, {}).get("gauge")
-        if manual_target(record, agent, row["provider"], gauge) != name:
+        profile = record["profiles"].get(agent, {})
+        if manual_target(record, agent, row["provider"], profile) != name:
             return {}
     return {"provider": name}
+
+
+@router.get("/conversation")
+def conversation(topic: str, agent: str = ""):
+    """Expose only the selected route's labels and recent feed activity."""
+    from . import peer_conversations, peer_replay, remote_squid
+    link = peer_conversations.lookup(topic)
+    if link and (not agent or agent == link["agent"]):
+        with stats_db._connection() as conn:
+            if not conn.execute("SELECT 1 FROM peer_conversation_turns WHERE conversation_id=? LIMIT 1",
+                                (link["id"],)).fetchone():
+                return {}
+        try:
+            name = peer_conversations.peer_label(link["peer"])
+        except PermissionError:
+            return dict(host="This host", topic=link["origin_topic"], status="Revoked")
+        valid = stats_db.peer_agent(link["agent"]).get("uid") == link["agent_uid"]
+        return dict(host="This host", peer=name, topic=link["origin_topic"],
+                    status="Connected" if valid and peer_replay.connected(link["id"]) else "Offline")
+    endpoint = destinations().get(agent)
+    if not endpoint:
+        return {}
+    host, name = endpoint.split("/")
+    record = outgoing(host)
+    if not record:
+        return {}
+    uid = record["profiles"].get(name, {}).get("agent_uid")
+    with stats_db._connection() as conn:
+        row = conn.execute("""SELECT id, remote_topic FROM remote_conversations
+            WHERE principal=? AND agent_uid=? AND topic=? AND endpoint=?""",
+            (remote_squid.identity(record), uid, topic, endpoint)).fetchone()
+    if not row:
+        return {"pending": True}
+    return dict(host=host, topic=row["remote_topic"],
+                status="Connected" if peer_replay.connected(row["id"]) else "Offline")
 
 
 @router.get("/turn/{mid}")
@@ -160,14 +213,109 @@ def outgoing(host):
                     token=row["token"], epoch=row["epoch"], providers=json.loads(row["agents"]))
 
 
+def _alias(agent, stem, overrides):
+    override = overrides.get(agent, {})
+    return {"name": override.get("name", stem + agent), "enabled": override.get("enabled", True)}
+
+
+def _hosts(conn):
+    rows = conn.execute("SELECT host,prefix,agents,stem,overrides FROM peer_hosts "
+                        "LEFT JOIN peer_aliases USING(prefix) ORDER BY prefix")
+    for row in rows:
+        stem = row["stem"] or row["prefix"] + "_"
+        overrides = json.loads(row["overrides"] or "{}")
+        agents = list(json.loads(row["agents"]))
+        aliases = {agent: _alias(agent, stem, overrides) for agent in agents}
+        yield dict(host=row["host"], prefix=row["prefix"], agents=agents,
+                   aliasPrefix=stem, aliases=aliases)
+
+
 def hosts():
     with store() as conn:
-        rows = conn.execute("SELECT host,prefix,agents FROM peer_hosts ORDER BY prefix").fetchall()
-    return [dict(host=r["host"], prefix=r["prefix"], agents=list(json.loads(r["agents"]))) for r in rows]
+        return list(_hosts(conn))
+
+
+def reporting_aliases():
+    """Use one snapshot of the manual discovery cache for each statistics query."""
+    labels = {}
+    with store() as conn:
+        for host in _hosts(conn):
+            row = conn.execute("SELECT epoch,profiles FROM peer_profiles WHERE prefix=?",
+                               (host["prefix"],)).fetchone()
+            if row:
+                for agent, profile in json.loads(row["profiles"]).items():
+                    if profile.get("agent_uid") and agent in host["aliases"]:
+                        labels[row["epoch"], profile["agent_uid"]] = host["aliases"][agent]["name"]
+    return labels
 
 
 def destinations():
-    return {f"{h['prefix']}_{agent}": f"{h['host']}/{agent}" for h in hosts() for agent in h["agents"]}
+    return {alias["name"]: f"{h['host']}/{agent}" for h in hosts()
+            for agent, alias in h["aliases"].items() if alias["enabled"]}
+
+
+def _reserved_names():
+    configured = _cfg.get("remote_agents")
+    names = set(configured) if isinstance(configured, dict) else set()
+    names.update(item["name"] for item in stats_db.list_agents())
+    return names
+
+
+def _conflict(conn, prefix, agents, stem, overrides, names):
+    for other in _hosts(conn):
+        if other["prefix"] != prefix:
+            names.update(alias["name"] for alias in other["aliases"].values())
+    for agent in agents:
+        name = _alias(agent, stem, overrides)["name"]
+        if name in names:
+            return JSONResponse({"error": f"Agent @{name} already exists. Choose another alias or prefix."}, 409)
+        names.add(name)
+    return None
+
+
+@router.post("/aliases")
+def edit_alias(body: dict):
+    prefix, agent, name, enabled = (body.get(k) for k in ("prefix", "agent", "name", "enabled"))
+    new_stem = body.get("aliasPrefix")
+    if not isinstance(prefix, str):
+        return JSONResponse({"error": "Invalid host name."}, 400)
+    if new_stem is not None:
+        if not isinstance(new_stem, str) or not ALIAS_PREFIX.fullmatch(new_stem):
+            return JSONResponse({"error": "Use letters, digits or underscores for the alias prefix."}, 400)
+    elif not isinstance(agent, str) or not isinstance(name, str) or not isinstance(enabled, bool):
+        return JSONResponse({"error": "Invalid alias settings."}, 400)
+    names = _reserved_names()
+    with store(write=True) as conn:
+        row = conn.execute("SELECT agents,stem,overrides FROM peer_hosts LEFT JOIN peer_aliases USING(prefix) "
+                           "WHERE prefix=?", (prefix,)).fetchone()
+        agents = json.loads(row["agents"]) if row else {}
+        if not row or (new_stem is None and agent not in agents):
+            return JSONResponse({"error": "This remote agent is no longer available."}, 409)
+        stem = row["stem"] or prefix + "_"
+        overrides = json.loads(row["overrides"] or "{}")
+        if new_stem is not None:
+            # Older disabled defaults stored the full name. Only explicit
+            # overrides should stay fixed when the host prefix changes.
+            for key, alias in overrides.items():
+                if not alias["enabled"] and not alias.get("custom") and alias.get("name") == stem + key:
+                    alias.pop("name")
+                elif "name" in alias:
+                    alias["custom"] = True
+            stem = new_stem
+        else:
+            current = _alias(agent, stem, overrides)
+            if name != current["name"] and not re.fullmatch(r"[a-zA-Z0-9_]+", name):
+                return JSONResponse({"error": "Use letters, digits or underscores for the alias."}, 400)
+            if name != stem + agent or (name == current["name"] and overrides.get(agent, {}).get("custom")):
+                overrides[agent] = dict(name=name, enabled=enabled, custom=True)
+            elif enabled:
+                overrides.pop(agent, None)
+            else:
+                overrides[agent] = dict(enabled=False)
+        if error := _conflict(conn, prefix, agents, stem, overrides, names):
+            return error
+        conn.execute("INSERT OR REPLACE INTO peer_aliases VALUES (?,?,?)", (prefix, stem, json.dumps(overrides)))
+    return {"ok": True}
 
 
 @router.get("")
@@ -189,12 +337,12 @@ def settings():
             name = match_profile(profile, record["token"], record["mappings"].get(agent),
                                  fingerprints=fingerprints)
             choices = [] if profile.get("account") else [
-                key for key, provider in PROVIDERS.items() if provider.gauge.type == profile.get("gauge")]
+                key for key, provider in PROVIDERS.items() if _compatible(profile, provider)]
             pool = profile.get("account") or record["providers"].get(agent)
             used = profile.get("used") if pool not in seen_accounts else None
             if used is not None:
                 seen_accounts.add(pool)
-            item["accounts"][agent] = dict(local=name, choices=choices, used=used,
+            item["accounts"][agent] = dict(local=name, choices=choices, used=used, gauge=profile.get("gauge"),
                                             changed=profile.get("changed", False))
     return {"keys": keys, "hosts": items}
 
@@ -202,20 +350,25 @@ def settings():
 @router.post("/mapping")
 def map_account(body: dict):
     from .providers import get_provider
-    prefix, agent, name = (body.get(k) for k in ("prefix", "agent", "provider"))
-    if not all(isinstance(x, str) for x in (prefix, agent, name)):
+    prefix, remote, gauge, name = (body.get(k) for k in ("prefix", "remote", "gauge", "provider"))
+    if not all(isinstance(x, str) for x in (prefix, remote, gauge, name)) or not remote or not gauge:
         return JSONResponse({"error": "Invalid account mapping."}, 400)
-    with store() as conn:
+    with store(write=True) as conn:
         row = conn.execute("SELECT * FROM peer_profiles JOIN peer_hosts USING(prefix,epoch) WHERE prefix=?", (prefix,)).fetchone()
-        profile = json.loads(row["profiles"]).get(agent) if row else None
-        if (not profile or profile.get("account") or (name and
-                (not get_provider(name) or get_provider(name).gauge.type != profile.get("gauge")))):
+        agents = json.loads(row["agents"]) if row else {}
+        profiles = json.loads(row["profiles"]) if row else {}
+        targets = [agent for agent, profile in profiles.items()
+                   if agents.get(agent) == remote and profile.get("gauge") == gauge and not profile.get("account")]
+        local = get_provider(name) if name else None
+        if not targets or (name and (not local or any(
+                not _compatible(profiles[a], local) for a in targets))):
             return JSONResponse({"error": "Refresh the host and check the provider."}, 409)
         mappings = json.loads(row["mappings"])
-        if name:
-            mappings[agent] = name
-        else:
-            mappings.pop(agent, None)
+        for agent in targets:
+            if name:
+                mappings[agent] = name
+            else:
+                mappings.pop(agent, None)
         conn.execute("UPDATE peer_profiles SET mappings=? WHERE prefix=?", (json.dumps(mappings), prefix))
     return {"ok": True}
 
@@ -247,6 +400,7 @@ def revoke(kid: str):
 def remove(prefix: str):
     with store() as conn:
         conn.execute("DELETE FROM peer_hosts WHERE prefix=?", (prefix,))
+        conn.execute("DELETE FROM peer_aliases WHERE prefix=?", (prefix,))
         # Retain only the identity pin so a replacement cannot inherit topic permissions.
         conn.execute("UPDATE peer_profiles SET profiles='{}', mappings='{}', checked='' WHERE prefix=?", (prefix,))
     return {"ok": True}
@@ -266,10 +420,16 @@ async def discover(host, token):
         profiles = hello.get("profiles", {})
         if not isinstance(profiles, dict) or any(
                 k not in agents or not isinstance(v, dict) or not isinstance(v.get("gauge"), str)
+                or ("revision" in v and not re.fullmatch("[a-f0-9]{64}", v["revision"]))
+                or ("agent_uid" in v and not re.fullmatch("[a-f0-9]{32}", v["agent_uid"]))
                 or (v.get("account") is not None and not re.fullmatch("[a-f0-9]{64}", v["account"]))
                 for k, v in profiles.items()):
             raise ValueError
-        profiles = {k: {field: v.get(field) for field in ("account", "gauge", "used")} for k, v in profiles.items()}
+        profiles = {k: {field: v.get(field) for field in ("account", "gauge", "used", "subscription_harness", "agent_uid", "revision")
+                        if field in v} for k, v in profiles.items()}
+        ids = [v["agent_uid"] for v in profiles.values() if "agent_uid" in v]
+        if len(ids) != len(set(ids)):
+            raise ValueError
         return hello["epoch"], agents, profiles
 
 
@@ -280,7 +440,11 @@ async def add(body: dict):
     if not isinstance(prefix, str) or not re.fullmatch("[a-z0-9-]{1,40}", prefix):
         return JSONResponse({"error": "Use lowercase letters, digits or hyphens for the host name."}, 400)
     with store() as conn:
-        saved = conn.execute("SELECT * FROM peer_hosts WHERE prefix=?", (prefix,)).fetchone()
+        saved = conn.execute("SELECT peer_hosts.*, profiles FROM peer_hosts "
+                             "JOIN peer_profiles USING(prefix,epoch) WHERE prefix=?", (prefix,)).fetchone()
+    requested_stem = body.get("aliasPrefix") or prefix.replace("-", "_") + "_"
+    if not isinstance(requested_stem, str) or not ALIAS_PREFIX.fullmatch(requested_stem):
+        return JSONResponse({"error": "Use letters, digits or underscores for the alias prefix."}, 400)
     if body.get("refresh") is True and saved:
         host, token = saved["host"], saved["token"]
     else:
@@ -296,36 +460,62 @@ async def add(body: dict):
             return JSONResponse({"error": "Enter a hostname with an optional port."}, 400)
     try:
         epoch, agents, profiles = await discover(host, token)
-        configured = _cfg.get("remote_agents")
-        names = set(configured) if isinstance(configured, dict) else set()
-        names.update(item["name"] for item in stats_db.list_agents())
-        if any(f"{prefix}_{agent}" in names for agent in agents):
-            return JSONResponse({"error": "Agent name already in use. Choose another host name."}, 409)
-        with store() as conn:
+        names = _reserved_names()
+        with store(write=True) as conn:
             previous = conn.execute("SELECT * FROM peer_profiles WHERE prefix=?", (prefix,)).fetchone()
             if previous and previous["epoch"] != epoch:
                 return JSONResponse({"error": "This name belongs to a different host. Use a new name and authorize its providers."}, 409)
+            alias_row = conn.execute("SELECT stem,overrides FROM peer_aliases WHERE prefix=?", (prefix,)).fetchone()
+            stem = (alias_row["stem"] if alias_row else prefix + "_") if saved else requested_stem
+            overrides = json.loads(alias_row["overrides"]) if alias_row else {}
+            if error := _conflict(conn, prefix, agents, stem, overrides, names):
+                return error
             mappings = {}
             if saved:
                 if epoch != saved["epoch"]:
                     return JSONResponse({"error": "Host identity changed. Verify the host before reconnecting."}, 409)
+                # A login or meter can change without changing the agent list.
+                if not previous or previous["profiles"] != saved["profiles"]:
+                    return JSONResponse({"error": "The connection changed during refresh."}, 409)
                 old_profiles = json.loads(previous["profiles"])
                 old_agents = json.loads(saved["agents"])
                 for agent, profile in profiles.items():
                     if agent in old_agents and (old_agents[agent] != agents[agent] or
-                            old_profiles.get(agent, {}).get("account") != profile.get("account")):
+                            any(old_profiles.get(agent, {}).get(field) != profile.get(field)
+                                for field in ("account", "agent_uid", "subscription_harness", "gauge"))):
                         profile["changed"] = True
-                mappings = {k: v for k, v in json.loads(previous["mappings"]).items()
-                            if k in profiles and not profiles[k].get("account")
-                            and old_profiles.get(k, {}).get("gauge") == profiles[k]["gauge"]
-                            and agents[k] == old_agents.get(k)}
-                changed = conn.execute("UPDATE peer_hosts SET agents=? WHERE prefix=? AND token=? AND host=?",
-                                       (json.dumps(agents), prefix, token, host))
+                # Inherit a provider choice on discovery only when old agents agree.
+                previous_mappings = json.loads(previous["mappings"])
+                choices = {}
+                for agent, profile in old_profiles.items():
+                    if not profile.get("account") and old_agents.get(agent):
+                        group = (old_agents[agent], profile.get("gauge"))
+                        choices.setdefault(group, set()).add(previous_mappings.get(agent))
+                for agent, profile in profiles.items():
+                    if profile.get("account") or not agents[agent]:
+                        continue
+                    group = (agents[agent], profile["gauge"])
+                    options = choices.get(group, set())
+                    if len(options) == 1:
+                        target = next(iter(options))
+                    elif old_agents.get(agent) == group[0] and old_profiles.get(agent, {}).get("gauge") == group[1]:
+                        target = previous_mappings.get(agent)
+                    else:
+                        continue
+                    from .providers import get_provider
+                    local = get_provider(target) if target else None
+                    if local and _compatible(profile, local):
+                        mappings[agent] = target
+                # Discovery runs outside the transaction. Reject a stale provider list
+                # rather than pairing it with another refresh's quota mappings.
+                changed = conn.execute("UPDATE peer_hosts SET agents=? WHERE prefix=? AND token=? AND host=? AND agents=?",
+                                       (json.dumps(agents), prefix, token, host, saved["agents"]))
                 if not changed.rowcount:
                     return JSONResponse({"error": "The connection changed during refresh."}, 409)
             else:
                 conn.execute("INSERT INTO peer_hosts VALUES(?,?,?,?,?)",
                              (host, prefix, token, epoch, json.dumps(agents)))
+                conn.execute("INSERT INTO peer_aliases VALUES (?,?,?)", (prefix, stem, "{}"))
             conn.execute("INSERT OR REPLACE INTO peer_profiles VALUES(?,?,?,?,strftime('%Y-%m-%dT%H:%M:%SZ','now'))",
                          (prefix, epoch, json.dumps(profiles), json.dumps(mappings)))
     except sqlite3.IntegrityError:

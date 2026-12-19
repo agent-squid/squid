@@ -45,7 +45,8 @@ def configure(service, api_url=None):
 
 async def run(runner, prompt, *, persistent=False, shell=False, request_text=None, continuation_scope=None, on_launch=None, **kwargs):
     from .remote_squid import peer_lane
-    remote = peer_lane(kwargs.get("topic"))
+    from .peer_conversations import remote_origin
+    remote = peer_lane(kwargs.get("topic")) or remote_origin(kwargs.get("topic"), kwargs.get("msg_id"))
     service = None if remote else _service
     turn = None
     continuation_token = None
@@ -73,20 +74,25 @@ async def run(runner, prompt, *, persistent=False, shell=False, request_text=Non
     plain_request = not shell and not original_request.lstrip().startswith('/')
     inject_notice = plain_request and not kwargs.get('resume_session_id')
     try:
-        if _api_url and not remote and not persistent and not shell:
+        if _api_url and not persistent and not shell:
             from . import continuations
             continuation_token = await call(continuations.mint, kwargs.get('msg_id'), continuation_scope,
                                             kwargs.get('response_timeout'))
-            if not continuation_token:
+            if not continuation_token and not remote:
                 history_token = await call(continuations.mint, kwargs.get('msg_id'), continuation_scope,
                                            kwargs.get('response_timeout'), history_only=True)
             if history_token:
                 env.update(SQUID_API_URL=_api_url, SQUID_HISTORY_TOKEN=history_token)
-            if (continuation_token or history_token) and inject_notice:
+            if not remote and (continuation_token or history_token) and inject_notice:
                 if not await call(continuations.sequence_step, kwargs.get('msg_id')):
                     prepend_notice('history')
             if continuation_token:
                 env.update(SQUID_API_URL=_api_url, SQUID_CONTINUE_TOKEN=continuation_token)
+                if remote and not await call(continuations.sequence_step, kwargs.get('msg_id')):
+                    command = quote(str(executable)) if executable else 'agentsquid'
+                    prompt = (f'Use {command} continue --help for requested follow-on work on this host. '
+                              'Only isolated steps are authorized. No Git, scheduled, or publication steps.\n\n' + prompt)
+            if continuation_token and not remote:
                 from .routes import settings as route_settings
                 if inject_notice and route_settings()['enabled']:
                     prepend_notice('routes')
@@ -115,7 +121,8 @@ async def run(runner, prompt, *, persistent=False, shell=False, request_text=Non
                 instructions=instructions,
                 transport='cli',
                 operations=[item for item in catalog()
-                            if continuation_token or (history_token and item['name'] in HISTORY_OPERATIONS)],
+                            if (continuation_token and (not remote or item['name'].startswith('continuation_')))
+                            or (history_token and item['name'] in HISTORY_OPERATIONS)],
                 watch_operations=sorted(policy.operations) if turn else [],
             ))
         kwargs['backend_env'] = env

@@ -228,8 +228,8 @@ def pairing_page():
   </header>
   <section>
     <form id="pair-link-form">
-      <label for="pair-link">Pairing link</label>
-      <input id="pair-link" type="url" required autocomplete="off" autocapitalize="none" spellcheck="false">
+      <label for="pair-link">Pairing key or link</label>
+      <input id="pair-link" type="text" required autocomplete="off" autocapitalize="none" spellcheck="false">
       <button type="submit">Connect</button>
     </form>
   </section>
@@ -237,7 +237,7 @@ def pairing_page():
     <h2>On the Squid host</h2>
     <ol>
       <li>Run <code>agentsquid pair-browser</code> in a terminal.</li>
-      <li>Open the link it prints or paste it above within five minutes.</li>
+      <li>Within five minutes, open the printed link or paste the link or key above.</li>
     </ol>
   </section>
   <section>
@@ -249,9 +249,9 @@ def pairing_page():
   </section>
   <section>
     <h2>Locked out remotely?</h2>
-    <p>SSH to the Squid host and forward its Squid port to localhost. Run
-    <code>agentsquid pair-browser</code> there, then open the printed localhost
-    link on your computer while the tunnel is connected.</p>
+    <p>SSH to the Squid host and run <code>agentsquid pair-browser</code>.
+    Paste the printed link or the key after <code>#code=</code> here.
+    Check that this page is on your trusted Squid address first.</p>
   </section>
 </main>
 <script nonce="{nonce}">
@@ -260,12 +260,18 @@ def pairing_page():
   const button = form.querySelector('button');
   const status = document.getElementById('status');
 
-  function pairingCode(url) {{
-    return new URLSearchParams(url.hash.slice(1)).get('code');
+  function pairingCode(value) {{
+    const hash = value.indexOf('#');
+    if (hash === -1) return value;
+    return new URLSearchParams(value.slice(hash + 1)).get('code');
   }}
 
   async function exchange(code) {{
     if (button.disabled) return;
+    if (!code || !/^[A-Za-z0-9_-]{{43}}$/.test(code)) {{
+      status.textContent = 'Paste a Squid pairing key or link.';
+      return;
+    }}
     button.disabled = true;
     status.textContent = 'Pairing browser…';
     try {{
@@ -279,7 +285,7 @@ def pairing_page():
         location.replace('/');
         return;
       }}
-      status.textContent = 'Pairing failed. The link may be invalid, expired, or already used. Generate a fresh link.';
+      status.textContent = 'Pairing failed. The key may be invalid, expired, or already used. Generate a fresh link.';
     }} catch {{
       status.textContent = 'Could not reach Squid. Try again.';
     }}
@@ -288,30 +294,10 @@ def pairing_page():
 
   form.addEventListener('submit', event => {{
     event.preventDefault();
-    let link;
-    try {{
-      link = new URL(input.value.trim());
-    }} catch {{
-      status.textContent = 'Paste the full Squid pairing link.';
-      return;
-    }}
-    const localHosts = ['localhost', '127.0.0.1'];
-    const sameLocalInstance = localHosts.includes(link.hostname)
-      && localHosts.includes(location.hostname)
-      && link.protocol === location.protocol && link.port === location.port;
-    if (link.origin !== location.origin && !sameLocalInstance) {{
-      status.textContent = 'This pairing link uses a different Squid address.';
-      return;
-    }}
-    const code = pairingCode(link);
-    if (link.pathname !== location.pathname || !code) {{
-      status.textContent = 'Paste the full Squid pairing link.';
-      return;
-    }}
-    exchange(code);
+    exchange(pairingCode(input.value.trim()));
   }});
 
-  const code = pairingCode(location);
+  const code = pairingCode(location.hash);
   history.replaceState(null, '', location.pathname);
   if (code) exchange(code);
 </script>

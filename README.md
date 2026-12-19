@@ -218,7 +218,13 @@ or a localhost URL through an SSH tunnel.
    is used or expires.
 
 If all browser sessions expire while you are away, SSH in as the Squid OS
-user and forward the Squid port. For example, if Squid listens on port 7010:
+user and run `agentsquid pair-browser`. Verify that you are on your Squid
+HTTPS page, then paste the full link or just the key after `#code=`.
+The browser sends only the key to the current Squid address, even if the
+link points to localhost.
+
+If HTTPS is unavailable, forward the Squid port over SSH. For example,
+if Squid listens on port 7010:
 
 ```sh
 ssh -L 127.0.0.1:7010:127.0.0.1:7010 user@host
@@ -379,12 +385,13 @@ and incur charges. Check the remote host before repeating the prompt.
 **Give keys only to hosts you trust to run commands as the remote user.**
 A key allows prompts to every current and future local agent across topics.
 Agents can edit files, run commands and incur provider charges. Remote
-aliases are excluded. Each key can observe and cancel only its own turns.
+aliases are excluded. A key can observe and cancel its own turns and
+desktop turns in conversations shared with that key.
 
 1. Keep Squid on loopback. Expose the remote host through a trusted HTTPS
    proxy such as Tailscale Serve. Forward WebSockets and the HTTPS scheme
    to `/ws/peer/v1`. The connecting machine must trust the certificate.
-2. On the remote Squid, open **Settings → Remote Hosts**. Name
+2. On the remote Squid, open **Agents → Remotes**. Name
    the key after the connecting machine, select **Generate API key** and
    copy it. Squid displays the key once and stores only its hash and ID.
    Copy the key before leaving the tab. Discarding the displayed secret
@@ -393,11 +400,27 @@ aliases are excluded. Each key can observe and cancel only its own turns.
    like `desk`, the address (for example `desktop.example.ts.net`, default
    port 443), and the key. Select **Add host**. The client stores the key
    in its private instance credential database and discovers the remote
-   agents. No YAML edits or restart are required.
+   agents. Leave **Alias prefix** blank for `desk_`, or enter a literal
+   prefix like `r` for `@rcodex` or `r_` for `@r_codex`. No restart is required.
 4. Send `#project@desk_codex review the tests`. Another topic starts a
    separate session. Returning to `#project@desk_codex` resumes it. Ad hoc
    turns are separate. Use **Refresh** to update the list after agents
    change. Agent definitions and provider logins stay on the remote host.
+
+The **Agents** tab lists local and discovered agents together. Choose
+**Edit alias** to rename a remote agent locally or turn off **Enabled** to
+remove it from mentions. Disabled agents remain in the list. In **Remotes**,
+expand **Alias prefix** on a connected host to change its default prefix.
+Refresh keeps local overrides. Changing aliases leaves provider rules and
+remote definitions intact. Update saved mentions that use the old names.
+
+Renaming an alias or changing its prefix keeps the same remote sessions.
+Stats groups identified turns under the current alias, while transcript
+messages keep the name used when sent. Deleting and recreating an agent
+on the execution host gives it a new identity, even with the same name.
+Use **Agents → Remotes → Refresh** to discover its replacement. Earlier
+usage remains separate under the old destination and identity. Turns from
+older peers without verifiable IDs appear under a legacy destination label.
 
 Keys remain valid until revoked. **Disconnect** removes the saved client
 connection. **Revoke** on the issuing host invalidates the key for all
@@ -405,11 +428,70 @@ clients using it. Neither action stops work already launched. To rotate a
 key, finish pending turns, generate a replacement, reconnect with it and
 revoke the old key. A new key starts separate remote sessions.
 
-Only send context and topic memory you intend to share. Local attachments,
-shell commands, loops, Flows, Watches and shared checkouts are unsupported.
+Only select context you intend to share. Topic memory stays on its own host. Local attachments,
+shell commands and shared checkouts are unsupported.
 Existing file-based connections retain their original restrictions. Use
 a distinct host name for new aliases and avoid collisions with local agents.
 
+
+### Continue a conversation on either host
+
+Start a new regular chat from the laptop with a discovered desktop agent,
+for example `#squid@desk_codex`. With a desktop API key named `laptop`,
+the desktop creates `#squid.laptop@codex`. An occupied name becomes
+`#squid.1.laptop`, then `#squid.2.laptop`. Open the linked topic on the
+desktop to continue the same session. Existing private chats stay separate.
+
+The **Shared** line below the topic chip shows where prompts run, the
+linked topic and the connection status. **Connected** means the two Squids
+recently exchanged a sync request for this link. **Offline** can also mean
+the alias is disabled or the link is no longer available. The desktop
+shows **Revoked** when its key has been removed. Previously received
+messages remain readable.
+
+The desktop queues prompts from both sides and uses its own `#squid` memory,
+code roots and provider rules. The laptop checks its own rules when sending.
+Receiving a desktop message requires no laptop provider approval. Both sides
+can stop an active turn. Desktop prompts and replies, isolated follow-on
+steps, filtered tool activity, status and usage sync back to the laptop,
+including after a disconnect. Anything you put in a shared prompt or visible
+answer can be read on the other machine.
+
+Sharing requires two compatible versions and a named API key. Existing
+one-way sessions, file-based connections, ad hoc turns, loops, Flows and
+Watches keep their previous behavior. Use a fresh topic for a new link.
+Files, native session IDs and provider credentials stay on the execution host.
+
+### Remote follow-on steps
+
+When both hosts support continuations, a one-shot agent on the execution
+host can declare up to 30 ordered, isolated steps with `agentsquid continue`.
+That host must have worktree isolation enabled. Each step starts after
+the preceding turn succeeds and syncs. Each prompt and answer appears
+in the initiating transcript with its own tool activity, status and usage.
+Reconnecting recovers missed steps. Stop the active turn to cancel the
+remaining sequence. A failed step stops the sequence.
+
+The execution host checks the pairing, agent, provider and repository scope
+again before each step. Peer credentials cannot schedule future runs,
+request host Git or publication steps, route work or search host history.
+The initiating host only records the transcript.
+
+### Remote loops, Flows and Watches
+
+Prompt loops, Flow members and Watch agents can use remote aliases. The
+execution host runs each turn and owns its loop passes. The initiating host
+owns the Flow or Watch and records the transcript and usage. Remote loops
+require a one-shot agent on the execution host. Refresh the host before
+scheduling work. Squid pins the remote agent identity, provider and
+settings when it plans a Flow step or saves a Watch grant. If any of these
+change, the step fails or the Watch stops. It does not run on the new agent.
+
+A Watch rechecks its grant before it starts a remote turn and while the turn
+is running. Revoking the grant requests cancellation on the execution host.
+A remote Flow or Watch step finishes only after the execution host commits
+its sync result. A failed sync fails the step. Remote members cannot declare
+follow-on steps or publish local tasks.
 
 ### Remote provider policies and usage
 
@@ -436,13 +518,30 @@ initiating Squid includes its own remote requests alongside local work.
 It does not import unrelated work from the other machine. Avoid adding
 the two hosts' totals together because both retain the same execution.
 
-**Settings → Remote Hosts → Refresh** updates discovered providers and
-available Codex and Claude meter readings. Readings show the percentage
-at discovery. Squid compares account and workspace identifiers using a
-pair-specific fingerprint for identifiable Codex logins and dedicated
-Claude logins. A match groups new usage under the local provider and
-allows its meter to refresh. An unmatched provider stays separate under
-its qualified name. If the remote identity is unavailable, you can
-manually select a local provider of the same gauge type. Review manual
-mappings after changing logins. Mapping has no effect on permissions or
-past turns. Older peers without account metadata remain separate.
+### Sharing quota across hosts
+
+In **Agents → Remotes**, select **Refresh** to update the host’s providers
+and available Codex and Claude meter readings. Each reading is a snapshot
+taken at discovery.
+
+Squid compares pairing-specific account fingerprints for identifiable Codex
+and dedicated Claude logins with the same gauge type. A match groups new
+usage under the local provider and lets Squid refresh its meter. If the
+remote sends a fingerprint that has no local match, usage stays separate.
+
+When the remote reports a gauge without an account fingerprint, choose
+**Keep separate** or **Share with** a local provider. One choice applies to
+all agents on that host using the same remote provider and gauge. The menu
+matches native subscription harnesses across gauges. For example, enterprise
+Claude using `squid` can share with personal Claude using `claude`. Older
+peers that omit the harness still use gauge matching.
+
+Only share usage if both providers draw on the same quota. Enterprise
+providers for different services can all use the generic `squid` gauge.
+Review manual choices after changing logins. Sharing leaves provider
+permissions and past turns unchanged. New turns retain the reporting prefix
+from dispatch. Per-turn statistics preserve the execution host, original
+provider, reporting provider and model across reconnects and mapping changes.
+Squid rejects a second local turn claiming the same remote execution.
+
+Peers without provider profiles remain separate.

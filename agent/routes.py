@@ -127,6 +127,8 @@ def principal(conn, token, *, allow_history=False):
     credential = conn.execute('SELECT * FROM continuation_credentials WHERE digest=?',
         (hashlib.sha256(token.encode()).hexdigest(),)).fetchone()
     parent = conn.execute('SELECT * FROM chat_messages WHERE id=?', (parent_id,)).fetchone()
+    if json.loads(credential['owner_json']).get('kind') == 'peer':
+        raise PermissionError('route_not_authorized')
     if not parent or not owners.valid(conn, credential['owner_json'], topic=parent['topic'], agent=parent['agent']):
         raise PermissionError('route_not_authorized')
     return parent, credential

@@ -62,11 +62,96 @@ from agent import stats_db as db
 from agent.instance_auth import instance_credentials
 db.init_db()
 db.upsert_agent("testecho", "echo", None, None)
+db.upsert_agent("testreview", "echo", None, None)
 c = instance_credentials()
 print(c.redeem(c.issue()))
 """
         cookie = subprocess.check_output([sys.executable, "-c", setup], env=env, text=True).strip().splitlines()[-1]
-        process = subprocess.Popen([sys.executable, "-m", "uvicorn", "agent.server:app",
+        # Simulate a CLI declaring a sequence through its actual launch credential.
+        bootstrap = """
+import asyncio, uvicorn
+from agent import runners, continuations as c
+echo = runners.run_echo
+async def scripted(prompt, **kw):
+    token = kw['backend_env'].get('SQUID_CONTINUE_TOKEN')
+    if prompt.endswith('private-collision'):
+        yield 'private-result'
+        return
+    if prompt.endswith(('fifo-first', 'fifo-second', 'fifo-restart')):
+        from pathlib import Path
+        assert 'desktop-memory' in prompt and '/desktop-root' in prompt
+        assert 'laptop-memory' not in prompt and '/laptop-root' not in prompt
+        assert kw['topic'] == 'project.feature.1.laptop'
+        if prompt.endswith('fifo-first'):
+            assert not kw.get('resume_session_id')
+            (Path.home() / 'started').touch()
+            for _ in range(200):
+                if (Path.home() / 'release').exists():
+                    break
+                await asyncio.sleep(.05)
+            else:
+                raise AssertionError('second prompt never queued')
+        else:
+            assert kw['resume_session_id'] == 'desktop-private-session'
+        yield prompt.split()[-1] + ' complete'
+        yield {'_stats': {'session_id': 'desktop-private-session', 'input_tokens': 13, 'output_tokens': 5}}
+        return
+    if 'loop-check' in prompt:
+        assert token
+        if 'Continuation of response #' in prompt:
+            c.result(token, {'success': True, 'continue': False})
+        yield 'loop answer'
+        yield {'_stats': {'input_tokens': 17, 'output_tokens': 8}}
+        return
+    if 'flow-check' in prompt:
+        assert not token
+        if kw['agent'] == 'testreview':
+            assert 'origin answer' in prompt
+            yield 'review answer'
+        else:
+            yield 'origin answer'
+        yield {'_stats': {'input_tokens': 19, 'output_tokens': 9}}
+        return
+    if prompt.endswith('desktop-chain'):
+        c.create(token, dict(request_key='desktop', steps=[
+            dict(mode='isolated', prompt='desktop child'), dict(mode='isolated', prompt='fail child')]))
+        yield 'desktop root'
+        return
+    if prompt.endswith('sequence-test'):
+        from agent import routes, stats_db
+        with stats_db._connection() as conn:
+            try:
+                routes.principal(conn, token, allow_history=True)
+            except PermissionError:
+                pass
+            else:
+                raise AssertionError('peer received history or route permission')
+        try:
+            c.create(token, dict(request_key='git', mode='backing_git', prompt='commit'))
+        except PermissionError:
+            pass
+        else:
+            raise AssertionError('peer received Git permission')
+        first = 'hold child' if prompt.endswith('cancel-sequence-test') else (
+            'fail child' if prompt.endswith('fail-sequence-test') else 'child one')
+        c.create(token, dict(request_key='order', steps=[
+            dict(mode='isolated', prompt=first), dict(mode='isolated', prompt='child two')]))
+    elif 'Continuation of response #' in prompt:
+        await asyncio.sleep(6 if 'hold child' in prompt else 1)
+        yield {'_tool': {'name': 'Example', 'input': {'token': 'secret'}}}
+        c.result(token, {'success': 'fail child' not in prompt})
+        yield 'completed child'
+        yield {'_stats': {'input_tokens': 11, 'output_tokens': 7}}
+        return
+    else:
+        async for part in echo(prompt, **kw):
+            yield part
+        return
+    yield 'declared'
+runners.run_echo = scripted
+uvicorn.main()
+"""
+        process = subprocess.Popen([sys.executable, "-c", bootstrap, "agent.server:app",
                                     "--port", str(port), *args], env=env)
         processes.append(process)
         url = ("https" if port == remote else "http") + f"://127.0.0.1:{port}"
@@ -107,21 +192,179 @@ print(c.redeem(c.issue()))
             wait_for(lambda: rows(local, "SELECT id FROM chat_messages WHERE status='done' AND role='assistant'"))
             assert rows(local, "SELECT substr(content,-5),session_id FROM chat_messages WHERE role='assistant'") == [("first", None)]
             assert rows(remote, "SELECT count(*) FROM peer_requests") == [(1,)]
+            edit = dict(prefix="desk", agent="testecho", name="echo_remote", enabled=False)
+            assert client.post("/config/peers/aliases", json=edit).is_success
+            assert not any(a["name"] in {"desk_testecho", "echo_remote"} for a in client.get("/config/agents").json())
+            inventory = client.get("/config/agents", headers={"X-Squid-Inventory": "1"}).json()
+            assert next(a for a in inventory if a["name"] == "echo_remote")["enabled"] is False
+            assert client.post("/config/peers/aliases", json=dict(edit, enabled=True)).is_success
             for topic in ("two", "one"):
-                response = client.post("/chat", json=dict(agent="desk_testecho", topic=topic, message="next"))
+                response = client.post("/chat", json=dict(agent="echo_remote", topic=topic, message="next"))
                 assert "next" in response.text, response.text
             sessions = rows(remote, "SELECT session_id FROM chat_messages WHERE role='assistant' ORDER BY id")
             assert sessions[0] == sessions[2] != sessions[1]
+            uid = rows(remote, "SELECT uid FROM peer_agents WHERE name='testecho'")[0][0]
+            assert rows(local, "SELECT agent_uid FROM remote_turns") == [(uid,)] * 3
             assert rows(local, "SELECT count(*) FROM run_events WHERE event_type='stats'") == [(3,)]
-            with client.stream("POST", "/chat", json=dict(agent="desk_testecho", topic="one", message="cancel")) as response:
+            with client.stream("POST", "/chat", json=dict(agent="echo_remote", topic="one", message="cancel")) as response:
                 assert response.status_code == 200
                 mid = wait_for(lambda: rows(local, "SELECT msg_id FROM remote_turns WHERE remote_id IS NOT NULL "
                                                   "ORDER BY msg_id LIMIT 1 OFFSET 3"))[0][0]
                 assert client.post("/cmd", json=dict(command="stop_msg", msg_id=mid)).json()["pending"]
                 wait_for(lambda: rows(local, "SELECT id FROM chat_messages WHERE status='cancelled'"))
                 assert rows(remote, "SELECT count(*) FROM chat_messages WHERE status='cancelled'") == [(1,)]
+            response = client.post("/chat", json=dict(agent="echo_remote", topic="sequence", message="sequence-test"))
+            assert "declared" in response.text, response.text
+            processes[-1].kill()
+            processes[-1].wait()
+            client.close()
+            wait_for(lambda: rows(remote, "SELECT count(*) FROM continuations WHERE state='successful'") == [(2,)])
+            client = start(local)
+            wait_for(lambda: rows(local, "SELECT count(*) FROM chat_messages WHERE topic='sequence' "
+                                      "AND role='assistant' AND status='done'") == [(3,)])
+            messages = rows(local, "SELECT id,reply_to,content FROM chat_messages WHERE topic='sequence' ORDER BY id")
+            assert [r[2] for r in messages[2:]] == ['child one', 'completed child', 'child two', 'completed child']
+            assert [r[1] for r in messages[2:]] == [r[0] for r in messages[1:-1]]
+            assert rows(local, "SELECT count(*) FROM continuations") == [(0,)]
+            assert rows(local, "SELECT agent_uid FROM remote_turns WHERE parent_id IS NOT NULL") == [(uid,)] * 2
+            for mid, _, _ in messages[3::2]:
+                events = rows(local, f"SELECT event_type,payload FROM run_events WHERE msg_id={mid} "
+                                     "AND event_type IN ('tool','stats') ORDER BY seq")
+                assert [r[0] for r in events] == ['tool', 'stats']
+                assert 'secret' not in events[0][1]
+                assert json.loads(events[1][1])['input_tokens'] == 11
+            for action, expected in [('fail', 'error'), ('cancel', 'cancelled')]:
+                response = client.post("/chat", json=dict(agent="echo_remote", topic=action,
+                                                            message=action + "-sequence-test"))
+                assert "declared" in response.text
+                child = wait_for(lambda: rows(local, f"SELECT id FROM chat_messages WHERE topic='{action}' "
+                                                    "AND source='continuation' AND role='assistant'"))[0][0]
+                if action == 'cancel':
+                    assert client.post("/cmd", json=dict(command="stop_msg", msg_id=child)).json()["pending"]
+                wait_for(lambda: rows(local, f"SELECT status FROM chat_messages WHERE id={child}") == [(expected,)])
+                assert rows(local, f"SELECT count(*) FROM chat_messages WHERE topic='{action}'") == [(4,)]
+            assert rows(remote, "SELECT count(*) FROM continuations WHERE prompt='child two'") == [(1,)]
+            response = client.post("/chat", json=dict(agent="echo_remote", topic="passes",
+                                                       message="loop-check", loop_passes=3))
+            assert "loop answer" in response.text, response.text
+            wait_for(lambda: rows(local, "SELECT count(*) FROM chat_messages WHERE topic='passes' "
+                                         "AND role='assistant' AND status='done'") == [(2,)])
+            assert rows(remote, "SELECT reason FROM continuations WHERE loop_passes>0") == [('loop_complete',)]
+            assert rows(local, "SELECT count(*) FROM continuations") == [(0,)]
+            route = "#handoff@echo_remote>@desk_testreview"
+            response = client.post("/chat", json=dict(agent="echo_remote", topic="handoff", message="flow-check",
+                                                       flow_route=route))
+            assert "origin answer" in response.text, response.text
+            wait_for(lambda: rows(local, "SELECT status FROM flow_runs WHERE route='" + route + "'") == [('completed',)])
+            assert rows(local, "SELECT content FROM chat_messages WHERE topic='handoff' AND role='assistant' "
+                               "ORDER BY id") == [('origin answer',), ('review answer',)]
+            assert rows(local, "SELECT m.topic,count(*),sum(json_extract(e.payload,'$.output_tokens')) "
+                               "FROM run_events e JOIN chat_messages m ON m.id=e.msg_id WHERE e.event_type='stats' "
+                               "AND m.topic IN ('passes','handoff') GROUP BY m.topic ORDER BY m.topic") == [
+                                   ('handoff', 2, 18), ('passes', 2, 16)]
+            links = rows(local, "SELECT id,remote_topic FROM remote_conversations WHERE topic='one'")
+            assert links == rows(remote, "SELECT id,topic FROM peer_conversations WHERE origin_topic='one'")
+            assert len(links) == 1 and links[0][1] == "one.laptop"
+            assert rows(remote, "SELECT count(*) FROM peer_conversation_turns t JOIN peer_conversations c "
+                                "ON c.id=t.conversation_id WHERE c.origin_topic='sequence'") == [(3,)]
+            def status(side, topic, agent):
+                return side.get("/config/peers/conversation", params=dict(topic=topic, agent=agent)).json()
+            wait_for(lambda: status(client, "one", "echo_remote") == dict(
+                host=address, topic="one.laptop", status="Connected"))
+            assert status(remote_client, "one.laptop", "testecho") == dict(
+                host="This host", peer="laptop", topic="one", status="Connected")
+            assert status(remote_client, "one.laptop", "testreview") == {}
+            assert status(remote_client, "one", "testecho") == {}
+            # Each side evaluates its own memory. A local denial does not block desktop prompts.
+            assert client.put("/topics/one/memory", json={"content": "---\nsquid:\n  deny_providers: [desk/echo]\n---\nlaptop-only"}).is_success
+            assert remote_client.put("/topics/one/memory", json={"content": "desktop-only"}).is_success
+            blocked = client.post("/chat", json=dict(agent="echo_remote", topic="one", message="blocked"))
+            assert blocked.status_code == 403, blocked.text
+            response = remote_client.post("/chat", json=dict(topic="one.laptop", agent="testecho",
+                                                              message="desktop reply"))
+            assert "desktop reply" in response.text and "desktop-only" in response.text, response.text
+            wait_for(lambda: rows(local, "SELECT status FROM chat_messages WHERE topic='one' AND role='assistant' "
+                                         "AND source='peer'") == [('done',)])
+            assert rows(local, "SELECT content FROM chat_messages WHERE topic='one' AND role='user' AND source='peer'") == [('desktop reply',)]
+            assert rows(local, "SELECT count(*) FROM remote_turns r JOIN run_events e USING(msg_id) "
+                               "WHERE json_extract(r.payload,'$.reverse') IS NOT NULL AND event_type='stats'") == [(1,)]
+            # While disconnected, author a desktop sequence and lose the live stream.
+            processes[-1].kill()
+            processes[-1].wait()
+            client.close()
+            response = remote_client.post("/chat", json=dict(topic="one.laptop", agent="testecho",
+                                                              message="desktop-chain"))
+            assert "desktop root" in response.text, response.text
+            wait_for(lambda: rows(remote, "SELECT count(*) FROM continuations WHERE topic='one.laptop' "
+                                          "AND state NOT IN ('waiting','eligible','claimed','running')") == [(2,)])
+            with sqlite3.connect(tmp_path / str(remote) / ".squid/squid.db") as conn:
+                conn.execute("DELETE FROM run_events")
+            client = start(local)
+            wait_for(lambda: rows(local, "SELECT status FROM chat_messages WHERE topic='one' AND role='assistant' "
+                                         "AND source='continuation' ORDER BY id") == [('done',), ('error',)])
+            replayed = rows(local, "SELECT id,reply_to,content,session_id FROM chat_messages WHERE topic='one' "
+                                   "AND source IN ('peer','continuation') ORDER BY id")
+            assert [r[2] for r in replayed[2:]] == ['desktop-chain', 'desktop root', 'desktop child',
+                                                    'completed child', 'fail child', 'completed child']
+            assert [r[1] for r in replayed[3:]] == [r[0] for r in replayed[2:-1]]
+            assert all(r[3] is None for r in replayed)
+            assert rows(local, "SELECT count(*) FROM remote_turns r JOIN run_events e USING(msg_id) "
+                               "WHERE json_extract(r.payload,'$.reverse') IS NOT NULL AND event_type='stats'") == [(3,)]
+            assert rows(local, "SELECT count(*) FROM continuations") == [(0,)]
+            for author in (client, remote_client):
+                with remote_client.stream("POST", "/chat", json=dict(topic="one.laptop", agent="testecho",
+                                                                      message="desktop cancellation")) as response:
+                    assert response.status_code == 200
+                    local_id, remote_id = wait_for(lambda: rows(local, "SELECT r.msg_id,r.remote_id FROM remote_turns r "
+                        "JOIN chat_messages m ON m.id=r.msg_id WHERE m.source='peer' AND m.status='pending'"))[0]
+                    author.post("/cmd", json=dict(command="stop_msg", msg_id=local_id if author is client else remote_id))
+                    wait_for(lambda: rows(local, f"SELECT status FROM chat_messages WHERE id={local_id}") == [('cancelled',)])
+                    assert rows(remote, f"SELECT status FROM chat_messages WHERE id={remote_id}") == [('cancelled',)]
+            assert client.put("/topics/one/memory", json={"content": "laptop-only"}).is_success
+            assert remote_client.put("/topics/one/memory", json={"content": "---\nsquid:\n  deny_providers: [echo]\n---"}).is_success
+            blocked = client.post("/chat", json=dict(agent="echo_remote", topic="one", message="remote blocked",
+                                                     include_topic_memory=True))
+            assert "provider_denied" in blocked.text and "laptop-only" not in blocked.text, blocked.text
+            assert rows(remote, "SELECT m.session_id FROM peer_conversation_turns t JOIN chat_messages m "
+                                "ON m.id=t.msg_id WHERE m.source='human' AND m.topic='one.laptop' ORDER BY m.id LIMIT 1") == [sessions[0]]
+            assert remote_client.post("/chat", json=dict(topic="one.laptop", agent="testreview",
+                                                          message="wrong agent")).status_code == 403
+            # Preserve an unrelated same-name desktop session and inherit only desktop memory.
+            assert "private-result" in remote_client.post("/chat", json=dict(
+                topic="project.feature.laptop", agent="testecho", message="private-collision")).text
+            for side, label, provider in ((client, "laptop", "desk/echo"), (remote_client, "desktop", "echo")):
+                memory = f"---\nsquid:\n  code_roots: [/{label}-root]\n  allow_providers: [{provider}]\n---\n{label}-memory"
+                assert side.put("/topics/project/memory", json={"content": memory}).is_success
+            laptop = dict(topic="project.feature", agent="echo_remote", include_topic_memory=True)
+            desktop = dict(topic="project.feature.1.laptop", agent="testecho")
+            with client.stream("POST", "/chat", json=dict(laptop, message="fifo-first")) as first:
+                assert first.is_success
+                wait_for(lambda: (tmp_path / str(remote) / "started").exists())
+                with remote_client.stream("POST", "/chat", json=dict(desktop, message="fifo-second")) as second:
+                    assert second.is_success
+                    assert rows(remote, "SELECT status FROM chat_messages WHERE topic='project.feature.1.laptop' "
+                                        "AND role='assistant' ORDER BY id") == [('pending',), ('pending',)]
+                    (tmp_path / str(remote) / "release").touch()
+                    assert b"fifo-first complete" in first.read()
+                    assert b"fifo-second complete" in second.read()
+            wait_for(lambda: rows(local, "SELECT content FROM chat_messages WHERE topic='project.feature' "
+                                         "AND role='assistant' ORDER BY id") == [('fifo-first complete',), ('fifo-second complete',)])
+            # Restart the execution host and resume the same link and session.
+            remote_client.close()
+            processes[0].kill()
+            processes[0].wait()
+            remote_client = start(remote)
+            assert "fifo-restart complete" in client.post("/chat", json=dict(laptop, message="fifo-restart")).text
+            wait_for(lambda: status(client, "project.feature", "echo_remote").get("status") == "Connected")
+            assert rows(local, "SELECT count(*),sum(json_extract(e.payload,'$.output_tokens')) FROM run_events e "
+                               "JOIN chat_messages m ON m.id=e.msg_id WHERE m.topic='project.feature' "
+                               "AND e.event_type='stats'") == [(3, 15)]
+            assert rows(local, "SELECT count(*) FROM chat_messages WHERE topic='project.feature'") == [(6,)]
+            assert rows(local, "SELECT count(*) FROM chat_messages WHERE content LIKE '%private-result%' "
+                               "OR session_id='desktop-private-session'") == [(0,)]
             kid = remote_client.get("/config/peers").json()["keys"][0]["id"]
             assert remote_client.delete("/config/peers/keys/" + kid).is_success
+            assert status(remote_client, "one.laptop", "testecho")["status"] == "Revoked"
             assert client.post("/config/peers/hosts", json=dict(prefix="desk", refresh=True)).status_code == 400
             assert client.delete("/config/peers/hosts/desk").is_success
             assert not client.get("/config/peers").json()["hosts"]
@@ -683,3 +926,368 @@ def test_peer_store_upgrades_existing_hosts_once(tmp_path, monkeypatch):
     assert peers.destinations() == {"desk_worker": "desk:443/worker"}
     assert peers.outgoing("desk:443")["mappings"] == {}
     create.assert_called_once()
+
+
+def test_provider_mapping_groups_manual_agents_and_survives_refresh(tmp_path, monkeypatch):
+    import asyncio
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+    from agent import instance_auth, peer_settings as peers, providers
+
+    credentials = instance_auth.InstanceCredentials(tmp_path / "credentials.sqlite3")
+    monkeypatch.setattr(instance_auth, "instance_credentials", lambda: credentials)
+    monkeypatch.setattr(peers.stats_db, "list_agents", lambda: [])
+    monkeypatch.setattr(providers, "PROVIDERS", {"local": SimpleNamespace(gauge=SimpleNamespace(type="codex"))})
+    agents = dict(a="work", b="work", c="other", auto="work", different="work")
+    profiles = {agent: {"gauge": "codex"} for agent in agents}
+    profiles["auto"]["account"] = "verified"
+    profiles["different"]["gauge"] = "claude"
+    monkeypatch.setattr(peers, "discover", AsyncMock(return_value=("epoch", agents, profiles)))
+    host = "desk:443"
+    token = "sqd_" + "a" * 24 + "_" + "b" * 64
+    assert asyncio.run(peers.add(dict(prefix="desk", host=host, token=token))) == {"ok": True}
+    body = dict(prefix="desk", remote="work", gauge="codex", provider="local")
+    assert peers.map_account(body) == {"ok": True}
+    assert peers.outgoing(host)["mappings"] == {"a": "local", "b": "local"}
+    agents["new"] = "work"
+    profiles["new"] = {"gauge": "codex"}
+    assert asyncio.run(peers.add(dict(prefix="desk", refresh=True))) == {"ok": True}
+    assert peers.outgoing(host)["mappings"] == {"a": "local", "b": "local", "new": "local"}
+    assert peers.map_account(dict(body, provider="")) == {"ok": True}
+    assert peers.outgoing(host)["mappings"] == {}
+
+
+@pytest.mark.parametrize("login_changed", [False, True])
+def test_stale_refresh_preserves_provider_and_login(tmp_path, monkeypatch, login_changed):
+    import asyncio
+    from types import SimpleNamespace
+    from agent import instance_auth, peer_settings as peers, providers
+
+    credentials = instance_auth.InstanceCredentials(tmp_path / "credentials.sqlite3")
+    monkeypatch.setattr(instance_auth, "instance_credentials", lambda: credentials)
+    monkeypatch.setattr(peers.stats_db, "list_agents", lambda: [])
+    monkeypatch.setattr(providers, "PROVIDERS", {"local": SimpleNamespace(gauge=SimpleNamespace(type="codex"))})
+    refresh = dict(prefix="desk", refresh=True)
+    replies = iter(["old", "stale", "current"])
+
+    async def discover(host, token):
+        provider = next(replies)
+        if provider == "stale":
+            assert await peers.add(refresh) == {"ok": True}
+            if not login_changed:
+                assert peers.map_account(dict(prefix="desk", remote="current", gauge="codex",
+                                              provider="local")) == {"ok": True}
+        if login_changed and provider == "current":
+            return "epoch", {"worker": "old"}, {"worker": {"gauge": "codex", "account": "a" * 64}}
+        if provider == "stale":
+            provider = "old"
+        return "epoch", {"worker": provider}, {"worker": {"gauge": "codex"}}
+
+    monkeypatch.setattr(peers, "discover", discover)
+    token = "sqd_" + "a" * 24 + "_" + "b" * 64
+    assert asyncio.run(peers.add(dict(prefix="desk", host="desk:443", token=token))) == {"ok": True}
+    assert asyncio.run(peers.add(refresh)).status_code == 409
+    record = peers.outgoing("desk:443")
+    if login_changed:
+        assert record["profiles"]["worker"]["account"] == "a" * 64
+        assert record["mappings"] == {}
+    else:
+        assert record["providers"] == {"worker": "current"}
+        assert record["mappings"] == {"worker": "local"}
+
+
+@pytest.mark.parametrize("stem", ["r", "r_"])
+def test_peer_aliases_are_local_and_persist_on_refresh(tmp_path, monkeypatch, stem):
+    import asyncio
+    from unittest.mock import AsyncMock
+    from agent import instance_auth, peer_settings as peers, stats_db as db
+
+    credentials = instance_auth.InstanceCredentials(tmp_path / "credentials")
+    monkeypatch.setattr(instance_auth, "instance_credentials", lambda: credentials)
+    monkeypatch.setattr(db, "list_agents", lambda: [{"name": "local"}])
+    agents = {"codex": "work"}
+    monkeypatch.setattr(peers, "discover", AsyncMock(return_value=("epoch", agents, {})))
+    token = "sqd_" + "a" * 24 + "_" + "b" * 64
+    body = dict(prefix="desk", host="desk:443", aliasPrefix=stem, token=token)
+    assert asyncio.run(peers.add(body)) == {"ok": True}
+    assert peers.destinations() == {stem + "codex": "desk:443/codex"}
+    assert asyncio.run(peers.add(dict(body, prefix="second", host="other"))).status_code == 409
+    edit = dict(prefix="desk", agent="codex", name="review", enabled=False)
+    assert peers.edit_alias(dict(edit, name="local")).status_code == 409
+    assert peers.edit_alias(edit) == {"ok": True}
+    assert peers.destinations() == {}
+    agents["new"] = "work"
+    assert asyncio.run(peers.add(dict(prefix="desk", refresh=True))) == {"ok": True}
+    assert peers.destinations() == {stem + "new": "desk:443/new"}
+    assert peers.hosts()[0]["aliases"]["codex"] == {"name": "review", "enabled": False}
+    assert peers.edit_alias(dict(edit, enabled=True)) == {"ok": True}
+    assert peers.destinations()["review"] == "desk:443/codex"
+    assert peers.edit_alias(dict(prefix="desk", aliasPrefix="x_")) == {"ok": True}
+    assert peers.destinations() == {"review": "desk:443/codex", "x_new": "desk:443/new"}
+
+
+def test_prefix_changes_preserve_custom_aliases_and_disabled_defaults(tmp_path, monkeypatch):
+    import asyncio
+    from unittest.mock import AsyncMock
+    from agent import instance_auth, peer_settings as peers, stats_db as db
+
+    credentials = instance_auth.InstanceCredentials(tmp_path / "credentials")
+    monkeypatch.setattr(instance_auth, "instance_credentials", lambda: credentials)
+    monkeypatch.setattr(db, "list_agents", lambda: [])
+    agents = {"codex": "work", "review-v2": "work"}
+    monkeypatch.setattr(peers, "discover", AsyncMock(return_value=("epoch", agents, {})))
+    token = "sqd_" + "a" * 24 + "_" + "b" * 64
+    assert asyncio.run(peers.add(dict(prefix="desk", host="desk", token=token))) == {"ok": True}
+    edit = dict(prefix="desk", agent="codex", name="rcodex", enabled=True)
+    assert peers.edit_alias(edit) == {"ok": True}
+    toggle = dict(prefix="desk", agent="review-v2", name="desk_review-v2", enabled=False)
+    assert peers.edit_alias(toggle) == {"ok": True}
+    assert peers.edit_alias(dict(toggle, name="bad.alias")).status_code == 400
+    assert peers.edit_alias(dict(prefix="desk", aliasPrefix="r")) == {"ok": True}
+    assert peers.edit_alias(dict(edit, enabled=False)) == {"ok": True}
+    assert peers.edit_alias(dict(prefix="desk", aliasPrefix="x")) == {"ok": True}
+    assert peers.hosts()[0]["aliases"] == {
+        "codex": {"name": "rcodex", "enabled": False},
+        "review-v2": {"name": "xreview-v2", "enabled": False},
+    }
+    assert peers.edit_alias(dict(toggle, name="xreview-v2", enabled=True)) == {"ok": True}
+    assert peers.destinations() == {"xreview-v2": "desk:443/review-v2"}
+
+
+def test_native_subscription_mapping(monkeypatch):
+    from types import SimpleNamespace
+    from agent import peer_settings as peers, providers
+
+    local = SimpleNamespace(gauge=SimpleNamespace(type="squid"), subscription_harness="claudecode")
+    monkeypatch.setattr(providers, "PROVIDERS", {"enterprise": local})
+    profile = dict(gauge="claude", subscription_harness="claudecode")
+    record = dict(providers={"worker": "personal"}, profiles={"worker": profile},
+                  mappings={"worker": "enterprise"})
+    assert peers.match_profile(profile, "key", "enterprise") == "enterprise"
+    assert peers.manual_target(record, "worker", "personal", profile) == "enterprise"
+    for harness in ("codex", None):
+        changed = dict(profile, subscription_harness=harness)
+        assert peers.manual_target(record, "worker", "personal", changed) is None
+        assert peers.match_profile(dict(changed, gauge="squid"), "key", "enterprise") is None
+    assert peers.match_profile({"gauge": "squid"}, "key", "enterprise") == "enterprise"
+
+
+@pytest.mark.parametrize("mapped", [None, "personal"])
+def test_execution_claim_and_usage_survive_restart(tmp_path, monkeypatch, mapped):
+    import asyncio
+    from unittest.mock import AsyncMock
+    from agent import remote_squid as peer, stats_db as db
+
+    monkeypatch.setattr(db, "_DB_PATH", tmp_path / "db")
+    db.init_db()
+    monkeypatch.setattr(peer, "launch", lambda *_: None)
+    record = dict(token="key", epoch="epoch", prefix="desk", providers={"echo": "original"})
+    monkeypatch.setattr(peer, "pairing", lambda *_: record)
+
+    def register():
+        mid = db.insert_assistant_message("topic", "desk_echo", db.insert_user_message("topic", "desk_echo", "hi"))
+        peer.register(mid, "desk_echo", "desk:443/echo", "topic", "hi", False, [], record)
+        return mid
+
+    mid = register()
+    record.update(prefix="renamed", providers={"echo": "replacement"})
+    stamp = "2026-08-28T23:59:59Z"
+    stats = dict(model="test", input_tokens=11, output_tokens=7, cost_usd=0.25)
+    monkeypatch.setattr(peer.peer_settings, "manual_target", lambda *_: mapped)
+    frame = dict(remote_id=42, profile=dict(provider="original", gauge="squid"), events=[[5, "stats", json.dumps(stats)]], times={"5": stamp},
+                 final=dict(status="done", content="ok", context=[], completed_at=stamp))
+    for turn in (mid, register()):
+        socket = AsyncMock()
+        socket.__aenter__.return_value = socket
+        socket.recv.side_effect = [json.dumps(dict(v=1, epoch="epoch")), json.dumps(frame)]
+        monkeypatch.setattr(peer, "DirectConnection", lambda *args, **kwargs: socket)
+        asyncio.run(peer.observe(turn))
+        db.init_db()
+    assert db.get_message(mid)["status"] == "done"
+    assert db.get_message(turn)["status"] == "error"
+    rows = db.get_stats_by_turn(host="desk:443", days=0)
+    usage = [row for row in rows if row["input_tokens"] is not None]
+    assert len(usage) == 1
+    assert usage[0]["provider"] == (mapped or "desk/original")
+    assert usage[0]["remote_provider"] == "original"
+    assert all(usage[0][key] == value for key, value in stats.items())
+
+
+def test_peer_sequence_replay_scope_and_expiry(tmp_path, monkeypatch):
+    from agent import peer_sequences as sequence, remote_squid as peer, stats_db as db
+
+    monkeypatch.setattr(db, "_DB_PATH", tmp_path / "db")
+    db.init_db()
+
+    def turn():
+        return db.insert_assistant_message("topic", "a", db.insert_user_message("topic", "a", "query"))
+
+    root, unrelated, child, mirror = turn(), turn(), turn(), turn()
+    with db._connection() as conn:
+        conn.execute("INSERT INTO peer_sequence_grants VALUES (?,NULL,NULL,'provider')", (root,))
+        conn.execute("""INSERT INTO continuations(id,parent_id,origin_parent_id,child_id,request_key,
+            mode,topic,agent,state,created,prompt,owner_json)
+            VALUES('step',?,?,?,'k','isolated','topic','a','successful',0,'follow up',?)""",
+            (root, root, child, json.dumps(dict(kind='peer', parent_id=root))))
+        conn.execute("""INSERT INTO remote_turns(msg_id,endpoint,principal,payload,epoch,remote_id)
+            VALUES(?,'host:443/a','owner','{}','db',?)""", (mirror, root))
+        conn.execute("INSERT INTO remote_progress VALUES(?,7,NULL,'personal')", (mirror,))
+    assert sequence.select_turn(root, child) == child
+    for other in (unrelated, mirror):
+        with pytest.raises(PermissionError):
+            sequence.select_turn(other, child)
+        with pytest.raises(PermissionError):
+            sequence.select_turn(root, other)
+    db.insert_run_event(child, 4, 'stats', '{"output_tokens":7}')
+    with db._connection() as conn:
+        conn.execute("DELETE FROM run_events WHERE msg_id=?", (child,))
+    assert peer.snapshot(child, 0)['events'] == [[4, 'stats', '{"output_tokens": 7}']]
+    frame = dict(final=dict(status='done'))
+    sequence.advance(root, root, frame)
+    local = sequence.mirror(mirror, frame['next'])
+    db.init_db()
+    assert sequence.mirror(mirror, frame['next']) == local
+    with pytest.raises(PermissionError):
+        sequence.mirror(mirror, dict(id=unrelated, prompt='other'))
+    with db._connection() as conn:
+        assert tuple(conn.execute("SELECT cursor,local_provider FROM remote_progress WHERE msg_id=?",
+                                  (local,)).fetchone()) == (0, 'personal')
+        assert conn.execute("SELECT count(*) FROM chat_messages WHERE source='continuation'").fetchone()[0] == 2
+
+
+def test_remote_agent_stats_follow_identity_not_alias(tmp_path, monkeypatch):
+    import asyncio
+    from unittest.mock import AsyncMock
+    from agent import instance_auth, peer_settings as peers, stats_db as db
+
+    monkeypatch.setattr(db, "_DB_PATH", tmp_path / "stats")
+    db.init_db()
+    credentials = instance_auth.InstanceCredentials(tmp_path / "credentials")
+    monkeypatch.setattr(instance_auth, "instance_credentials", lambda: credentials)
+    profile = {"gauge": "codex", "agent_uid": "a" * 32}
+    epoch = "e" * 64
+    monkeypatch.setattr(peers, "discover", AsyncMock(return_value=(epoch, {"worker": "work"}, {"worker": profile})))
+    token = "sqd_" + "a" * 24 + "_" + "b" * 64
+    assert asyncio.run(peers.add(dict(prefix="desk", host="desk:443", token=token))) == {"ok": True}
+
+    def record(alias, tokens, uid):
+        mid = db.insert_assistant_message("topic", alias, db.insert_user_message("topic", alias, "hi"))
+        with db._connection() as conn:
+            conn.execute("""INSERT INTO remote_turns(msg_id,endpoint,principal,payload,epoch,agent_uid)
+                VALUES(?,'desk:443/worker','key','{}',?,?)""", (mid, epoch, uid))
+        db.insert_run_event(mid, 1, "stats", json.dumps(dict(output_tokens=tokens)))
+        db.update_assistant_message(mid, "ok", None)
+        return mid
+
+    old = record("desk_worker", 3, profile["agent_uid"])
+    assert peers.edit_alias(dict(prefix="desk", aliasPrefix="r_")) == {"ok": True}
+    assert db.get_stats_filter_options()["agents"] == ["r_worker"]
+    record("r_worker", 5, profile["agent_uid"])
+    assert peers.edit_alias(dict(prefix="desk", agent="worker", name="review", enabled=True)) == {"ok": True}
+    db.init_db()
+    assert db.get_message(old)["agent"] == "desk_worker"
+    assert {r["remote_agent_id"] for r in db.get_stats_by_turn(agent="review")} == {epoch + "/" + "a" * 32}
+    assert db.get_stats_by_agent(agent="review")[0]["output_tokens"] == 8
+    assert db.get_stats_by_breakdown(agent="review")[0]["output_tokens"] == 8
+    assert not db.get_stats_by_turn(agent="desk_worker")
+    profile["agent_uid"] = "b" * 32
+    assert asyncio.run(peers.add(dict(prefix="desk", refresh=True))) == {"ok": True}
+    record("review", 13, profile["agent_uid"])
+    record("review", 2, None)
+    assert db.get_aggregated_stats(agent="review")[0]["output_tokens"] == 13
+    assert db.get_stats_by_topic(agent="review")[0]["output_tokens"] == 13
+    assert sorted(r["output_tokens"] for r in db.get_stats_by_agent()) == [2, 8, 13]
+    assert len(db.get_stats_filter_options()["agents"]) == 3
+
+
+def test_remote_agent_migration_and_replacement(tmp_path, monkeypatch):
+    import asyncio
+    from unittest.mock import AsyncMock
+    from agent import remote_squid as peer, server, stats_db as db
+
+    monkeypatch.setattr(db, "_DB_PATH", tmp_path / "stats")
+    db.init_db()
+    db.upsert_agent("worker", "codex", None, None)
+    with db._connection() as conn:
+        conn.execute("DROP TRIGGER peer_agent_created")
+        conn.execute("DROP TABLE peer_agents")
+        conn.execute("ALTER TABLE remote_turns DROP COLUMN agent_uid")
+    db.init_db()
+    uid = db.peer_agent("worker")["uid"]
+    assert db.peer_agent("worker")["legacy_lane"]
+    db.upsert_agent("worker", "codex", None, "new-model")
+    db.init_db()
+    assert db.peer_agent("worker")["uid"] == uid
+    lanes = []
+
+    async def prepare(**kwargs):
+        lanes.append(kwargs["topic"])
+        user = db.insert_user_message(kwargs["topic"], "worker", "hello", source="peer")
+        return {"asst_msg_id": db.insert_assistant_message(kwargs["topic"], "worker", user, source="peer")}
+
+    monkeypatch.setattr(server, "_prepare_chat_turn", prepare)
+    monkeypatch.setattr(server, "_run_realtime_chat", AsyncMock())
+    payload = dict(request_id="a" * 32, message="hello", topic="one", agent="worker",
+                   agent_uid=uid, provider=None, adhoc=False)
+    original = asyncio.run(peer._start("owner", payload, None))
+    assert lanes == ["peer_" + hashlib.sha256(json.dumps(["owner", "worker", "one"]).encode()).hexdigest()]
+    db.delete_agent("worker")
+    db.upsert_agent("worker", "codex", None, "new-model")
+    replacement = db.peer_agent("worker")["uid"]
+    assert replacement != uid
+    assert asyncio.run(peer._start("owner", payload, None, observe_only=True)) == original
+    fresh = dict(payload, request_id="b" * 32)
+    with pytest.raises(peer.StartRefused, match="replaced"):
+        asyncio.run(peer._start("owner", fresh, None))
+    assert asyncio.run(peer._start("owner", dict(fresh, agent_uid=replacement), None)) != original
+    assert lanes[0] != lanes[1]
+
+
+@pytest.mark.asyncio
+async def test_refresh_changes_native_choices_even_with_same_gauge(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+    from agent import instance_auth, peer_settings as peers, providers
+
+    credentials = instance_auth.InstanceCredentials(tmp_path / "credentials")
+    monkeypatch.setattr(instance_auth, "instance_credentials", lambda: credentials)
+    monkeypatch.setattr(peers.stats_db, "list_agents", lambda: [])
+    monkeypatch.setattr(providers, "PROVIDERS", {
+        "claude_personal": SimpleNamespace(subscription_harness="claudecode", gauge=SimpleNamespace(type="claude")),
+        "codex_personal": SimpleNamespace(subscription_harness="codex", gauge=SimpleNamespace(type="codex")),
+    })
+    profile = dict(gauge="squid", subscription_harness="claudecode")
+    monkeypatch.setattr(peers, "discover", AsyncMock(return_value=(
+        "epoch", {"worker": "enterprise"}, {"worker": profile})))
+    token = "sqd_" + "a" * 24 + "_" + "b" * 64
+    assert await peers.add(dict(prefix="desk", host="desk:443", token=token)) == {"ok": True}
+    assert peers.settings()["hosts"][0]["accounts"]["worker"]["choices"] == ["claude_personal"]
+    mapping = dict(prefix="desk", remote="enterprise", gauge="squid", provider="claude_personal")
+    assert peers.map_account(mapping) == {"ok": True}
+    profile["subscription_harness"] = "codex"
+    assert await peers.add(dict(prefix="desk", refresh=True)) == {"ok": True}
+    account = peers.settings()["hosts"][0]["accounts"]["worker"]
+    assert account["changed"] and account["local"] is None
+    assert account["choices"] == ["codex_personal"]
+    assert peers.map_account(mapping).status_code == 409
+
+
+def test_remote_loop_scope_pins_settings_across_passes(monkeypatch):
+    from types import SimpleNamespace
+    from agent import continuations, remote_squid, server, stats_db
+
+    config = dict(harness="codex", model="original", cwd=None)
+    runtime = SimpleNamespace(fingerprint="first")
+    monkeypatch.setattr(stats_db, "get_agent", lambda _: config)
+    monkeypatch.setattr(server, "_resolve_agent_runtime", lambda _: (None, None, None, runtime))
+    actual = continuations.capture_scope([], None)
+    row = dict(agent="worker", owner_json=json.dumps(dict(kind="peer", roots=[])),
+               loop_passes=3, scope_json=json.dumps(actual))
+    assert not continuations.scope_matches(row, actual)
+    row["scope_json"] = json.dumps(dict(actual, peer_loop=remote_squid.loop_pin(config, runtime)))
+    assert continuations.scope_matches(row, actual)
+    config["model"] = "replacement"
+    assert not continuations.scope_matches(row, actual)
+    config["model"] = "original"
+    runtime.fingerprint = "second"
+    assert not continuations.scope_matches(row, actual)

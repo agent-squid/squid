@@ -695,9 +695,9 @@ function isMobileViewport() {
 
 function switchView(name) {
   if (!MOBILE_VIEW_ORDER.includes(name)) return;
-  if (currentView === 'settings' && name !== 'settings') {
+  if (currentView === 'agents' && name !== 'agents') {
     if (deferForUnsavedChanges(peerKeyDraft, () => switchView(name))) return;
-    document.getElementById('configuration-tab').click();
+    document.getElementById('agents-tab').click();
   }
   if (currentView === 'files' && name !== 'files') {
     fileViewerLoads.get(document.querySelector('#view-files > #file-modal-box'))?.abort();
@@ -739,7 +739,8 @@ function mobileViewDepthToChat() {
 
 function viewEditorBeingLeft(name) {
   if (name === currentView || !MOBILE_VIEW_ORDER.includes(name)) return null;
-  if (currentView === 'settings') return peerKeyDraft?.isDirty() ? peerKeyDraft : configDraft;
+  if (currentView === 'agents') return peerKeyDraft;
+  if (currentView === 'settings') return configDraft;
   if (currentView === 'files') return fileDrafts.get(document.querySelector('#view-files > #file-modal-box'));
   return null;
 }
@@ -1741,6 +1742,43 @@ function parseOriginBroadcast(route) {
   return { topic: agents[0].topic, agents, route: _broadcastRouteText(agents) };
 }
 
+let sharedConversationTimer;
+function watchSharedConversation(chip) {
+  clearTimeout(sharedConversationTimer);
+  const line = document.getElementById('shared-conversation');
+  line.hidden = true;
+  if (!chip || chip.adhoc || chip.route || chip.loopRoute || (!chip.agent && !chip.topic?.includes('.'))) return;
+  const query = new URLSearchParams({ topic: chip.topic || 'default', agent: chip.agent || '' });
+  async function refresh() {
+    if (chip !== stickyChip) return;
+    if (!document.hidden) {
+      try {
+        const response = await fetch('/config/peers/conversation?' + query, { cache: 'no-store' });
+        if (!response.ok) throw new Error();
+        const data = await response.json();
+        if (chip !== stickyChip) return;
+        line.hidden = !data.host;
+        if (data.host) {
+          const status = document.createElement('strong');
+          status.textContent = data.status;
+          line.dataset.connected = String(data.status === 'Connected');
+          const peer = data.peer ? data.peer + ' ' : '';
+          const execution = data.host === 'This host' ? 'Runs here' : 'Runs on ' + data.host;
+          line.replaceChildren('Shared · ' + execution + ' · ' + peer + '#' + data.topic + ' · ', status);
+        } else if (!data.pending) return;
+      } catch {
+        if (chip !== stickyChip) return;
+        if (!line.hidden) {
+          line.dataset.connected = 'false';
+          line.querySelector('strong').textContent = 'Status unavailable';
+        }
+      }
+    }
+    sharedConversationTimer = setTimeout(refresh, 4000);
+  }
+  refresh();
+}
+
 function setTopicChip(topic, agent, adhoc = false, lookback = 0, opts = {}) {
   editingExpandedSlug = false;
   expandedSlugEditToken++;
@@ -1773,6 +1811,7 @@ function setTopicChip(topic, agent, adhoc = false, lookback = 0, opts = {}) {
     localStorage.setItem('squid_sticky_chip', JSON.stringify(storedChip));
   }
 
+  watchSharedConversation(stickyChip);
   topicChipEl.innerHTML = '';
   topicChipEl.classList.toggle('route-chain', !!route && !broadcastAgents);
   topicChipEl.classList.toggle('origin-broadcast', !!broadcastAgents);
@@ -1915,6 +1954,7 @@ function setTopicChip(topic, agent, adhoc = false, lookback = 0, opts = {}) {
 
 function clearTopicChip() {
   stickyChip = null;
+  watchSharedConversation(null);
   localStorage.removeItem('squid_sticky_chip');
   topicChipEl.classList.remove('visible', 'needs-agent', 'route-chain', 'origin-broadcast');
   input.placeholder = '#topic or #topic@agent message…';
@@ -10870,7 +10910,7 @@ function showPendingCancellation(bubble, id) {
   abandon.textContent = 'Abandon locally';
   abandon.onclick = async () => {
     if (!await confirmRestartWithRunningPrompts([], {
-      header: 'Remote Hosts', title: 'Stop tracking this turn?',
+      header: 'Remotes', title: 'Stop tracking this turn?',
       copy: 'Remote work may still run and incur charges. Squid will stop retrying cancellation and collecting results.',
       confirmLabel: 'Abandon locally', discardChanges: true,
     })) return;
@@ -17353,7 +17393,7 @@ async function loadAgents() {
   let agents, health;
   try {
     [agents, health] = await Promise.all([
-      fetch('/config/agents').then(r => r.json()),
+      fetch('/config/agents', { headers: { 'X-Squid-Inventory': '1' } }).then(r => r.json()),
       fetch('/health').then(r => r.json()).catch(() => null),
     ]);
   } catch {
@@ -17395,13 +17435,14 @@ function renderAgentTable(agents) {
   const filterQuery = agentFilterQuery.trim().toLowerCase();
   const visibleRows = filterQuery
     ? agentRows.filter(({ a, runtimeText }) =>
-        [a.name, runtimeText, a.model, a.cwd].filter(Boolean).join(' ').toLowerCase().includes(filterQuery))
+        [a.name, runtimeText, a.model, a.cwd, a.destination, a.remoteHost].filter(Boolean).join(' ').toLowerCase().includes(filterQuery))
     : agentRows;
   const rows = visibleRows.map(({ a, ref, runtime, runtimeText }) => {
-    if (a.destination) return `<tr>
+    if (a.destination) return `<tr class="remote-agent">
       <td><span class="agent-name">${escapeHtml(a.name)}</span></td>
       <td class="col-runtime">Remote Squid</td>
-      <td colspan="4">${escapeHtml(a.destination)}</td>
+      <td class="agent-destination" colspan="3">${a.enabled === false ? 'Disabled · ' : ''}${escapeHtml(a.destination)}</td>
+      <td>${a.remoteHost ? `<button type="button" class="alias-edit" data-name="${escapeHtml(a.name)}">Edit alias</button>` : ''}</td>
     </tr>`;
     const model = a.model || '';
     const effortConfig = _harnessMetadata[runtime.harness]?.effort || {};
@@ -17462,6 +17503,43 @@ function renderAgentTable(agents) {
     </tr></thead>
     <tbody>${bodyHtml}</tbody>
   </table>`;
+
+  for (const button of listEl.querySelectorAll('.alias-edit')) {
+    button.onclick = () => {
+      const agent = agents.find(a => a.name === button.dataset.name);
+      const editor = document.createElement('form');
+      editor.className = 'alias-editor';
+      editor.innerHTML = `<label>Local alias <input name="alias" required autocapitalize="none" spellcheck="false"></label>
+        <label><input type="checkbox" name="enabled"> Enabled</label>
+        <button>Save</button><button type="button">Cancel</button><span role="status"></span>`;
+      editor.elements.alias.value = agent.name;
+      editor.elements.enabled.checked = agent.enabled;
+      editor.querySelector('[type=button]').onclick = () => editor.remove();
+      editor.onsubmit = async event => {
+        event.preventDefault();
+        const submit = editor.querySelector('button');
+        submit.disabled = true;
+        try {
+          const response = await fetch('/config/peers/aliases', {
+            method: 'POST', headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ prefix: agent.remoteHost, agent: agent.remoteAgent,
+              name: editor.elements.alias.value.trim(), enabled: editor.elements.enabled.checked }),
+          });
+          if (!response.ok) throw new Error((await response.json()).error || 'Could not save alias.');
+          _agentsCache = null;
+          agentFilterQuery = '';
+          await Promise.all([loadAgents(), _acAgents()]);
+        } catch (error) {
+          editor.querySelector('[role=status]').textContent = error.message;
+          submit.disabled = false;
+        }
+      };
+      listEl.querySelector('.alias-editor')?.remove();
+      listEl.querySelector('table').before(editor);
+      editor.elements.alias.select();
+      editor.scrollIntoView({ block: 'nearest' });
+    };
+  }
 
   const filterInput = document.getElementById('agent-filter');
   filterInput.addEventListener('input', () => {
@@ -17824,6 +17902,7 @@ function setupPeerSettings() {
   const secret = panel.querySelector('#peer-secret');
   const keyForm = panel.querySelector('#peer-key-form');
   const hostForm = panel.querySelector('#peer-host-form');
+  const keyList = panel.querySelector('#peer-keys');
   const list = panel.querySelector('#peer-list');
   let generation = 0;
   let unacknowledged = false;
@@ -17837,7 +17916,7 @@ function setupPeerSettings() {
     isDirty: () => unacknowledged,
     discard: hideKey,
     warning: {
-      header: 'Remote Hosts', title: 'Discard the one-time API key?',
+      header: 'Remotes', title: 'Discard the one-time API key?',
       copy: 'Leaving hides the key permanently, even if it is still being generated. It stays active until revoked.',
       cancelLabel: 'Stay here', confirmLabel: 'Discard key',
     },
@@ -17872,11 +17951,17 @@ function setupPeerSettings() {
   }
   async function load(updateAgents = false) {
     const { keys, hosts } = await request();
+    keyList.replaceChildren();
     list.replaceChildren();
     for (const item of [...keys, ...hosts]) {
       const row = document.createElement('div');
       const label = document.createElement('span');
       const key = !!item.id;
+      if (!key) {
+        const title = document.createElement('strong');
+        title.textContent = item.prefix;
+        row.append(title);
+      }
       label.textContent = key ? 'API key · ' + item.name :
         item.host + (item.checked ? ' · Last connected ' + new Date(item.checked).toLocaleString() : '') +
         (item.agents.length ? '' : ' · No local agents');
@@ -17893,7 +17978,7 @@ function setupPeerSettings() {
       const verb = key ? 'Revoke' : 'Disconnect';
       row.append(button(verb, async () => {
         if (!await confirmRestartWithRunningPrompts([], {
-          header: 'Remote Hosts', title: verb + ' ' + (item.name || item.host) + '?',
+          header: 'Remotes', title: verb + ' ' + (item.name || item.host) + '?',
           copy: 'Running work may continue remotely. You may lose access to pending results.',
           confirmLabel: verb,
         })) return;
@@ -17901,29 +17986,71 @@ function setupPeerSettings() {
         if (key && secret.querySelector('input').value.startsWith('sqd_' + item.id + '_')) hideKey();
         await load(!key);
       }));
-      if (!key) for (const agent of item.agents) {
-        const line = document.createElement('div');
-        line.className = 'peer-agent';
-        const detail = document.createElement('span');
-        const alias = '@' + item.prefix + '_' + agent;
+      if (key) {
+        keyList.append(row);
+        continue;
+      }
+      const prefixEditor = document.createElement('details');
+      prefixEditor.className = 'peer-prefix';
+      prefixEditor.innerHTML = `<summary></summary><form>
+        <label>New prefix<input name="stem" required maxlength="41" autocapitalize="none"></label>
+        <button>Save prefix</button></form><p>Custom aliases stay the same.</p>`;
+      const prefixForm = prefixEditor.querySelector('form');
+      prefixForm.elements.stem.value = item.aliasPrefix || item.prefix + '_';
+      prefixEditor.querySelector('summary').textContent = 'Alias prefix · ' + prefixForm.elements.stem.value;
+      prefixForm.onsubmit = event => {
+        event.preventDefault();
+        run(async () => {
+          await request('/aliases', { prefix: item.prefix, aliasPrefix: prefixForm.elements.stem.value.trim() });
+          await load(true);
+        });
+      };
+      row.append(prefixEditor);
+      const groups = new Map();
+      for (const agent of item.agents) {
         const provider = item.providers?.[agent];
         const account = item.accounts?.[agent];
-        detail.textContent = alias + (provider ? ' · ' + item.prefix + '/' + provider : ' · Provider unavailable');
-        if (account?.changed) detail.textContent += ' · Provider or login changed';
-        if (account?.local) detail.textContent += ' · Shared with ' + account.local;
-        else if (Number.isFinite(account?.used)) detail.textContent += ' · ' + account.used + '% used at discovery';
+        const manual = !!(provider && account?.choices?.length);
+        const id = JSON.stringify([provider, account?.gauge, manual, manual ? null : account?.local]);
+        if (!groups.has(id)) groups.set(id, { provider, account, manual, agents: [] });
+        groups.get(id).agents.push(agent);
+      }
+      for (const { provider, account, manual, agents } of groups.values()) {
+        const line = document.createElement('div');
+        line.className = 'peer-provider';
+        const detail = document.createElement('span');
+        const title = document.createElement('strong');
+        title.textContent = provider ? item.prefix + '/' + provider : 'Provider unavailable';
+        detail.append(title);
+        const accounts = agents.map(agent => item.accounts?.[agent]);
+        const mixed = new Set(accounts.map(a => a?.local || '')).size > 1;
+        const used = accounts.find(a => Number.isFinite(a?.used))?.used;
+        if (accounts.some(a => a?.changed)) detail.append(' · Provider or login changed');
+        if (!mixed && account?.local) detail.append(' · Shared with ' + account.local);
+        else if (used != null) detail.append(' · ' + used + '% used at discovery');
+        const aliases = document.createElement('span');
+        aliases.textContent = agents.map(agent => {
+          const alias = item.aliases?.[agent];
+          return '@' + (alias?.name || item.prefix + '_' + agent) + (alias?.enabled === false ? ' (disabled)' : '');
+        }).join(', ');
+        detail.append(aliases);
         line.append(detail);
-        if (account?.choices?.length) {
+        if (manual) {
           const select = document.createElement('select');
-          select.setAttribute('aria-label', 'Quota account for ' + alias);
+          select.setAttribute('aria-label', 'Quota account for ' + title.textContent);
           select.append(new Option('Keep separate', ''), ...account.choices.map(id => new Option('Share with ' + id, id)));
-          select.value = account.local || '';
+          if (mixed) {
+            const option = new Option('Mixed — choose one', '', true, true);
+            option.disabled = true;
+            select.prepend(option);
+          } else select.value = account.local || '';
+          const initial = select.selectedIndex;
           select.onchange = () => run(async () => {
             try {
-              await request('/mapping', { prefix: item.prefix, agent, provider: select.value });
+              await request('/mapping', { prefix: item.prefix, remote: provider, gauge: account.gauge, provider: select.value });
               await load();
             } catch (error) {
-              select.value = account.local || '';
+              select.selectedIndex = initial;
               throw error;
             }
           });
@@ -17935,10 +18062,14 @@ function setupPeerSettings() {
     }
     if (updateAgents) {
       _agentsCache = null;
-      await _acAgents();
+      await Promise.all([_acAgents(), loadAgents()]);
     }
   }
-  const tabs = document.querySelectorAll('#settings-tabs [role=tab]');
+  hostForm.elements.prefix.oninput = () => {
+    hostForm.elements.aliasPrefix.placeholder = (hostForm.elements.prefix.value || 'desk').replaceAll('-', '_') + '_';
+  };
+  hostForm.onreset = () => { hostForm.elements.aliasPrefix.placeholder = 'desk_'; };
+  const tabs = [...document.querySelectorAll('#agents-tabs [role=tab]')];
   for (const tab of tabs) {
     tab.onclick = () => {
       if (tab.getAttribute('aria-selected') === 'true') return;
@@ -17949,18 +18080,18 @@ function setupPeerSettings() {
         item.tabIndex = selected ? 0 : -1;
         document.getElementById(item.getAttribute('aria-controls')).hidden = !selected;
       }
-      document.getElementById('config-editor-actions').hidden = !panel.hidden;
+      document.getElementById('view-agents').scrollTop = 0;
       if (panel.hidden) {
         hideKey();
         hostForm.reset();
-        _configCmView?.requestMeasure();
       } else run(() => load());
     };
     tab.onkeydown = event => {
       if (!['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(event.key)) return;
       event.preventDefault();
-      const next = event.key === 'Home' ? tabs[0] : event.key === 'End' ? tabs[1] :
-        tab === tabs[0] ? tabs[1] : tabs[0];
+      const offset = event.key === 'ArrowLeft' ? -1 : 1;
+      const next = event.key === 'Home' ? tabs[0] : event.key === 'End' ? tabs.at(-1) :
+        tabs[(tabs.indexOf(tab) + offset + tabs.length) % tabs.length];
       next.focus();
       next.click();
     };

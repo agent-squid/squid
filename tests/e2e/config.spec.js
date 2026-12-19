@@ -162,6 +162,7 @@ test('agents provider catalog marks unkeyed DeepSeek as unavailable', async ({ p
   await page.goto('/');
   await page.locator('.nav-tab[data-view="agents"]').click();
 
+  await page.locator('#providers-tab').click();
   const row = page.locator('#providers-catalog .bcat-row').filter({ hasText: 'DeepSeek' });
   await expect(row).toBeVisible();
   await expect(row).toContainText('missing: api_key');
@@ -191,6 +192,7 @@ test('agents provider catalog marks configured API-key providers as ready', asyn
   await page.goto('/');
   await page.locator('.nav-tab[data-view="agents"]').click();
 
+  await page.locator('#providers-tab').click();
   const row = page.locator('#providers-catalog .bcat-row').filter({ hasText: 'Qwen' });
   await expect(row).toBeVisible();
   await expect(row).toContainText('API key configured');
@@ -220,6 +222,7 @@ test('agents provider catalog treats keyed DeepSeek as ready without Claude auth
   await page.goto('/');
   await page.locator('.nav-tab[data-view="agents"]').click();
 
+  await page.locator('#providers-tab').click();
   const row = page.locator('#providers-catalog .bcat-row').filter({ hasText: 'DeepSeek' });
   await expect(row).toBeVisible();
   await expect(row).toContainText('API key configured');
@@ -609,23 +612,18 @@ test('agents table sorts by runtime by default and by clickable name/runtime hea
   await expect(page.locator('#agents-list th').nth(1)).toHaveAttribute('aria-sort', 'ascending');
 });
 
-test('agents tab separates agents and runtime catalogs with a divider', async ({ page }) => {
+test('Agents tabs switch panels with arrow keys and wrap around', async ({ page }) => {
   await mockApp(page);
   await page.goto('/');
   await page.getByRole('button', { name: 'Agents' }).click();
-
-  const divider = page.locator('#settings-agents > .agents-section-divider');
-  await expect(divider).toBeVisible();
-  await expect(divider).toHaveCSS('border-top-style', 'solid');
-  await expect.poll(() => page.locator('#settings-agents').evaluate(el => {
-    const children = Array.from(el.children);
-    const divider = el.querySelector('.agents-section-divider');
-    const harnessesLabel = Array.from(el.querySelectorAll('.settings-label')).find(label => label.textContent.trim() === 'Harnesses');
-    return {
-      formBeforeDivider: children.indexOf(document.getElementById('agent-form')) < children.indexOf(divider),
-      dividerBeforeHarnesses: children.indexOf(divider) < children.indexOf(harnessesLabel),
-    };
-  })).toEqual({ formBeforeDivider: true, dividerBeforeHarnesses: true });
+  const tabs = page.locator('#agents-tabs [role=tab]');
+  await expect(tabs).toHaveText(['Agents', 'Harnesses', 'Providers', 'Remotes']);
+  for (let i = 0; i < 4; i++) {
+    await expect(tabs.nth(i)).toHaveAttribute('aria-selected', 'true');
+    await expect(page.locator('#view-agents > [role=tabpanel]:visible')).toHaveCount(1);
+    await tabs.nth(i).press('ArrowRight');
+  }
+  await expect(page.locator('#agent-form')).toBeVisible();
 });
 
 test('agents and settings omit redundant section titles', async ({ page }) => {
@@ -633,7 +631,7 @@ test('agents and settings omit redundant section titles', async ({ page }) => {
   await page.goto('/');
   await page.getByRole('button', { name: 'Agents' }).click();
 
-  await expect(page.locator('#settings-agents > .settings-label')).toHaveText(['Harnesses', 'Providers']);
+  await expect(page.locator('#settings-agents > .settings-label')).toHaveCount(0);
   await expect(page.locator('#settings-agents > .settings-label', { hasText: 'Agents' })).toHaveCount(0);
 
   await page.locator('#hamburger-btn').click();

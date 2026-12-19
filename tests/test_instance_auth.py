@@ -53,8 +53,10 @@ def test_exchange_checks_origin_and_sets_session_cookie(tmp_path, monkeypatch):
 
 
 def test_remote_pairing_requires_an_active_same_origin_session(tmp_path, monkeypatch):
-    from agent import server
+    from agent import server, stats_db
 
+    monkeypatch.setattr(stats_db, "_DB_PATH", tmp_path / "stats.sqlite3")
+    stats_db.init_db()
     now = 0
     credentials = instance_auth.InstanceCredentials(tmp_path / "credentials", clock=lambda: now)
     monkeypatch.setattr(instance_auth, "instance_credentials", lambda: credentials)
@@ -85,8 +87,10 @@ def test_browser_gate_protects_http_and_websocket(tmp_path, monkeypatch):
     import pytest
     from starlette.websockets import WebSocketDisconnect
 
-    from agent import server
+    from agent import server, stats_db
 
+    monkeypatch.setattr(stats_db, "_DB_PATH", tmp_path / "stats.sqlite3")
+    stats_db.init_db()
     now = 0
     credentials = instance_auth.InstanceCredentials(tmp_path / "credentials", clock=lambda: now)
     monkeypatch.setattr(instance_auth, "instance_credentials", lambda: credentials)

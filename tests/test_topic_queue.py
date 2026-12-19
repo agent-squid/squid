@@ -1628,3 +1628,22 @@ def test_stopall_only_drains_matching_agent_and_mode():
     cancel.assert_called_once_with(1, "Cancelled before start")
     assert result["drained"] == 1
     assert [item["msg_id"] for item in remaining] == [2, 3]
+
+
+def test_remote_automation_rejects_runtime_change_while_queued(tmp_path, monkeypatch):
+    monkeypatch.setattr(stats_db, "_DB_PATH", tmp_path / "db")
+    stats_db.init_db()
+
+    async def run():
+        item = QueueItem(seq=0, topic="work", agent="codex", prompt="hello", context_history=[],
+                         backend="codex", msg_id=124, peer_runtime_fingerprint="old-runtime")
+        with patch("agent.stats_db.update_assistant_message") as update, \
+             patch("agent.runners.runner_for_agent") as runner:
+            await TopicWorker("work")._process(item)
+        runner.assert_not_called()
+        error = item.out_q.get_nowait()["_error"]
+        assert "Remote provider settings changed" in error
+        update.assert_called_once_with(124, error, None, "error", only_if_pending=True)
+        assert item.out_q.get_nowait() is None
+
+    asyncio.run(run())

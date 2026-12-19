@@ -77,6 +77,11 @@ class WatchDispatch:
                     await self.reject(run_id, reason if reason in BLOCK_REASONS else 'preparation_failed')
                 return
             await call(store.set_state, run_id, 'queued')
+            if prepared.get('peer_dispatch'):
+                from .peer_orchestration import watch as execute_remote
+                error = await execute_remote(self, run_id, prepared)
+                await call(store.settle, self.service, run_id, interrupted=True, queue_error=error)
+                return
             keys = ('topic', 'context_history', 'harness', 'provider', 'backend', 'model', 'agent',
                     'cwd', 'source_cwd', 'configured_cwd', 'response_timeout', 'resume_session_id',
                     'adhoc', 'lookback', 'code_roots', 'display_prompt', 'worktree_setup_elapsed_ms',

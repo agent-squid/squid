@@ -204,6 +204,7 @@ class QueueItem:
     codex_binding: Optional[Binding] = None
     approved_runtime: Optional[provider_policy.Runtime] = None
     out_q: asyncio.Queue = field(default_factory=asyncio.Queue)
+    peer_runtime_fingerprint: Optional[str] = None
 
 
 class TopicWorker:
@@ -518,6 +519,8 @@ class TopicWorker:
         from . import codex_subscription, sandbox_home
         binding = item.codex_binding
         def check_provider_policy(resolved, rule):
+            if item.peer_runtime_fingerprint is not None and resolved.fingerprint != item.peer_runtime_fingerprint:
+                raise ValueError("Remote provider settings changed. Refresh the host before retrying.")
             decision = rule.decision(resolved.provider.id) if rule else None
             if decision:
                 fingerprint = (codex_subscription.session_fingerprint(resolved.fingerprint, binding)
@@ -534,13 +537,18 @@ class TopicWorker:
             resolved = resolve_agent(harness, provider)
             rule = None if item.native_shell else provider_policy.rule_for(item.topic)
             check_provider_policy(resolved, rule)
+            # Reject revoked or stale peer scope before touching a worktree.
+            if "." in item.topic:
+                from .peer_conversations import check_launch
+                await asyncio.to_thread(check_launch, item.topic, item.agent, item.msg_id, item.code_roots)
             from .effort import effort_args
             selected_effort_args = () if item.native_shell else effort_args(
                 harness, resolved.provider.id, item.model, item.effort
             )
         except ValueError as exc:
-            if binding is not None and item.msg_id is not None:
-                rebind_pending_assistant_session(item.msg_id, None)
+            if item.msg_id is not None and (binding is not None or item.peer_runtime_fingerprint is not None):
+                if binding is not None:
+                    rebind_pending_assistant_session(item.msg_id, None)
                 update_assistant_message(item.msg_id, str(exc), None, "error", only_if_pending=True)
             await item.out_q.put({"_error": str(exc)})
             await item.out_q.put(None)
@@ -799,6 +807,9 @@ class TopicWorker:
                 await _emit_tool(no_change_tool)
 
         async def _check_launch_scope():
+            from .peer_conversations import check_launch
+            if "." in item.topic:
+                await asyncio.to_thread(check_launch, item.topic, item.agent, item.msg_id, item.code_roots)
             from . import continuations, flow
             if not await asyncio.to_thread(flow.execution_allowed, item.msg_id):
                 raise RuntimeError('Flow execution no longer authorized')
@@ -845,7 +856,7 @@ class TopicWorker:
                 if not item.native_shell:
                     try:
                         rule = provider_policy.rule_for(item.topic)
-                        if rule:
+                        if rule or item.peer_runtime_fingerprint is not None:
                             current_runtime = resolve_agent(harness, provider)
                             check_provider_policy(current_runtime, rule)
                             if current_runtime.fingerprint != resolved.fingerprint:
@@ -1259,6 +1270,7 @@ class TopicDispatcher:
         watch_run_id: Optional[str] = None,
         codex_binding: Optional[Binding] = None,
         approved_runtime: Optional[provider_policy.Runtime] = None,
+        peer_runtime_fingerprint: Optional[str] = None,
     ) -> tuple[asyncio.Queue, int, TopicWorker]:
         from .resolve import split_agent_ref
         resolved_harness, resolved_provider = split_agent_ref(harness or backend, provider)
@@ -1340,6 +1352,7 @@ class TopicDispatcher:
             shell_topic_memory=shell_topic_memory,
             refresh_session_at_start=True,
             codex_binding=codex_binding, approved_runtime=approved_runtime,
+            peer_runtime_fingerprint=peer_runtime_fingerprint,
             watch_run_id=watch_run_id,
         )
         seq = await worker.enqueue(item)

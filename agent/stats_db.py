@@ -148,10 +148,49 @@ _TABLES = [
         created_at  TEXT DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now')),
         PRIMARY KEY (topic, agent)
     )""",
+    """CREATE TABLE IF NOT EXISTS peer_agents (
+        name TEXT PRIMARY KEY REFERENCES agents(name) ON DELETE CASCADE,
+        uid TEXT UNIQUE NOT NULL, legacy_lane INTEGER NOT NULL DEFAULT 0
+    )""",
+    """CREATE TRIGGER IF NOT EXISTS peer_agent_created AFTER INSERT ON agents
+       BEGIN
+           INSERT INTO peer_agents(name,uid) VALUES(NEW.name,lower(hex(randomblob(16))));
+       END""",
     """CREATE TABLE IF NOT EXISTS peer_identity (id INTEGER PRIMARY KEY, epoch TEXT NOT NULL)""",
+    """CREATE TABLE IF NOT EXISTS peer_desktop_profiles (
+        msg_id INTEGER PRIMARY KEY REFERENCES chat_messages(id) ON DELETE CASCADE,
+        profile TEXT NOT NULL
+    )""",
+    """CREATE TABLE IF NOT EXISTS remote_replay (
+        epoch TEXT NOT NULL, id TEXT NOT NULL, position INTEGER NOT NULL,
+        PRIMARY KEY(epoch,id), FOREIGN KEY(epoch,id) REFERENCES remote_conversations(epoch,id) ON DELETE CASCADE
+    )""",
+    """CREATE TABLE IF NOT EXISTS remote_conversations (
+        epoch TEXT NOT NULL, id TEXT NOT NULL, principal TEXT NOT NULL,
+        endpoint TEXT NOT NULL, agent_uid TEXT NOT NULL, topic TEXT NOT NULL,
+        remote_topic TEXT NOT NULL, PRIMARY KEY(epoch,id),
+        UNIQUE(principal,agent_uid,topic)
+    )""",
+    """CREATE TABLE IF NOT EXISTS peer_conversations (
+        id TEXT PRIMARY KEY, peer TEXT NOT NULL, origin_epoch TEXT NOT NULL,
+        origin_topic TEXT NOT NULL, agent TEXT NOT NULL, agent_uid TEXT NOT NULL,
+        topic TEXT UNIQUE NOT NULL,
+        UNIQUE(peer, origin_epoch, origin_topic, agent_uid)
+    )""",
+    """CREATE TABLE IF NOT EXISTS peer_conversation_turns (
+        position INTEGER PRIMARY KEY AUTOINCREMENT,
+        conversation_id TEXT NOT NULL REFERENCES peer_conversations(id),
+        msg_id INTEGER UNIQUE NOT NULL REFERENCES chat_messages(id) ON DELETE CASCADE
+    )""",
+    """CREATE INDEX IF NOT EXISTS peer_conversation_order
+       ON peer_conversation_turns(conversation_id, position)""",
     """CREATE TABLE IF NOT EXISTS peer_requests (
         peer TEXT, request_id TEXT, digest TEXT NOT NULL, msg_id INTEGER,
         PRIMARY KEY(peer, request_id)
+    )""",
+    """CREATE TABLE IF NOT EXISTS peer_sequence_grants (
+        msg_id INTEGER PRIMARY KEY REFERENCES chat_messages(id) ON DELETE CASCADE,
+        name TEXT, digest TEXT, provider TEXT NOT NULL
     )""",
     """CREATE TABLE IF NOT EXISTS peer_execution (
         msg_id INTEGER PRIMARY KEY REFERENCES chat_messages(id) ON DELETE CASCADE,
@@ -171,6 +210,7 @@ _TABLES = [
         endpoint TEXT NOT NULL, principal TEXT NOT NULL, payload TEXT NOT NULL,
         remote_id INTEGER, epoch TEXT, cancel INTEGER NOT NULL DEFAULT 0
     )""",
+    """CREATE INDEX IF NOT EXISTS remote_execution_lookup ON remote_turns(epoch,remote_id)""",
     """CREATE TABLE IF NOT EXISTS run_events (
         id         INTEGER PRIMARY KEY AUTOINCREMENT,
         msg_id     INTEGER NOT NULL,
@@ -471,6 +511,7 @@ def _migrate_flow_steps_run_scoped_identity(conn: sqlite3.Connection) -> None:
             delay_seconds INTEGER NOT NULL DEFAULT 0 CHECK(delay_seconds >= 0),
             due_at TEXT,
             dispatch_key TEXT NOT NULL,
+            peer_revision TEXT,
             claimed_at TEXT,
             attempt INTEGER NOT NULL DEFAULT 0,
             user_msg_id INTEGER,
@@ -658,13 +699,13 @@ def _insert_flow_run(conn, flow_run_id, route, original_prompt_msg_id, steps, *,
         conn.execute(
             """INSERT INTO flow_steps
                (step_id, flow_run_id, branch_index, leg, repeat_index, dependencies,
-                topic, agent, fresh, status, delay_seconds, due_at, dispatch_key)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                topic, agent, fresh, status, delay_seconds, due_at, dispatch_key, peer_revision)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
             (str(step["step_id"]), flow_run_id, int(step.get("branch_index", 0)),
              step.get("leg", "origin"), int(step.get("repeat_index", 0)), json.dumps(dependencies),
              step["topic"], step["agent"], int(bool(step.get("fresh"))), status,
              max(0, int(step.get("delay_seconds", 0))),
-             due_at, step.get("dispatch_key") or str(step["step_id"])),
+             due_at, step.get("dispatch_key") or str(step["step_id"]), step.get("peer_revision")),
         )
 
 
@@ -1020,6 +1061,9 @@ def cancel_flow_run(flow_run_id: str, now: str, reason: Optional[str] = None, *,
                WHERE flow_run_id=? AND status NOT IN ('done', 'error', 'cancelled')""",
             (reason, now, now, flow_run_id),
         )
+        conn.execute("""UPDATE remote_turns SET cancel=1 WHERE msg_id IN
+            (SELECT assistant_msg_id FROM flow_steps WHERE flow_run_id=? AND status='cancelled')""",
+            (flow_run_id,))
         if cancel_continuations:
             from .continuations import cancel_sequence
             origins = conn.execute("""
@@ -1216,6 +1260,19 @@ def init_db() -> None:
         initialize_routes(conn)
         from .task_workspaces import initialize as initialize_task_workspaces
         initialize_task_workspaces(conn)
+        # Existing installations have sessions keyed by the original agent name.
+        conn.execute("""INSERT INTO peer_agents(name,uid,legacy_lane)
+            SELECT name,lower(hex(randomblob(16))),1 FROM agents
+            WHERE name NOT IN (SELECT name FROM peer_agents)""")
+        if "agent_uid" not in _table_columns(conn, "remote_turns"):
+            conn.execute("ALTER TABLE remote_turns ADD COLUMN agent_uid TEXT")
+        if "parent_id" not in _table_columns(conn, "remote_turns"):
+            conn.execute("ALTER TABLE remote_turns ADD COLUMN parent_id INTEGER")
+        if "depth" not in _table_columns(conn, "remote_turns"):
+            conn.execute("ALTER TABLE remote_turns ADD COLUMN depth INTEGER NOT NULL DEFAULT 0")
+        conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS remote_child ON remote_turns(parent_id)")
+        if "reporting_prefix" not in _table_columns(conn, "remote_turns"):
+            conn.execute("ALTER TABLE remote_turns ADD COLUMN reporting_prefix TEXT")
         if "pause_reason" not in _table_columns(conn, "watches"):
             conn.execute("ALTER TABLE watches ADD COLUMN pause_reason TEXT")
             conn.execute("""UPDATE watches SET pause_reason=
@@ -1270,6 +1327,8 @@ def init_db() -> None:
         conn.execute("RELEASE watch_flow_deletion_migration")
         _migrate_flow_steps_run_scoped_identity(conn)
         flow_step_columns = _table_columns(conn, "flow_steps")
+        if "peer_revision" not in flow_step_columns:
+            conn.execute("ALTER TABLE flow_steps ADD COLUMN peer_revision TEXT")
         if "delay_seconds" not in flow_step_columns:
             conn.execute(
                 "ALTER TABLE flow_steps ADD COLUMN delay_seconds INTEGER NOT NULL DEFAULT 0 CHECK(delay_seconds >= 0)"
@@ -1425,6 +1484,12 @@ def init_db() -> None:
 
 
 # ── agents ────────────────────────────────────────────────────────────────────
+
+def peer_agent(name):
+    with _connection() as conn:
+        row = conn.execute("SELECT uid,legacy_lane FROM peer_agents WHERE name=?", (name,)).fetchone()
+    return dict(row) if row else {}
+
 
 def list_agents() -> list[dict]:
     with _connection() as conn:
@@ -2717,10 +2782,11 @@ def mark_orphaned_pending(before_created_at: Optional[str] = None) -> int:
 
 # Only the originating prompt carries the requested pass count. Continuation
 # passes have their own rows and must not look like new loops in history.
-_PROMPT_LOOP_PASSES = """(
+_PROMPT_LOOP_PASSES = """COALESCE((
     SELECT c.loop_passes FROM continuations c
     WHERE c.parent_id = m.id AND c.origin_parent_id = m.id AND c.loop_passes > 0
-) AS loop_passes"""
+),(SELECT json_extract(r.payload,'$.loop_passes') FROM remote_turns r
+   WHERE r.msg_id=m.id AND r.parent_id IS NULL)) AS loop_passes"""
 
 
 def get_message(msg_id: int) -> Optional[dict]:
@@ -3254,13 +3320,15 @@ def get_recent_prompt_entries(limit: int = 50) -> list[dict]:
             params = [before, batch_size] if before is not None else [batch_size]
             rows = conn.execute(
                 f"""SELECT u.id, u.created_at, u.content, u.topic, u.agent, u.flow_route, u.lookback,
-                           c.loop_passes, c.loop_route, COALESCE(a.adhoc, u.adhoc, 0) AS adhoc
+                           COALESCE(c.loop_passes, json_extract(r.payload,'$.loop_passes')) AS loop_passes,
+                           c.loop_route, COALESCE(a.adhoc, u.adhoc, 0) AS adhoc
                     FROM chat_messages u
                     LEFT JOIN chat_messages a ON a.id = (
                         SELECT first.id FROM chat_messages first
                         WHERE first.reply_to = u.id AND first.role = 'assistant'
                         ORDER BY first.id LIMIT 1
                     )
+                    LEFT JOIN remote_turns r ON r.msg_id=a.id AND r.parent_id IS NULL
                     LEFT JOIN continuations c ON c.parent_id = a.id AND c.origin_parent_id = a.id
                     WHERE u.role = 'user' AND COALESCE(u.source, 'human') = 'human'
                       AND u.content IS NOT NULL AND TRIM(u.content) != ''
@@ -4001,7 +4069,7 @@ def _merge_chart_aggregates(
         cm_clauses.append("datetime(re.created_at) >= datetime(?)")
         cm_params.append(cutoff)
     _append_stats_anchor_upper(cm_clauses, cm_params, "re.created_at", anchor)
-    _append_stats_in_filter(cm_clauses, cm_params, "cm.agent", agents)
+    _append_stats_in_filter(cm_clauses, cm_params, _REPORTING_AGENT, agents)
     _append_stats_in_filter(cm_clauses, cm_params, "cm.topic", topics)
     if adhoc == "session":
         cm_clauses.append("COALESCE(cm.adhoc, 0) = 0")
@@ -4015,7 +4083,7 @@ def _merge_chart_aggregates(
         count_clauses.append("datetime(cm.created_at) >= datetime(?)")
         count_params.append(cutoff)
     _append_stats_anchor_upper(count_clauses, count_params, "cm.created_at", anchor)
-    _append_stats_in_filter(count_clauses, count_params, "cm.agent", agents)
+    _append_stats_in_filter(count_clauses, count_params, _REPORTING_AGENT, agents)
     _append_stats_in_filter(count_clauses, count_params, "cm.topic", topics)
     if adhoc == "session":
         count_clauses.append("COALESCE(cm.adhoc, 0) = 0")
@@ -4111,6 +4179,30 @@ def _merge_chart_aggregates(
             row[field] = _aggregate_values(grouped.get(row["period"], []), agg)
 
 
+# Preserve transcript aliases. Resolve reporting names only for verified identities.
+_REPORTING_AGENT = """COALESCE((SELECT peer_label(epoch,agent_uid,endpoint) FROM remote_turns
+                                WHERE msg_id=cm.id),cm.agent)"""
+
+
+@contextmanager
+def _stats_connection():
+    labels = None
+
+    def peer_label(epoch, uid, endpoint):
+        nonlocal labels
+        if uid and labels is None:
+            from .peer_settings import reporting_aliases
+            labels = reporting_aliases()
+        if uid and (epoch, uid) in labels:
+            return labels[epoch, uid]
+        # A reused alias must never collect an obsolete or unverified identity.
+        return f"{endpoint} [{(epoch or 'unknown')[:12]}/{uid or 'legacy'}]"
+
+    with _connection() as conn:
+        conn.create_function("peer_label", 3, peer_label)
+        yield conn
+
+
 _EXECUTION_HOST = "COALESCE((SELECT substr(endpoint,1,instr(endpoint,'/')-1) FROM remote_turns WHERE msg_id=cm.id),'local')"
 
 
@@ -4156,7 +4248,7 @@ def get_aggregated_stats(
         cm_clauses.append("datetime(re.created_at) >= datetime(?)")
         cm_params.append(cutoff)
     _append_stats_anchor_upper(cm_clauses, cm_params, "re.created_at", anchor)
-    _append_stats_in_filter(cm_clauses, cm_params, "cm.agent", agents)
+    _append_stats_in_filter(cm_clauses, cm_params, _REPORTING_AGENT, agents)
     _append_stats_in_filter(cm_clauses, cm_params, _EXECUTION_HOST, _stats_filter_values(host))
     _append_stats_in_filter(cm_clauses, cm_params, "cm.topic", topics)
     _append_stats_status_filter(cm_clauses, cm_params, statuses)
@@ -4179,7 +4271,7 @@ def get_aggregated_stats(
         count_clauses.append("datetime(COALESCE(cm.completed_at, cm.created_at)) >= datetime(?)")
         count_params.append(cutoff)
     _append_stats_anchor_upper(count_clauses, count_params, "COALESCE(cm.completed_at, cm.created_at)", anchor)
-    _append_stats_in_filter(count_clauses, count_params, "cm.agent", agents)
+    _append_stats_in_filter(count_clauses, count_params, _REPORTING_AGENT, agents)
     _append_stats_in_filter(count_clauses, count_params, _EXECUTION_HOST, _stats_filter_values(host))
     _append_stats_in_filter(count_clauses, count_params, "cm.topic", topics)
     _append_stats_status_filter(count_clauses, count_params, statuses)
@@ -4213,7 +4305,7 @@ def get_aggregated_stats(
     ss_where = " AND ".join(ss_clauses)
 
     try:
-        with _connection() as conn:
+        with _stats_connection() as conn:
             event_rows = conn.execute(
                 f"""SELECT {re_bucket} AS period, cm.id AS msg_id,
                           COALESCE(cm.adhoc, 0) AS adhoc, cm.status, cm.quota_delta, re.payload,
@@ -4323,7 +4415,7 @@ def get_stats_by_turn(
         clauses.append(f"datetime({turn_time_expr}) >= datetime(?)")
         params.append(cutoff)
     _append_stats_anchor_upper(clauses, params, turn_time_expr, anchor)
-    _append_stats_in_filter(clauses, params, "cm.agent", agents)
+    _append_stats_in_filter(clauses, params, _REPORTING_AGENT, agents)
     _append_stats_in_filter(clauses, params, _EXECUTION_HOST, _stats_filter_values(host))
     _append_stats_in_filter(clauses, params, "cm.topic", topics)
     _append_stats_status_filter(clauses, params, statuses)
@@ -4340,10 +4432,12 @@ def get_stats_by_turn(
     where = " AND ".join(clauses)
 
     try:
-        with _connection() as conn:
+        with _stats_connection() as conn:
             rows = conn.execute(
                 f"""SELECT cm.id AS msg_id, {turn_time_expr} AS period, cm.topic,
-                           {_EXECUTION_HOST} AS execution_host, cm.agent, cm.adhoc, cm.status, cm.quota_delta,
+                           {_EXECUTION_HOST} AS execution_host, {_REPORTING_AGENT} AS agent,
+                           (SELECT epoch || '/' || agent_uid FROM remote_turns WHERE msg_id=cm.id) AS remote_agent_id,
+                           cm.adhoc, cm.status, cm.quota_delta,
                            cm.created_at AS cm_created_at, cm.completed_at AS cm_completed_at,
                            re.payload,
                            {_marked_bad_expr("cm")} AS marked_bad
@@ -4369,6 +4463,8 @@ def get_stats_by_turn(
             stats = json.loads(payload) if payload else {}
         except (json.JSONDecodeError, TypeError):
             stats = {}
+        for key in ("provider", "remote_provider", "model"):
+            row[key] = stats.get(key)
         row["sessions"] = 1
         row["total_turns"] = 1
         row["done_turns"] = 1 if row.get("status") == "done" else 0
@@ -4580,7 +4676,7 @@ def get_stats_by_breakdown(
         cm_clauses.append("datetime(re.created_at) >= datetime(?)")
         cm_params.append(cutoff)
     _append_stats_anchor_upper(cm_clauses, cm_params, "re.created_at", anchor)
-    _append_stats_in_filter(cm_clauses, cm_params, "cm.agent", agents)
+    _append_stats_in_filter(cm_clauses, cm_params, _REPORTING_AGENT, agents)
     _append_stats_in_filter(cm_clauses, cm_params, _EXECUTION_HOST, _stats_filter_values(host))
     _append_stats_in_filter(cm_clauses, cm_params, "cm.topic", topics)
     _append_stats_status_filter(cm_clauses, cm_params, statuses)
@@ -4623,7 +4719,7 @@ def get_stats_by_breakdown(
         count_clauses.append("datetime(COALESCE(cm.completed_at, cm.created_at)) >= datetime(?)")
         count_params.append(cutoff)
     _append_stats_anchor_upper(count_clauses, count_params, "COALESCE(cm.completed_at, cm.created_at)", anchor)
-    _append_stats_in_filter(count_clauses, count_params, "cm.agent", agents)
+    _append_stats_in_filter(count_clauses, count_params, _REPORTING_AGENT, agents)
     _append_stats_in_filter(count_clauses, count_params, _EXECUTION_HOST, _stats_filter_values(host))
     _append_stats_in_filter(count_clauses, count_params, "cm.topic", topics)
     _append_stats_status_filter(count_clauses, count_params, statuses)
@@ -4638,10 +4734,10 @@ def get_stats_by_breakdown(
     ss_where = " AND ".join(ss_clauses)
 
     try:
-        with _connection() as conn:
+        with _stats_connection() as conn:
             event_rows = conn.execute(
                 f"""SELECT {re_bucket} AS period, cm.id AS msg_id, cm.topic,
-                          COALESCE(cm.agent, 'unknown') AS agent,
+                          COALESCE({_REPORTING_AGENT}, 'unknown') AS agent,
                           COALESCE(cm.adhoc, 0) AS adhoc, cm.status, cm.quota_delta, re.payload,
                           {_marked_bad_expr("cm")} AS marked_bad
                     FROM chat_messages cm
@@ -4668,7 +4764,7 @@ def get_stats_by_breakdown(
             ).fetchall()
             count_rows = conn.execute(
                 f"""SELECT {cm_bucket} AS period, cm.id AS msg_id, cm.topic,
-                          COALESCE(cm.agent, 'unknown') AS agent,
+                          COALESCE({_REPORTING_AGENT}, 'unknown') AS agent,
                           COALESCE(cm.adhoc, 0) AS adhoc, cm.status,
                           {_marked_bad_expr("cm")} AS marked_bad
                     FROM chat_messages cm
@@ -4846,7 +4942,7 @@ def get_stats_by_agent(
         cm_params.append(cutoff)
     _append_stats_anchor_upper(cm_clauses, cm_params, "re.created_at", anchor)
     _append_stats_in_filter(cm_clauses, cm_params, "cm.topic", topics)
-    _append_stats_in_filter(cm_clauses, cm_params, "cm.agent", agents)
+    _append_stats_in_filter(cm_clauses, cm_params, _REPORTING_AGENT, agents)
     _append_stats_in_filter(cm_clauses, cm_params, _EXECUTION_HOST, _stats_filter_values(host))
 
     if adhoc == "session":
@@ -4883,9 +4979,9 @@ def get_stats_by_agent(
     ss_where = " AND ".join(ss_clauses)
 
     try:
-        with _connection() as conn:
+        with _stats_connection() as conn:
             event_rows = conn.execute(
-                f"""SELECT COALESCE(cm.agent, 'unknown') AS agent,
+                f"""SELECT COALESCE({_REPORTING_AGENT}, 'unknown') AS agent,
                           cm.id AS msg_id, COALESCE(cm.adhoc, 0) AS adhoc, cm.status,
                           cm.quota_delta, re.payload, {_marked_bad_expr("cm")} AS marked_bad
                     FROM chat_messages cm
@@ -4909,7 +5005,7 @@ def get_stats_by_agent(
                 ss_params,
             ).fetchall()
             count_rows = [] if providers else conn.execute(
-                f"""SELECT COALESCE(cm.agent, 'unknown') AS agent,
+                f"""SELECT COALESCE({_REPORTING_AGENT}, 'unknown') AS agent,
                           cm.id AS msg_id, COALESCE(cm.adhoc, 0) AS adhoc, cm.status,
                           {_marked_bad_expr("cm")} AS marked_bad
                     FROM chat_messages cm
@@ -4976,7 +5072,7 @@ def get_stats_by_topic(
         cm_clauses.append("datetime(re.created_at) >= datetime(?)")
         cm_params.append(cutoff)
     _append_stats_anchor_upper(cm_clauses, cm_params, "re.created_at", anchor)
-    _append_stats_in_filter(cm_clauses, cm_params, "cm.agent", agents)
+    _append_stats_in_filter(cm_clauses, cm_params, _REPORTING_AGENT, agents)
     _append_stats_in_filter(cm_clauses, cm_params, _EXECUTION_HOST, _stats_filter_values(host))
     _append_stats_in_filter(cm_clauses, cm_params, "cm.topic", topics)
 
@@ -5014,7 +5110,7 @@ def get_stats_by_topic(
     ss_where = " AND ".join(ss_clauses)
 
     try:
-        with _connection() as conn:
+        with _stats_connection() as conn:
             event_rows = conn.execute(
                 f"""SELECT COALESCE(cm.topic, 'unknown') AS topic,
                           cm.id AS msg_id, COALESCE(cm.adhoc, 0) AS adhoc, cm.status,
@@ -5094,7 +5190,7 @@ def get_stats_by_topic(
 
 def get_stats_filter_options() -> dict:
     try:
-        with _connection() as conn:
+        with _stats_connection() as conn:
             agents = [
                 r[0] for r in conn.execute(
                     f"""SELECT DISTINCT agent_value FROM (
@@ -5102,8 +5198,8 @@ def get_stats_filter_options() -> dict:
                           FROM session_stats
                           WHERE agent IS NOT NULL OR harness IS NOT NULL
                           UNION
-                          SELECT agent AS agent_value
-                          FROM chat_messages
+                          SELECT {_REPORTING_AGENT} AS agent_value
+                          FROM chat_messages cm
                           WHERE role='assistant' AND agent IS NOT NULL
                             AND status IN ('done', 'error', 'cancelled')
                         ) WHERE agent_value IS NOT NULL ORDER BY 1"""
@@ -5687,12 +5783,17 @@ def insert_run_event(msg_id: int, seq: int, event_type: str, payload: Optional[s
         else:
             if remote_cursor is not None:
                 conn.execute("INSERT INTO remote_progress(msg_id,cursor) VALUES (?,?) "
-                             "ON CONFLICT(msg_id) DO UPDATE SET cursor=excluded.cursor", (msg_id, remote_cursor))
+                             "ON CONFLICT(msg_id) DO UPDATE SET cursor=max(cursor,excluded.cursor)", (msg_id, remote_cursor))
             if event_type == "stats":
                 # Keep the last per-turn counters even after the stream expires.
-                conn.execute("INSERT OR REPLACE INTO peer_usage SELECT ?,?,?,? "
-                             "WHERE EXISTS (SELECT 1 FROM peer_requests WHERE msg_id=?)",
-                             (msg_id, seq, payload, event_created_at, msg_id))
+                conn.execute("INSERT INTO peer_usage SELECT ?,?,?,? "
+                             "WHERE EXISTS (SELECT 1 FROM peer_conversation_turns WHERE msg_id=? UNION ALL "
+                             "SELECT 1 FROM peer_requests WHERE msg_id=? UNION ALL "
+                             "SELECT 1 FROM continuations c JOIN peer_sequence_grants g "
+                             "ON g.msg_id=c.origin_parent_id WHERE c.child_id=?) "
+                             "ON CONFLICT(msg_id) DO UPDATE SET seq=excluded.seq,payload=excluded.payload,"
+                             "created_at=excluded.created_at WHERE excluded.seq>peer_usage.seq",
+                             (msg_id, seq, payload, event_created_at, msg_id, msg_id, msg_id))
             message = conn.execute("SELECT topic, agent FROM chat_messages WHERE id=?", (msg_id,)).fetchone()
             if message:
                 event_payload = payload

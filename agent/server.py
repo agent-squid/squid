@@ -74,7 +74,7 @@ from .stats_db import get_usage_stats
 from .topic_queue import TopicDispatcher
 from .context_sync import sync_now, maybe_sync
 from .topics import normalize_topic_slug
-from . import remote_squid, peer_settings
+from . import remote_squid, peer_settings, peer_conversations
 from .memory import (
     _split_frontmatter,
     ensure_topic_memory_placeholder,
@@ -1086,14 +1086,24 @@ def _persist_flow_plan(flow_run_id: Optional[str], flow_route: Optional[str], pr
     if not flow_run_id or not flow_route:
         return None
     from .flow import durable_flow_plan
+    from . import peer_orchestration
     plan = durable_flow_plan(flow_route)
     if not plan:
+        if prepared.get("peer_dispatch"):
+            error = "Remote Flow requires a durable plan."
+            update_assistant_message(prepared["asst_msg_id"], error, None, "error")
+            return error
         return None
     created_run = False
     claimed_origin_id: Optional[str] = None
     origin_running = False
     try:
         existing_run = get_flow_run(flow_run_id)
+        if not existing_run:
+            aliases = remote_squid.aliases()
+            for step in plan:
+                if step["agent"] in aliases:
+                    step["peer_revision"] = peer_orchestration.target(step["agent"])
         create_flow_run(
             flow_run_id, flow_route, prepared["user_msg_id"], plan,
             if_not_exists=True, execution_mode="durable",
@@ -1118,6 +1128,10 @@ def _persist_flow_plan(flow_run_id: Optional[str], flow_route: Optional[str], pr
         if not transition_flow_step(flow_run_id, origin["step_id"], "claimed", "running", now):
             raise RuntimeError("durable Flow origin could not enter running state")
         origin_running = True
+        if origin.get("peer_revision") != peer_orchestration.target(prepared["agent"]):
+            raise RuntimeError("Flow origin changed")
+        if prepared.get("peer_dispatch"):
+            peer_orchestration.start(prepared)
     except Exception:
         log.exception("durable Flow plan persistence failed flow_run_id=%s route=%s", flow_run_id, flow_route)
         error = "Durable Flow plan could not be persisted. The turn was not started."
@@ -1166,6 +1180,15 @@ async def _prepare_chat_turn(
 ) -> Union[dict, JSONResponse]:
     if remote_squid.peer_lane(topic) and peer_roots is None:
         return JSONResponse({"error": "reserved_peer_topic"}, status_code=403)
+    shared_link = peer_conversations.lookup(topic)
+    if shared_link:
+        agent = agent or shared_link["agent"]
+        if (agent != shared_link["agent"] or source not in {"human", "peer", "continuation"}
+                or flow_run_id or watch_run_id or task_id or task_workspace or override_cwd
+                or (source == "human" and (adhoc or loop_passes or message.lstrip().startswith("!")
+                    or _is_backend_native_chat_command(message)))):
+            return JSONResponse({"error": "shared_topic_requires_direct_chat"}, status_code=403)
+        include_topic_memory = True
     aliases = remote_squid.aliases()
     native_shell = message.lstrip().startswith("!")
     try:
@@ -1207,6 +1230,8 @@ async def _prepare_chat_turn(
                 resolved_agent = default["name"]
                 agent_config = default
 
+    if shared_link and (resolved_agent != shared_link["agent"] or agent_config.get("harness") == "squid"):
+        return JSONResponse({"error": "shared_agent_changed"}, status_code=409)
     if resolved_agent in aliases and agent_config.get("harness") != "squid":
         return JSONResponse({"error": "remote_alias_conflicts_with_local_agent"}, status_code=409)
 
@@ -1218,9 +1243,11 @@ async def _prepare_chat_turn(
 
     remote = agent_config.get("harness") == "squid"
     if remote:
-        if (source != "human" or peer_roots is not None or native_shell or _is_backend_native_chat_command(message)
-                or flow_run_id or flow_route or watch_run_id or task_workspace is not None or task_id
-                or override_cwd or loop_passes or attached_paths):
+        member = source == "workflow" and flow_run_id and flow_step_id
+        watched = source == "watch" and watch_run_id
+        if ((source != "human" and not member and not watched) or peer_roots is not None or native_shell
+                or _is_backend_native_chat_command(message) or task_workspace is not None or task_id
+                or override_cwd or attached_paths or (flow_run_id and not flow_route)):
             return JSONResponse({"error": "remote_requires_standalone_prompt"}, status_code=403)
         endpoint = agent_config["destination"]
         try:
@@ -1230,6 +1257,14 @@ async def _prepare_chat_turn(
         provider = pairing.get("providers", {}).get(endpoint.split("/")[1])
         if rule and not provider:
             return policy_error("provider_unverified", None)
+        if flow_run_id or watch_run_id or loop_passes:
+            from .peer_orchestration import revision
+            try:
+                revision(endpoint, pairing)
+            except ValueError as exc:
+                return JSONResponse({"error": str(exc)}, status_code=409)
+        if watched:
+            adhoc = True
         harness, backend, resolved_runtime = "squid", "squid", None
     else:
         try:
@@ -1293,12 +1328,13 @@ async def _prepare_chat_turn(
         if (source != "human" or flow_run_id or flow_route or watch_run_id or not resolved_agent
                 or native_shell or native_backend_command or harness == "echo"
                 or task_workspace is not None or task_id is not None
-                or effective_protocol(resolved_runtime, adhoc=adhoc) != "oneshot-cli"):
+                or (not remote and effective_protocol(resolved_runtime, adhoc=adhoc) != "oneshot-cli")
+                or (remote and len(message) > 16000)):
             return JSONResponse({
                 "error": "loop_requires_standalone_oneshot_agent",
                 "detail": "Loops require a standalone prompt on a one-shot agent.",
             }, status_code=400)
-        if not WORKTREE_ISOLATION_ENABLED:
+        if not remote and not WORKTREE_ISOLATION_ENABLED:
             return JSONResponse({
                 "error": "loop_requires_worktree_isolation",
                 "detail": "Enable worktree isolation to use prompt loops.",
@@ -1381,7 +1417,7 @@ async def _prepare_chat_turn(
             task_id = watch_task['id']
         task_targeted = task_workspace is not None or task_id is not None
         if task_targeted:
-            if not WORKTREE_ISOLATION_ENABLED or native_shell or native_backend_command or override_cwd or harness == 'echo':
+            if remote or not WORKTREE_ISOLATION_ENABLED or native_shell or native_backend_command or override_cwd or harness == 'echo':
                 raise ValueError('task workspace requires isolated editing turn')
             if task_workspace is not None and (source != 'human' or task_id or
                     set(task_workspace) != {'repository', 'base_ref'}):
@@ -1429,7 +1465,7 @@ async def _prepare_chat_turn(
 
     memory_revision: Optional[str] = None
     memory_data_for_prompt: Optional[dict] = None
-    if not native_backend_command and include_topic_memory:
+    if not remote and not native_backend_command and include_topic_memory:
         memory_data_for_prompt = read_topic_memory(topic)
         if not native_shell and memory_data_for_prompt["content"].strip():
             memory_revision = memory_data_for_prompt.get("revision")
@@ -1437,7 +1473,7 @@ async def _prepare_chat_turn(
     # Durable Flow dependencies are source references, resolved at runner
     # launch when the actual resumed session is known, rather than user pins.
     effective_pinned_ids = pinned_ids
-    if source == 'workflow' and flow_run_id and flow_step_id:
+    if not remote and source == 'workflow' and flow_run_id and flow_step_id:
         from .stats_db import get_flow_steps
         steps = {step['step_id']: step for step in get_flow_steps(flow_run_id)}
         dependencies = steps.get(flow_step_id, {}).get('dependencies', [])
@@ -1535,10 +1571,24 @@ async def _prepare_chat_turn(
             "Files:\n" + "\n".join(f"- {path}" for path in attached_paths),
         ])
 
-    if remote:
-        remote_squid.register(asst_msg_id, resolved_agent, endpoint, topic, effective_message, adhoc, context_history, pairing)
+    if shared_link and source == "human":
+        try:
+            from .peer_replay import capture_profile
+            profile = await asyncio.to_thread(capture_profile, shared_link, resolved_runtime.provider)
+            peer_conversations.admit_human(shared_link, asst_msg_id, profile)
+        except PermissionError:
+            update_assistant_message(asst_msg_id, "Shared agent changed", None, status="error")
+            return JSONResponse({"error": "shared_agent_changed"}, status_code=409)
 
-    if loop_passes is not None:
+    peer_dispatch = None
+    if remote and (watch_run_id or flow_run_id):
+        # The owning scheduler must commit its claim and links before any disclosure.
+        peer_dispatch = (endpoint, revision(endpoint, pairing), "watch" if watch_run_id else "flow")
+    elif remote:
+        remote_squid.register(asst_msg_id, resolved_agent, endpoint, topic, effective_message, adhoc,
+                              context_history, pairing, loop=(loop_passes, message) if loop_passes else None)
+
+    if not remote and loop_passes is not None:
         from . import continuations
         loop_route = f"#{topic}"
         if agent:
@@ -1563,6 +1613,7 @@ async def _prepare_chat_turn(
         len(pinned_ids) if pinned_ids else 0, include_topic_memory, message,
     )
     return {
+        **({"peer_dispatch": peer_dispatch} if peer_dispatch else {}),
         "effective_message": message.lstrip()[1:].lstrip() if native_shell else effective_message,
         "topic": topic,
         "agent": resolved_agent,
@@ -1697,6 +1748,7 @@ async def stream_response(
     codex_binding: Optional[codex_subscription.Binding] = None,
     approved_runtime: Optional[provider_policy.Runtime] = None,
     context_ids: Optional[list[int]] = None,
+    peer_runtime_fingerprint: Optional[str] = None,
 ) -> AsyncGenerator[str, None]:
     if harness == "squid":
         response = await message_events(asst_msg_id)
@@ -1744,6 +1796,7 @@ async def stream_response(
         shell_pinned_contents=shell_pinned_contents,
         shell_attached_paths=shell_attached_paths,
         shell_topic_memory=shell_topic_memory, codex_binding=codex_binding, approved_runtime=approved_runtime,
+        peer_runtime_fingerprint=peer_runtime_fingerprint,
     )
 
     raw = ""
@@ -3152,13 +3205,21 @@ def update_localfile_favorite(req: LocalfileFavoriteRequest, request: Request):
 
 
 @app.get("/config/agents")
-async def get_agents():
-    return JSONResponse(list(_public_agent_map().values()))
+async def get_agents(request: Request):
+    agents = _public_agent_map()
+    if request.headers.get("X-Squid-Inventory") == "1":
+        for host in peer_settings.hosts():
+            for agent, alias in host["aliases"].items():
+                agents[alias["name"]] = dict(**alias, harness="squid", backend="squid",
+                                             destination=f"{host['host']}/{agent}",
+                                             remoteAgent=agent, remoteHost=host["prefix"])
+    return JSONResponse(list(agents.values()), headers={"Cache-Control": "no-store"})
 
 
 @app.post("/config/agents")
 async def create_agent(req: AgentRequest):
-    if req.name in remote_squid.aliases():
+    if req.name in remote_squid.aliases() or any(
+            alias["name"] == req.name for host in peer_settings.hosts() for alias in host["aliases"].values()):
         return JSONResponse({"error": "Name reserved by remote_agents"}, status_code=409)
     if not req.harness:
         return JSONResponse({"error": "harness is required"}, status_code=400)
@@ -5941,6 +6002,7 @@ async def _run_realtime_chat(prepared: dict) -> None:
         prepared["context_history"], prepared["asst_msg_id"], prepared["response_timeout"],
         effort=prepared.get("effort"), codex_binding=prepared.get("codex_binding"),
         approved_runtime=prepared.get("approved_runtime"),
+        peer_runtime_fingerprint=prepared.get("peer_runtime_fingerprint"),
         resume_session_id=prepared["resume_session_id"], adhoc=prepared["adhoc"],
         lookback=prepared["lookback"], code_roots=prepared["code_roots"],
         display_prompt=prepared["display_prompt"], source_cwd=prepared["source_cwd"],

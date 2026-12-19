@@ -7,7 +7,7 @@ from .topic_provider_policy import BLOCK_REASONS
 
 def target(route, topic, *, verify_claude=True):
     from .flow import parse_flow_route, durable_flow_plan
-    from .watch_runs import agent_revision
+    from .watch_runs import watch_revision
     if not isinstance(route, str) or not route.strip() or len(route) > 4096:
         raise ValueError('invalid watch flow route')
     parsed = parse_flow_route(route)
@@ -22,7 +22,7 @@ def target(route, topic, *, verify_claude=True):
                 or step.get('dependencies', []) != previous):
             raise ValueError('watch flows require same-topic sequential steps without delays')
         previous = [step['step_id']]
-    members = {s['agent']: agent_revision(s['agent'], topic, verify_claude=verify_claude) for s in plan}
+    members = {s['agent']: watch_revision(s['agent'], topic, verify_claude=verify_claude) for s in plan}
     revision = hashlib.sha256(json.dumps(dict(route=parsed['route'], plan=plan, members=members),
                                          sort_keys=True).encode()).hexdigest()
     return parsed['route'], plan, revision
@@ -126,18 +126,22 @@ async def dispatch(runtime, run_id):
                 return
             await call(watch_runs.set_state, run_id, 'queued')
             await call(mark_step, flow_id, step['step_id'], 'running')
-            keys = ('topic', 'context_history', 'harness', 'provider', 'backend', 'model', 'agent',
-                    'cwd', 'source_cwd', 'configured_cwd', 'response_timeout', 'resume_session_id',
-                    'adhoc', 'lookback', 'code_roots', 'display_prompt', 'worktree_setup_elapsed_ms', 'worktree_isolated')
-            out, _, _ = await runtime.dispatcher.dispatch(prompt=prepared['effective_message'],
-                msg_id=prepared['asst_msg_id'], watch_run_id=run_id, effort=prepared.get('effort'),
-                codex_binding=prepared.get('codex_binding'), **{k: prepared[k] for k in keys})
-            queue_error = False
-            while True:
-                chunk = await out.get()
-                if chunk is None:
-                    break
-                queue_error |= isinstance(chunk, dict) and '_error' in chunk
+            if prepared.get('peer_dispatch'):
+                from .peer_orchestration import watch as execute_remote
+                queue_error = await execute_remote(runtime, run_id, prepared)
+            else:
+                keys = ('topic', 'context_history', 'harness', 'provider', 'backend', 'model', 'agent',
+                        'cwd', 'source_cwd', 'configured_cwd', 'response_timeout', 'resume_session_id',
+                        'adhoc', 'lookback', 'code_roots', 'display_prompt', 'worktree_setup_elapsed_ms', 'worktree_isolated')
+                out, _, _ = await runtime.dispatcher.dispatch(prompt=prepared['effective_message'],
+                    msg_id=prepared['asst_msg_id'], watch_run_id=run_id, effort=prepared.get('effort'),
+                    codex_binding=prepared.get('codex_binding'), **{k: prepared[k] for k in keys})
+                queue_error = False
+                while True:
+                    chunk = await out.get()
+                    if chunk is None:
+                        break
+                    queue_error |= isinstance(chunk, dict) and '_error' in chunk
             from .continuations import wait_for_descendants
             descendant_state, descendant_reason = await wait_for_descendants(prepared['asst_msg_id'])
             if descendant_state != 'succeeded':

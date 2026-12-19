@@ -1120,3 +1120,103 @@ def test_discovery_explains_external_action_authority(setup):
     discovered = setup[0].discover(setup[5])
     assert discovered['external_actions_supported'] is True
     assert discovered['external_actions_grant'] == 'human_control'
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('change', ['none', 'replacement', 'revoke', 'flow'])
+async def test_remote_watch_grant_and_usage(setup, monkeypatch, change):
+    from agent import remote_squid as remote
+    from unittest.mock import AsyncMock
+
+    service, _, _, watch, _, _ = setup
+    with stats_db._connection() as conn:
+        conn.execute('UPDATE watch_execution_grants SET revoked_at=99')
+    uid = 'a' * 32
+    record = dict(token='token', prefix='desk', epoch='epoch',
+                  providers={'worker': 'work'}, profiles={'worker': {'agent_uid': uid, 'revision': 'f' * 64}})
+    monkeypatch.setattr(remote, 'aliases', lambda: {'desk_worker': dict(
+        name='desk_worker', harness='squid', destination='desk:443/worker')})
+    monkeypatch.setattr(remote, 'pairing', lambda *_: record)
+    target = dict(flow_route='#squid@desk_worker>@desk_worker') if change == 'flow' else dict(agent='desk_worker')
+    grant = watch_runs.execution_grant(service, topic='squid', watch_id=watch['id'], **target,
+        instructions='Inspect the changes', max_runs=3, max_attempts=2, request_key='remote', user_action='operator')
+    runtime = WatchDispatch(service, None)
+    service.dispatch_runtime = runtime
+    run_id = claimed(setup)
+    assert run_id
+    if change == 'replacement':
+        record['profiles']['worker']['agent_uid'] = 'b' * 32
+    if change == 'revoke':
+        watch_runs.revoke_execution(service, topic='squid', watch_id=watch['id'], grant_id=grant['id'])
+    sockets = []
+
+    def connect(*args, **kwargs):
+        socket = AsyncMock()
+        sockets.append(socket)
+        socket.__aenter__.return_value = socket
+        socket.recv.side_effect = [json.dumps(dict(v=1, epoch='epoch')),
+            json.dumps(dict(remote_id=len(sockets), profile=dict(provider='work', agent_uid=uid),
+                events=[[4, 'stats', '{"output_tokens":11}']], final=dict(status='done', content='answer', context=[])))]
+        return socket
+
+    monkeypatch.setattr(remote, 'DirectConnection', connect)
+    try:
+        await asyncio.wait_for(runtime.dispatch(run_id), 5)
+        run = rows('watch_runs')[0]
+        if change in ('revoke', 'replacement'):
+            assert not sockets and run['started_at'] is None
+            assert rows('watch_events')[0]['disposition'] == 'pending'
+        else:
+            assert run['state'] == 'succeeded', run
+            assert len(sockets) == (2 if change == 'flow' else 1)
+            for socket in sockets:
+                payload = json.loads(socket.send.await_args_list[1].args[0])['payload']
+                assert payload['automation'] == 'watch' and payload['adhoc']
+                assert 'Fresh observation' in payload['message'] and 'event:1' in payload['message']
+            assert rows('watch_events')[0]['disposition'] == 'handled'
+            assert stats_db.get_aggregated_stats(host='desk:443')[0]['output_tokens'] == 11 * len(sockets)
+    finally:
+        await remote.shutdown()
+
+
+def test_interrupted_remote_watch_preserves_observer_until_confirmation(setup):
+    service = setup[0]
+    run_id, (_, mid) = queued(setup)
+    assert watch_runs.begin(service, run_id)
+    with stats_db._connection() as conn:
+        conn.execute("""INSERT INTO remote_turns(msg_id,endpoint,principal,payload,epoch,remote_id)
+                        VALUES(?,'desk:443/worker','owner','{}','epoch',42)""", (mid,))
+    watch_runs.settle(service, run_id, interrupted=True)
+    watch_runs.finish_dispatch(run_id)
+    assert rows('watch_runs')[0]['state'] == 'ambiguous'
+    assert rows('watches')[0]['status'] == 'paused'
+    assert rows('watch_events')[0]['disposition'] == 'pending'
+    assert rows('remote_turns')[0]['cancel'] == 1
+    assert stats_db.get_message(mid)['status'] == 'pending'
+
+
+@pytest.mark.asyncio
+async def test_remote_watch_cancel_during_grant_check_withholds_prompt(setup, monkeypatch):
+    from unittest.mock import AsyncMock
+    from agent import remote_squid as remote, watch_dispatch
+
+    run_id, (_, mid) = queued(setup)
+    record = dict(token='key', epoch='epoch', profiles={'worker': {'revision': 'a' * 64}})
+    monkeypatch.setattr(remote, 'launch', lambda *_: None)
+    monkeypatch.setattr(remote, 'pairing', lambda *_: record)
+    remote.register(mid, 'desk_worker', 'desk:443/worker', 'squid', 'private prompt', True, [],
+                    record, automation='watch')
+    socket = AsyncMock()
+    socket.__aenter__.return_value = socket
+    socket.recv.return_value = json.dumps(dict(v=1, epoch='epoch'))
+    monkeypatch.setattr(remote, 'DirectConnection', lambda *args, **kwargs: socket)
+
+    async def cancel_during_check(current):
+        assert current == run_id
+        assert remote.cancel(mid)
+        return True
+
+    monkeypatch.setattr(watch_dispatch, 'authorized_run', cancel_during_check)
+    await remote.observe(mid)
+    assert [json.loads(call.args[0]) for call in socket.send.await_args_list] == [{'token': 'key'}]
+    assert stats_db.get_message(mid)['status'] == 'cancelled'

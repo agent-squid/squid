@@ -302,7 +302,8 @@ def test_init_db_migrates_flow_step_primary_key_to_run_scope(tmp_path, monkeypat
     db_path = tmp_path / "squid.db"
     monkeypatch.setattr(stats_db, "_DB_PATH", db_path)
     stats_db.init_db()
-    stats_db.create_flow_run("run-1", "#squid@codex", 1, [_flow_plan()[0]], execution_mode="durable")
+    step = dict(_flow_plan()[0], peer_revision="pinned-revision")
+    stats_db.create_flow_run("run-1", "#squid@codex", 1, [step], execution_mode="durable")
 
     # Recreate the previously shipped development shape with step_id as the
     # sole primary key, then verify init_db preserves its rows while migrating.
@@ -322,7 +323,9 @@ def test_init_db_migrates_flow_step_primary_key_to_run_scope(tmp_path, monkeypat
         }
     assert primary_key["flow_run_id"] == 1
     assert primary_key["step_id"] == 2
-    assert stats_db.get_flow_steps("run-1")[0]["step_id"] == "origin"
+    restored = stats_db.get_flow_steps("run-1")[0]
+    assert restored["step_id"] == "origin"
+    assert restored["peer_revision"] == "pinned-revision"
 
 
 def test_flow_step_id_migrates_and_round_trips_on_transcript_rows(tmp_path, monkeypatch):

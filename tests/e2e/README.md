@@ -11,6 +11,10 @@ npm install
 npx playwright install chromium
 ```
 
+The browser pairing tests render the Python-generated page using the
+repository's `.venv/bin/python`. Set `PYTHON` to another interpreter with
+Squid's dependencies installed if needed.
+
 ## Running
 
 ```bash

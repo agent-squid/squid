@@ -16,7 +16,7 @@ from starlette.websockets import WebSocketDisconnect
 from websockets.asyncio.client import connect
 from websockets.exceptions import WebSocketException
 
-from . import peer_settings, stats_db as db
+from . import peer_conversations as shared, peer_replay, peer_sequences, peer_settings, stats_db as db
 from .config import _cfg
 from .topics import normalize_topic_slug
 
@@ -81,7 +81,10 @@ def _tool(tool):
             return [scrub(v) for v in value]
         if isinstance(value, dict):
             return {k: scrub(v) for k, v in value.items()
-                    if k.lower() not in {"session_id", "cwd", "env", "environment", "token", "authorization"}}
+                    if k.lower().replace("-", "_") not in {
+                        "session_id", "sessionid", "cwd", "env", "environment", "token", "authorization",
+                        "password", "secret", "api_key", "apikey", "access_token", "refresh_token", "cookie",
+                        "credentials", "private_key", "id_token", "system_prompt", "system_instructions"}}
         return value
 
     return {"name": "Remote " + str(tool.get("name", "tool")),
@@ -106,7 +109,8 @@ def snapshot(mid, cursor):
         if kind == "stats":
             data = json.loads(payload)
             payload = json.dumps({k: v for k, v in data.items()
-                                  if isinstance(v, (int, float)) or k in {"model", "provider", "harness"}})
+                                  if k not in {"session_id", "token", "account_id", "api_key"}
+                                  and (isinstance(v, (int, float)) or k in {"model", "provider", "harness"})})
         elif kind == "tool":
             payload = json.dumps(_tool(json.loads(payload)))
         elif kind in {"queued", "processing", "loading"}:
@@ -124,9 +128,27 @@ def snapshot(mid, cursor):
     return result
 
 
+def _automation_scope(config, runtime):
+    # Pin the execution settings without exporting cwd, CLI settings or native credentials.
+    scope = {key: config.get(key) for key in ("harness", "model", "effort", "cwd", "home_mode")}
+    scope["runtime"] = runtime.fingerprint
+    return json.dumps(scope, sort_keys=True).encode()
+
+
+def _automation_revision(config, runtime, token):
+    return hmac.new(token.encode(), _automation_scope(config, runtime), "sha256").hexdigest()
+
+
+def loop_pin(config, runtime):
+    # Local only. Revalidate later passes without retaining the pairing token.
+    return dict(settings=hashlib.sha256(_automation_scope(config, runtime)).hexdigest(),
+                runtime=runtime.fingerprint)
+
+
 async def _profile(provider, token, *, meter=False):
     from . import server
     profile = {"provider": provider.id, "gauge": provider.gauge.type,
+               "subscription_harness": provider.subscription_harness,
                "account": await asyncio.to_thread(peer_settings.fingerprint, provider, token)}
     if meter and provider.gauge.type in {"codex", "claude"}:
         try:
@@ -140,9 +162,9 @@ async def _profile(provider, token, *, meter=False):
     return profile
 
 
-async def _start(peer, payload, grant, *, observe_only=False, token=None, recheck=None):
+async def _start(peer, payload, grant, *, observe_only=False, token=None, recheck=None, sequence=False, name=None):
     from . import server
-    if set(payload) != {"agent", "topic", "message", "adhoc", "request_id", "provider"}:
+    if set(payload) - {"origin_epoch", "agent_uid", "automation", "loop_passes", "loop_prompt", "revision"} != {"agent", "topic", "message", "adhoc", "request_id", "provider"}:
         raise PermissionError
     agent, message, rid = payload["agent"], payload["message"], payload["request_id"]
     if not isinstance(rid, str) or not re.fullmatch("[0-9a-f]{32}", rid):
@@ -172,7 +194,7 @@ async def _start(peer, payload, grant, *, observe_only=False, token=None, rechec
             or message.lstrip().startswith("!") or server._is_backend_native_chat_command(message)
             or not db.get_agent(agent) or agent in aliases()):
         raise PermissionError
-    task = asyncio.create_task(_admit(peer, payload, grant, token, recheck, digest))
+    task = asyncio.create_task(_admit(peer, payload, grant, token, recheck, digest, sequence, name))
     _admissions[key] = (digest, task)
 
     def finished(done):
@@ -184,17 +206,46 @@ async def _start(peer, payload, grant, *, observe_only=False, token=None, rechec
     return await asyncio.shield(task)
 
 
-async def _admit(peer, payload, grant, token, recheck, digest):
+async def _admit(peer, payload, grant, token, recheck, digest, sequence, name):
     from . import server
     agent, message, rid = payload["agent"], payload["message"], payload["request_id"]
+    automation = payload.get("automation")
+    passes = payload.get("loop_passes")
+    if "automation" in payload and automation not in ("flow", "watch"):
+        raise PermissionError
+    if "loop_passes" in payload or "loop_prompt" in payload:
+        if (automation or not sequence or type(passes) is not int or not 1 <= passes <= 31
+                or not isinstance(payload.get("loop_prompt"), str)
+                or not payload["loop_prompt"].strip() or len(payload["loop_prompt"]) > 16000):
+            raise PermissionError
+    if (automation or passes) and (not payload.get("agent_uid") or not payload["provider"] or not token):
+        raise PermissionError
+    incarnation = db.peer_agent(agent)
+    uid = incarnation.get("uid")
+    if "agent_uid" in payload and (not uid or payload["agent_uid"] != uid):
+        raise StartRefused("Agent replaced. Refresh the host in Settings.")
     topic = normalize_topic_slug(payload["topic"])
+    sharing = "origin_epoch" in payload
+    if sharing and (grant is not None or not sequence or automation or passes or payload["adhoc"]
+                    or not token or not payload.get("agent_uid") or not payload["provider"]):
+        raise PermissionError
     profile = {}
     if token or payload["provider"]:
-        provider = server._resolve_agent_runtime(db.get_agent(agent))[3].provider
+        config = db.get_agent(agent)
+        runtime = server._resolve_agent_runtime(config)[3]
+        if (passes or automation) and payload.get("revision") != _automation_revision(config, runtime, token):
+            raise StartRefused("Agent settings changed. Refresh the host in Settings.")
+        provider = runtime.provider
+        if passes:
+            from .runners import effective_protocol
+            if effective_protocol(runtime, adhoc=payload["adhoc"]) != "oneshot-cli":
+                raise StartRefused("Loops require a one-shot agent.")
         if payload["provider"] and provider.id != payload["provider"]:
             raise StartRefused("Provider changed. Refresh the host in Settings.")
         if token:
             profile = await _profile(provider, token)
+            if uid:
+                profile["agent_uid"] = uid
             if recheck:
                 recheck()
     with db._connection() as conn:
@@ -202,10 +253,19 @@ async def _admit(peer, payload, grant, token, recheck, digest):
                             (peer, rid, digest)).rowcount:
             raise PermissionError
     # Reserve before admission. Ambiguous starts require reconciliation.
-    lane = "peer_" + hashlib.sha256(json.dumps([peer, agent, topic]).encode()).hexdigest()
+    lane_key = [peer, agent, topic]
+    if uid and not incarnation["legacy_lane"]:
+        lane_key.append(uid)
+    lane = "peer_" + hashlib.sha256(json.dumps(lane_key).encode()).hexdigest()
+    roots = (grant or {}).get("roots", {}).get(agent, [])
+    if sharing:
+        link = shared.reserve(peer, payload["origin_epoch"], topic, agent, uid, shared.peer_label(peer))
+        lane = link["topic"]
+        roots = shared.execution_roots(lane, agent)
     prepared = await server._prepare_chat_turn(message=message, topic=lane, agent=agent,
+                                               include_topic_memory=sharing,
                                                adhoc=payload["adhoc"], source="peer", peer_provider=payload["provider"],
-                                               peer_roots=(grant or {}).get("roots", {}).get(agent, []))
+                                               peer_roots=roots)
     if not isinstance(prepared, dict):
         try:
             reason = json.loads(prepared.body)["error"]
@@ -213,7 +273,15 @@ async def _admit(peer, payload, grant, token, recheck, digest):
             reason = "start_refused"
         raise StartRefused(str(reason))
     mid = prepared["asst_msg_id"]
+    if db.peer_agent(agent) != incarnation or ((passes or automation) and db.get_agent(agent) != config):
+        db.mark_assistant_cancelled(mid, "Remote agent changed during admission")
+        raise StartRefused("Agent replaced. Refresh the host in Settings.")
     with db._connection() as conn:
+        if sharing:
+            shared.record_turn(conn, link["id"], mid)
+        if sequence and not automation and profile.get("provider"):
+            conn.execute("INSERT INTO peer_sequence_grants VALUES(?,?,?,?)",
+                         (mid, name, peer_sequences.grant_digest(grant), profile["provider"]))
         conn.execute("INSERT INTO peer_execution VALUES (?,?)", (mid, json.dumps(profile)))
         conn.execute("UPDATE peer_requests SET msg_id=? WHERE peer=? AND request_id=?", (mid, peer, rid))
     # Subscription binding can suspend preparation after the first grant check.
@@ -224,6 +292,18 @@ async def _admit(peer, payload, grant, token, recheck, digest):
         except Exception:
             db.mark_assistant_cancelled(mid, "Peer authorization unavailable before launch")
             raise
+    if passes or automation:
+        prepared["peer_runtime_fingerprint"] = runtime.fingerprint
+    if passes:
+        from . import continuations
+        try:
+            scope = continuations.capture_scope(prepared["code_roots"], prepared["configured_cwd"])
+            scope["peer_loop"] = loop_pin(config, runtime)
+            continuations.register_loop(mid, payload["loop_prompt"], passes, scope, [])
+        except PermissionError:
+            db.mark_assistant_cancelled(mid, "Remote loop registration denied")
+            raise StartRefused("Remote loop registration denied") from None
+        prepared["effective_message"] += "\n\n" + continuations.LOOP_INSTRUCTIONS
     task = asyncio.create_task(server._run_realtime_chat(prepared))
     server._realtime_chat_tasks.add(task)
     task.add_done_callback(server._realtime_chat_tasks.discard)
@@ -257,18 +337,22 @@ async def serve(ws):
 
         # A restored or re-created database must never silently repeat a start.
         with db._connection() as conn:
-            conn.execute("INSERT OR IGNORE INTO peer_identity VALUES(1,?)", (secrets.token_hex(32),))
-            epoch = conn.execute("SELECT epoch FROM peer_identity WHERE id=1").fetchone()[0]
+            epoch = shared.epoch(conn)
         if grant is None and auth.get("discover") is True:
             agents = {}
+            with db._connection() as conn:
+                identities = dict(conn.execute("SELECT name,uid FROM peer_agents"))
             providers = {}
+            revisions = {}
             excluded = aliases()
             for item in db.list_agents():
                 if (item["name"] in excluded or item["harness"] == "squid"
                         or not re.fullmatch("[A-Za-z0-9_.-]+", item["name"])):
                     continue
                 try:
-                    provider = server._resolve_agent_runtime(item)[3].provider
+                    runtime = server._resolve_agent_runtime(item)[3]
+                    revisions[item["name"]] = _automation_revision(item, runtime, token)
+                    provider = runtime.provider
                     providers[provider.id] = provider
                     agents[item["name"]] = provider.id
                 except ValueError:
@@ -276,29 +360,65 @@ async def serve(ws):
             profiles = await asyncio.gather(*(_profile(p, token, meter=auth.get("meters") is True)
                                                for p in providers.values()))
             by_id = dict(zip(providers, profiles))
+            discovered = {k: dict(by_id[v]) for k, v in agents.items() if v in by_id}
+            for key, profile in discovered.items():
+                if key in identities:
+                    profile["agent_uid"] = identities[key]
+                    profile["revision"] = revisions[key]
             recheck()
-            await ws.send_json({"v": 1, "epoch": epoch, "agents": agents,
-                                "profiles": {k: by_id[v] for k, v in agents.items() if v in by_id}})
+            await ws.send_json({"v": 1, "epoch": epoch, "agents": agents, "profiles": discovered})
             await ws.close()
             return
-        await ws.send_json({"v": 1, "epoch": epoch})
+        await ws.send_json({"v": 1, "epoch": epoch, "sequence": True, "shared": grant is None, "replay": grant is None})
         request = await asyncio.wait_for(ws.receive_json(), 15)
         recheck()
-        mid = await _start(principal, request["payload"], grant,
-                           observe_only=request["observe_only"], token=token, recheck=recheck)
+        sequence = request.get("sequence") is True
+        child = request.get("child")
+        reverse = "conversation" in request
+        if reverse or "feed" in request:
+            if grant is not None or not isinstance(request["origin"], str):
+                raise PermissionError
+            if not reverse:
+                return await peer_replay.serve_feed(ws, principal, request, recheck)
+            mid = root = peer_replay.authorize(principal, request)["id"]
+        else:
+            root = await _start(principal, request["payload"], grant,
+                                observe_only=child is not None or request["observe_only"], token=token, recheck=recheck,
+                                sequence=sequence, name=auth.get("peer"))
+            mid = peer_sequences.select_turn(root, child)
         with db._connection() as conn:
+            receipt = conn.execute("""SELECT c.id,c.topic FROM peer_conversations c
+                JOIN peer_conversation_turns t ON c.id=t.conversation_id
+                WHERE t.msg_id=? AND c.peer=?""", (root, principal)).fetchone()
             execution = conn.execute("SELECT profile FROM peer_execution WHERE msg_id=?", (mid,)).fetchone()
         while True:
             frame = await asyncio.wait_for(ws.receive_json(), 30)
             recheck()
+            if reverse:
+                peer_replay.authorize(principal, request)
             if frame["cancel"] is True:
+                if not reverse:
+                    peer_sequences.cancel(root)
                 if db.mark_assistant_cancelled(mid, "Cancelled"):
                     server.dispatcher.drain_topic(db.get_message(mid)["topic"], msg_id=mid)
                     await asyncio.to_thread(server.kill_proc_by_msg_id, mid)
             result = await asyncio.to_thread(snapshot, mid, int(frame["after"]))
             recheck()
+            if reverse:
+                step = peer_replay.authorize(principal, request)
+                if step["state"] == "running":
+                    result.pop("final", None)
+                elif step["state"] and step["state"] != "successful" and result.get("final", {}).get("status") == "done":
+                    result["final"]["status"] = "cancelled" if step["state"] == "cancelled" else "error"
+            elif request["payload"].get("automation"):
+                from .peer_orchestration import completion
+                completion(mid, result)
+            elif sequence:
+                peer_sequences.advance(root, mid, result)
             if execution:
                 result["profile"] = json.loads(execution[0])
+            if receipt:
+                result["conversation"] = dict(receipt)
             await ws.send_json(result)
             if "final" in result:
                 await ws.close()
@@ -311,15 +431,35 @@ async def serve(ws):
         await ws.close(code=1008)
 
 
-def register(mid, alias, endpoint, topic, message, adhoc, history, record):
-    _, agent = ENDPOINT.fullmatch(endpoint).groups()
+def register(mid, alias, endpoint, topic, message, adhoc, history, record, *, automation=None, loop=None):
+    host, agent = ENDPOINT.fullmatch(endpoint).groups()
     if history:
         message = "\n\n".join([f"{m['role']}: {m['content']}" for m in history] + [message])
     payload = dict(provider=record.get("providers", {}).get(agent), request_id=secrets.token_hex(16),
                    agent=agent, topic=topic, message=message, adhoc=adhoc)
+    uid = record.get("profiles", {}).get(agent, {}).get("agent_uid")
+    if uid:
+        payload["agent_uid"] = uid
+    if automation or loop:
+        payload["revision"] = record["profiles"][agent]["revision"]
+    if automation:
+        payload["automation"] = automation
+    if loop:
+        payload["loop_passes"], payload["loop_prompt"] = loop
     with db._connection() as conn:
-        conn.execute("INSERT INTO remote_turns(msg_id,endpoint,principal,payload) VALUES(?,?,?,?)",
-                     (mid, endpoint, identity(record), json.dumps(payload)))
+        if uid and record.get("epoch") and payload["provider"] and not (automation or loop or adhoc):
+            # Continue pre-upgrade sessions on their original opaque lane.
+            legacy = conn.execute("""SELECT 1 FROM remote_turns WHERE principal=? AND endpoint=?
+                AND json_extract(payload,'$.topic')=? AND json_extract(payload,'$.adhoc')=0
+                AND json_extract(payload,'$.origin_epoch') IS NULL
+                AND json_extract(payload,'$.automation') IS NULL
+                AND json_extract(payload,'$.loop_passes') IS NULL
+                AND coalesce(json_extract(payload,'$.agent_uid'),?)=? LIMIT 1""",
+                (identity(record), endpoint, topic, uid, uid)).fetchone()
+            if not legacy:
+                payload["origin_epoch"] = shared.epoch(conn)
+        conn.execute("INSERT INTO remote_turns(msg_id,endpoint,principal,payload,reporting_prefix) VALUES(?,?,?,?,?)",
+                     (mid, endpoint, identity(record), json.dumps(payload), record.get("prefix", host)))
     db.insert_run_event(mid, 0, "meta", json.dumps(dict(msg_id=mid, harness="squid", agent=alias,
                                                        destination=endpoint, adhoc=adhoc)))
     launch(mid)
@@ -399,22 +539,39 @@ async def abandon(mid):
     return True
 
 
+async def _track(mid):
+    await _supervise(mid)
+    from .peer_orchestration import finish_flow
+    try:
+        await finish_flow(mid)
+    except Exception:
+        log.exception("Remote Flow completion failed for %s; durable recovery will reconcile", mid)
+
+
 def launch(mid):
     if mid not in _tasks:
-        task = asyncio.create_task(_supervise(mid), name=f"squid-peer-{mid}")
+        task = asyncio.create_task(_track(mid), name=f"squid-peer-{mid}")
         _tasks[mid] = task
         task.add_done_callback(lambda _: _tasks.pop(mid, None))
 
 
 def recover():
     with db._connection() as conn:
+        # A crash between transcript completion and the sync gate is ambiguous.
+        conn.execute("""INSERT OR IGNORE INTO turn_completion_gates
+            SELECT p.msg_id,0,'interrupted_before_sync' FROM peer_execution p
+            JOIN chat_messages m ON m.id=p.msg_id WHERE m.status='done'""")
+        conn.execute("""UPDATE remote_turns SET cancel=1 WHERE msg_id IN
+            (SELECT id FROM chat_messages WHERE source='watch' AND status='pending')""")
+        for row in conn.execute("SELECT DISTINCT principal FROM remote_conversations"):
+            peer_replay.start(row[0])
         for row in conn.execute("SELECT msg_id FROM remote_turns JOIN chat_messages ON id=msg_id "
                                 "WHERE status='pending'"):
             launch(row[0])
 
 
 async def shutdown():
-    tasks = list(_tasks.values()) + [task for _, task in _admissions.values()]
+    tasks = list(peer_replay._tasks.values()) + list(_tasks.values()) + [task for _, task in _admissions.values()]
     for task in tasks:
         task.cancel()
     await asyncio.gather(*tasks, return_exceptions=True)
@@ -477,6 +634,27 @@ def _validate_snapshot(result, cursor):
         for tool in final["context"]:
             _check_tool(tool)
         _check_time(final.get("completed_at"))
+    if "next" in result:
+        if result.get("final", {}).get("status") != "done":
+            raise ValueError
+        peer_sequences.validate_step(result["next"])
+
+
+def _bind_execution(mid, epoch, remote_id, cursor, account, local_provider, uid=None, *, link=None):
+    """Serialize claims across observers without rewriting historical mappings."""
+    with db._connection() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        if conn.execute("SELECT 1 FROM remote_turns WHERE epoch=? AND remote_id=? AND msg_id<>?",
+                        (epoch, remote_id, mid)).fetchone():
+            raise PermissionError
+        if not conn.execute("UPDATE remote_turns SET remote_id=?,agent_uid=? WHERE msg_id=? AND epoch=? AND remote_id IS NULL",
+                            (remote_id, uid, mid, epoch)).rowcount:
+            raise PermissionError
+        if link:
+            shared.bind_client(conn, *link)
+        conn.execute("INSERT INTO remote_progress(msg_id,cursor,account,local_provider) VALUES(?,?,?,?) "
+                     "ON CONFLICT(msg_id) DO UPDATE SET account=excluded.account,local_provider=excluded.local_provider",
+                     (mid, cursor, account, local_provider))
 
 
 async def observe(mid):
@@ -534,6 +712,26 @@ async def observe(mid):
                 hello = json.loads(await asyncio.wait_for(ws.recv(), 15))
                 if hello["v"] != 1 or not hello["epoch"] or record.get("epoch", hello["epoch"]) != hello["epoch"]:
                     raise PermissionError
+                if turn["parent_id"] and hello.get("sequence") is not True:
+                    raise PermissionError
+                # Watch authorization can yield. Read cancellation and pairing again
+                # afterwards, before recording the first send or disclosing the prompt.
+                payload = json.loads(turn["payload"])
+                if "origin_epoch" in payload and hello.get("shared") is not True:
+                    with db._connection() as conn:
+                        linked = conn.execute("""SELECT 1 FROM remote_conversations
+                            WHERE principal=? AND agent_uid=? AND topic=?""",
+                            (turn["principal"], payload["agent_uid"], payload["topic"])).fetchone()
+                    if turn["epoch"] is not None or linked:
+                        raise PermissionError
+                    payload.pop("origin_epoch")
+                    turn["payload"] = json.dumps(payload)
+                if payload.get("automation") == "watch" and not turn["remote_id"]:
+                    from .watch_dispatch import authorized_run
+                    with db._connection() as conn:
+                        run = conn.execute("SELECT id FROM watch_runs WHERE assistant_msg_id=?", (mid,)).fetchone()
+                    if not run or not await authorized_run(run[0]):
+                        cancel(mid)
                 if turn["epoch"] is None:
                     with db._connection() as conn:
                         state = conn.execute("SELECT cancel FROM remote_turns WHERE msg_id=?", (mid,)).fetchone()
@@ -545,8 +743,8 @@ async def observe(mid):
                         return
                     turn["epoch"] = hello["epoch"]
                     with db._connection() as conn:
-                        if not conn.execute("UPDATE remote_turns SET epoch=? WHERE msg_id=?",
-                                            (turn["epoch"], mid)).rowcount:
+                        if not conn.execute("UPDATE remote_turns SET epoch=?,payload=? WHERE msg_id=?",
+                                            (turn["epoch"], turn["payload"], mid)).rowcount:
                             return
                 if turn["epoch"] != hello["epoch"]:
                     raise PermissionError
@@ -555,8 +753,17 @@ async def observe(mid):
                 if not state:
                     return
                 record = current_pairing()
-                await ws.send(json.dumps(dict(payload=json.loads(turn["payload"]),
-                                              observe_only=bool(state[0] or turn["remote_id"]))))
+                if "reverse" in payload:
+                    if hello.get("replay") is not True or not turn["remote_id"]:
+                        raise PermissionError
+                    with db._connection() as conn:
+                        origin = shared.epoch(conn)
+                    request = dict(conversation=payload["reverse"], origin=origin, remote_id=turn["remote_id"])
+                else:
+                    request = dict(payload=payload, sequence=True,
+                                   child=turn["remote_id"] if turn["parent_id"] else None,
+                                   observe_only=bool(state[0] or turn["remote_id"]))
+                await ws.send(json.dumps(request))
                 while True:
                     record = current_pairing()
                     with db._connection() as conn:
@@ -567,6 +774,7 @@ async def observe(mid):
                     await ws.send(json.dumps(dict(after=cursor, cancel=bool(cancel_requested))))
                     result = json.loads(await asyncio.wait_for(ws.recv(), 20))
                     _validate_snapshot(result, cursor)
+                    current_pairing()
                     if turn["remote_id"] is None:
                         profile = result.get("profile") or {}
                         if not isinstance(profile, dict):
@@ -574,7 +782,13 @@ async def observe(mid):
                         account = profile.get("account")
                         if account is not None and not re.fullmatch("[0-9a-f]{64}", account):
                             raise ValueError
-                        expected = json.loads(turn["payload"]).get("provider")
+                        request = json.loads(turn["payload"])
+                        uid = profile.get("agent_uid")
+                        if uid is not None and not re.fullmatch("[a-f0-9]{32}", uid):
+                            raise ValueError
+                        if request.get("agent_uid") and request["agent_uid"] != uid:
+                            raise PermissionError
+                        expected = request.get("provider")
                         if expected and expected == profile.get("provider"):
                             record = current_pairing()
                             if account:
@@ -582,12 +796,13 @@ async def observe(mid):
                                     peer_settings.match_profile, profile, record["token"])
                             else:
                                 local_provider = peer_settings.manual_target(
-                                    record, agent, expected, profile.get("gauge"))
+                                    record, agent, expected, profile)
+                        link = (turn, payload, result.get("conversation")) if "origin_epoch" in payload else None
+                        _bind_execution(mid, turn["epoch"], result["remote_id"], cursor, account, local_provider, uid,
+                                        link=link)
+                        if link:
+                            peer_replay.start(turn["principal"])
                         turn["remote_id"] = result["remote_id"]
-                        with db._connection() as conn:
-                            conn.execute("INSERT OR REPLACE INTO remote_progress VALUES(?,?,?,?)",
-                                         (mid, cursor, account, local_provider))
-                            conn.execute("UPDATE remote_turns SET remote_id=? WHERE msg_id=?", (turn["remote_id"], mid))
                     if result["remote_id"] != turn["remote_id"]:
                         raise PermissionError
                     delay = 1
@@ -606,10 +821,15 @@ async def observe(mid):
                                 original = json.loads(turn["payload"]).get("provider") or stats.get("provider")
                                 if original:
                                     stats["remote_provider"] = original
-                                    stats["provider"] = local_provider or f"{record.get('prefix', host)}/{original}"
+                                    stats["provider"] = local_provider or f"{turn['reporting_prefix'] or record.get('prefix', host)}/{original}"
                                 data = json.dumps(stats)
                             append(kind, data, result.get("times", {}).get(str(seq)))
                     if final := result.get("final"):
+                        if "next" in result:
+                            if payload.get("automation") or "reverse" in payload:
+                                raise PermissionError
+                            child = peer_sequences.mirror(mid, result["next"])
+                            launch(child)
                         # An expired event log can still have a durable final answer.
                         text = db.get_run_event_snapshot(mid)["text"] or ""
                         if final["content"].startswith(text) and len(final["content"]) > len(text):
