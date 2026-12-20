@@ -5619,3 +5619,90 @@ test('remote login error uses the recorded endpoint and retries the original pro
   expect(body.provider).toBeUndefined();
   expect((await retry).postDataJSON()).toMatchObject({ agent: 'rclape', topic: 'squid', message: 'hello' });
 });
+
+test('remote code roots wait for the desktop decision and preserve a cancelled draft', async ({ page }) => {
+  await mockBackend(page);
+  await page.route('**/config/agents', r => r.fulfill({ json: [
+    { name: 'deskbot', harness: 'squid', destination: 'desktop:443/bot' },
+  ] }));
+  const sent = [], saved = [];
+  let missing = true;
+  await page.route('**/topics/project.feature/remote-code-roots?*', r => {
+    const body = r.request().postDataJSON();
+    if (body.action === 'suggest') return r.fulfill({ json: { paths: ['~/Work/'] } });
+    if (body.action !== 'check') {
+      saved.push(body);
+      missing = false;
+    }
+    return r.fulfill({ json: { missing } });
+  });
+  await page.route('**/chat', r => {
+    sent.push(r.request().postDataJSON().message);
+    return r.fulfill({ headers: SSE_HEADERS, body: sse(META, DONE) });
+  });
+  await page.goto('/');
+  await page.evaluate(() => setTopicChip('project.feature', 'deskbot', false));
+  await sendMsg(page, 'Hello');
+  const form = page.getByRole('form', { name: 'Code roots for #project on desktop:443' });
+  await form.getByText('Cancel').click();
+  await expect(page.locator('#input')).toHaveValue('Hello');
+  await page.locator('#input').press('Enter');
+  await form.locator('input').fill('~/W');
+  await expect(form.locator('option')).toHaveCount(1);
+  expect(sent).toEqual([]);
+  await form.locator('input').fill('~/Work');
+  await form.getByText('Save and send').click();
+  await expect.poll(() => sent).toEqual(['Hello']);
+  expect(saved).toEqual([{ action: 'save', code_roots: ['~/Work'] }]);
+});
+
+test('remote code roots retry offline checks and skip on the remote host', async ({ page }) => {
+  await mockBackend(page);
+  await page.route('**/config/agents', r => r.fulfill({ json: [
+    { name: 'deskbot', harness: 'squid', destination: 'desktop:443/bot' },
+  ] }));
+  const actions = [];
+  await page.route('**/topics/notes/remote-code-roots?*', r => {
+    const { action } = r.request().postDataJSON();
+    actions.push(action);
+    if (actions.length === 1) return r.fulfill({ status: 503, json: { error: 'offline' } });
+    return r.fulfill({ json: { missing: action === 'check' } });
+  });
+  await page.route('**/chat', r => {
+    actions.push('send');
+    return r.fulfill({ headers: SSE_HEADERS, body: sse(META, DONE) });
+  });
+  await page.goto('/');
+  await page.evaluate(() => setTopicChip('notes', 'deskbot', false));
+  await sendMsg(page, 'Hello');
+  const form = page.getByRole('form', { name: 'Code roots for #notes on desktop:443' });
+  await expect(form).toContainText('Waiting for the remote host');
+  await expect(form.locator('input')).toBeHidden();
+  await form.getByText('Not a code project').click();
+  await expect.poll(() => actions).toEqual(['check', 'check', 'skip', 'send']);
+});
+
+test('remote setup notice follows the composer route and preserves the draft', async ({ page }) => {
+  await mockBackend(page);
+  await page.route('**/config/agents', r => r.fulfill({ json: [
+    { name: 'deskbot', harness: 'squid', destination: 'desktop:443/bot' },
+  ] }));
+  await page.route('**/topics/project/remote-code-roots?*', r => r.fulfill({
+    json: { error: 'Update the remote Squid host to enable code root setup.' },
+  }));
+  await page.goto('/');
+  const select = agent => page.evaluate(a => setTopicChip('project', a), agent);
+  await select('deskbot');
+  await sendMsg(page, 'Hello');
+  const notice = page.locator('#tag-bar > #route-advisory');
+  await expect(notice).toBeVisible();
+  await expect(notice).toContainText('#project@deskbot');
+  await expect(page.locator('#composer-error')).toBeHidden();
+  await select('other');
+  await expect(notice).toBeHidden();
+  await select('deskbot');
+  await expect(notice).toBeVisible();
+  await page.locator('#route-advisory-dismiss').click();
+  await expect(notice).toBeHidden();
+  await expect(page.locator('#input')).toHaveValue('Hello');
+});

@@ -1550,6 +1550,7 @@ const chipFilterBtn = document.getElementById('chip-filter-btn');
 const chipSearchBtn = document.getElementById('chip-search-btn');
 const chipClearBtn = document.getElementById('chip-clear-btn');
 const chipStashBtn = document.getElementById('chip-stash-btn');
+let routeNotice = null;
 let stickyChip = null; // { topic, agent, adhoc, chainTarget?, chainTargetFresh?, route? } | null
 let editingExpandedSlug = false;
 let originalExpandedRoute = null;
@@ -1908,6 +1909,7 @@ function setTopicChip(topic, agent, adhoc = false, lookback = 0, opts = {}) {
     refreshRouteTurnCounts(route, { force: true });
   }
   input.placeholder = 'message…';
+  refreshRouteNotice();
   updateRouteHistoryFilter(stickyChip, opts.followHistoryFilter !== false);
   updateComposerActionTitles();
   updateActiveQuotaGauge();
@@ -1917,6 +1919,7 @@ function setTopicChip(topic, agent, adhoc = false, lookback = 0, opts = {}) {
 
 function clearTopicChip() {
   stickyChip = null;
+  refreshRouteNotice();
   localStorage.removeItem('squid_sticky_chip');
   topicChipEl.classList.remove('visible', 'needs-agent', 'route-chain', 'origin-broadcast');
   input.placeholder = '#topic or #topic@agent message…';
@@ -4963,7 +4966,26 @@ function reportComposerError(message) {
   composerError.textContent = message;
 }
 
-input.addEventListener('input', () => reportComposerError(''));
+function noticeRouteKey(parsed) {
+  return JSON.stringify([parsed.topic, parsed.agent || null, !!parsed.adhoc, parsed.route, parsed.loopRoute]);
+}
+
+function refreshRouteNotice() {
+  const el = document.getElementById('route-advisory');
+  el.hidden = !routeNotice || routeNotice.key !== noticeRouteKey(parseInput(input.value.trim()));
+  if (!el.hidden) document.getElementById('route-advisory-msg').textContent = routeNotice.message;
+}
+
+function dismissRouteNotice() {
+  routeNotice = null;
+  refreshRouteNotice();
+}
+
+document.getElementById('route-advisory-dismiss').onclick = dismissRouteNotice;
+input.addEventListener('input', () => {
+  reportComposerError('');
+  refreshRouteNotice();
+});
 
 const composerImages = document.getElementById('composer-images');
 const composerSendButton = document.getElementById('send-btn');
@@ -5092,7 +5114,11 @@ form.addEventListener('submit', async (e) => {
   const origins = broadcastAgents || flowOrigins;
   const targetTopics = origins?.map(origin => origin.topic) || [topic];
   const targetRoots = new Set(targetTopics.map(_memoryRootTopic));
-  const rootTopics = [...targetRoots].filter(root => !hasCodeRootsDecision(_knownMemoryMeta(root)));
+  const direct = !origins && !chainTarget && !parsed.loopPasses && !adhoc;
+  const targetAgent = direct && (agent || (await _acTopics()).find(t => t.name === topic)?.agent);
+  const remote = targetAgent && (await _acAgents()).find(a => a.name === targetAgent && a.destination);
+  const remoteKey = remote && remote.destination + '#' + _memoryRootTopic(topic);
+  const rootTopics = remote ? [remoteKey] : [...targetRoots].filter(root => !hasCodeRootsDecision(_knownMemoryMeta(root)));
   if (rootTopics.some(root => pendingCodeRoots.has(root))) return;
   const submittedChip = stickyChip;
   const submissionSearch = searchState;
@@ -5128,7 +5154,19 @@ form.addEventListener('submit', async (e) => {
   if (rootTopics.length) {
     rootTopics.forEach(root => pendingCodeRoots.add(root));
     try {
-      if (!await prepareCodeRoots(rootTopics, parsed)) return;
+      if (remote) {
+        if (routeNotice?.key === noticeRouteKey(parsed)) dismissRouteNotice();
+        const scope = activeHistoryFilterScope();
+        const result = await remoteCodeRoots(remote, topic, { action: 'check' });
+        if ((result.missing || result.offline) &&
+            !await showCodeRootsSetup(topic, parsed, scope, submissionSearch, remote, result.offline)) return;
+      } else if (!await prepareCodeRoots(rootTopics, parsed)) return;
+    } catch (err) {
+      if (remote) {
+        routeNotice = { key: noticeRouteKey(parsed), message: `#${topic}@${remote.name} · ${err.message}` };
+        refreshRouteNotice();
+      } else reportComposerError(err.message);
+      return;
     } finally {
       rootTopics.forEach(root => pendingCodeRoots.delete(root));
     }
@@ -5870,6 +5908,7 @@ function closeEscSurfaces() {
   if (authPanel.classList.contains('open')) { closeAuthPanel(); return true; }
   if (helpPanel.classList.contains('open')) { closeHelp(); return true; }
   // Advisory bar (lowest)
+  if (!document.getElementById('route-advisory').hidden) { dismissRouteNotice(); return true; }
   if (!sessionAdvisoryEl.hidden) { if (_advisoryDismissKey) localStorage.setItem(_advisoryDismissKey, '1'); sessionAdvisoryEl.hidden = true; return true; }
   return false;
 }
@@ -18012,14 +18051,62 @@ async function prepareCodeRoots(topics, parsed) {
   return true;
 }
 
-function showCodeRootsSetup(topic, parsed, submissionScope, submissionSearch) {
+async function remoteCodeRoots(remote, topic, payload) {
+  const query = new URLSearchParams({ alias: remote.name, destination: remote.destination });
+  const response = await fetch(`/topics/${encodeURIComponent(topic)}/remote-code-roots?${query}`, {
+    method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload),
+  });
+  const data = await response.json();
+  if (response.status === 503 && payload.action === 'check') return { offline: true };
+  if (!response.ok || data.error) throw new Error(data.error || 'Remote code root setup failed.');
+  if (payload.action !== 'suggest' && typeof data.missing !== 'boolean') {
+    throw new Error('Unexpected remote code root response.');
+  }
+  return data;
+}
+
+let remoteFolderListId = 0;
+function suggestRemoteFolders(paths, remote, topic) {
+  const list = document.createElement('datalist');
+  list.id = 'remote-folders-' + ++remoteFolderListId;
+  paths.after(list);
+  paths.setAttribute('list', list.id);
+  let timer;
+  function update() {
+    clearTimeout(timer);
+    list.replaceChildren();
+    const value = paths.value;
+    const start = value.lastIndexOf(',') + 1;
+    const prefix = value.slice(start).trimStart();
+    timer = setTimeout(async () => {
+      if (!paths.isConnected || paths.disabled) return;
+      try {
+        const data = await remoteCodeRoots(remote, topic, { action: 'suggest', prefix });
+        if (paths.value !== value) return;
+        const before = start ? value.slice(0, start) + ' ' : '';
+        list.replaceChildren(...data.paths.map(path => new Option(before + path)));
+      } catch { /* Manual entry still works. */ }
+    }, 250);
+  }
+  paths.addEventListener('focus', update);
+  paths.addEventListener('input', update);
+}
+
+function showCodeRootsSetup(topic, parsed, submissionScope, submissionSearch, remote = null, offline = false) {
   const setupForm = document.getElementById('code-roots-template').content.firstElementChild.cloneNode(true);
   const paths = setupForm.querySelector('input');
   const error = setupForm.querySelector('[role="alert"]');
   const cancel = setupForm.querySelector('[data-cancel]');
   const skip = setupForm.querySelector('[data-skip]');
   const save = setupForm.querySelector('[type="submit"]');
-  const title = `Code roots for #${topic}`;
+  const title = remote ? `Code roots for #${_memoryRootTopic(topic)} on ${remote.destination.split('/')[0]}`
+                       : `Code roots for #${topic}`;
+  if (remote) {
+    setupForm.querySelector('label').firstChild.textContent = 'Remote folder paths, separated by commas';
+    setupForm.querySelectorAll('.code-roots-description')[2].textContent =
+      'This decision applies to all subtopics. Change it later in topic memory on the remote host.';
+    suggestRemoteFolders(paths, remote, topic);
+  }
   setupForm.setAttribute('aria-label', title);
   setupForm.querySelector('.acp-title').textContent = title;
   setupForm.querySelector('.code-roots-message').textContent = parsed.message;
@@ -18032,7 +18119,9 @@ function showCodeRootsSetup(topic, parsed, submissionScope, submissionSearch) {
   if (visible) scrollToBottom(true);
 
   return new Promise(resolve => {
+    let retry;
     function close(ready) {
+      clearTimeout(retry);
       const restoreFocus = setupForm.contains(document.activeElement);
       setupForm.remove();
       if (restoreFocus) input.focus();
@@ -18043,7 +18132,11 @@ function showCodeRootsSetup(topic, parsed, submissionScope, submissionSearch) {
       error.textContent = '';
       for (const control of setupForm.elements) control.disabled = true;
       try {
-        await saveCodeRootsDecision(topic, payload);
+        if (remote) {
+          await remoteCodeRoots(remote, topic, { action: payload.code_roots ? 'save' : 'skip', ...payload });
+        } else {
+          await saveCodeRootsDecision(topic, payload);
+        }
         close(true);
       } catch (err) {
         error.textContent = err?.message || 'Failed to save code roots.';
@@ -18058,6 +18151,28 @@ function showCodeRootsSetup(topic, parsed, submissionScope, submissionSearch) {
       cancel.click();
     });
     cancel.onclick = () => close(false);
+    if (offline) {
+      const controls = setupForm.querySelectorAll('label, .code-roots-description, [data-skip], [type="submit"]');
+      controls.forEach(el => { el.style.display = 'none'; });
+      paths.disabled = save.disabled = skip.disabled = true;
+      error.textContent = 'Waiting for the remote host. Retrying automatically…';
+      const check = async () => {
+        try {
+          const result = await remoteCodeRoots(remote, topic, { action: 'check' });
+          if (!setupForm.isConnected) return;
+          if (result.offline) retry = setTimeout(check, 5000);
+          else if (!result.missing) close(true);
+          else {
+            controls.forEach(el => { el.style.display = ''; });
+            paths.disabled = save.disabled = skip.disabled = false;
+            error.textContent = '';
+          }
+        } catch (err) {
+          error.textContent = err.message;
+        }
+      };
+      retry = setTimeout(check, 5000);
+    }
     skip.onclick = () => persist({ code_roots_skipped: true });
     setupForm.onsubmit = event => {
       event.preventDefault();

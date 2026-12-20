@@ -194,3 +194,41 @@ async def test_shared_direct_preparation_inherits_desktop_roots(tmp_path, monkey
     assert prepared["topic"] == "demo.feature.laptop"
     assert prepared["code_roots"] == [root]
     assert "Desktop only" in prepared["effective_message"]
+
+
+@pytest.mark.asyncio
+async def test_remote_root_decision(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+    from agent import memory, peer_roots, remote_squid, server
+
+    monkeypatch.setattr(db, "_DB_PATH", tmp_path / "db")
+    monkeypatch.setattr(memory, "TOPICS_CONTEXT_DIR", tmp_path / "topics")
+    db.init_db()
+    db.upsert_agent("example", "pi", None, None)
+    uid = db.peer_agent("example")["uid"]
+    runtime = SimpleNamespace(provider=SimpleNamespace(id="desktop"), fingerprint="runtime")
+    monkeypatch.setattr(server, "_resolve_agent_runtime", lambda _: ("pi", "desktop", "pi", runtime))
+    monkeypatch.setattr(remote_squid, "_profile", AsyncMock(return_value={"provider": "desktop"}))
+    monkeypatch.setattr(remote_squid, "aliases", lambda: {})
+    monkeypatch.setattr(server, "_run_realtime_chat", AsyncMock())
+    request = dict(agent="example", uid=uid, provider="desktop", topic="demo.feature")
+    async def setup(action, **kwargs):
+        return await peer_roots.respond(dict(request, action=action, **kwargs), lambda: None)
+
+    payload = dict(agent="example", agent_uid=uid, provider="desktop", topic="demo.feature",
+                   adhoc=False, message="hello", request_id="a" * 32, origin_epoch="b" * 64)
+    with pytest.raises(remote_squid.StartRefused, match="code roots"):
+        await remote_squid._start("peer", payload, None, token="key", sequence=True)
+    server._run_realtime_chat.assert_not_called()
+    assert await setup("check") == {"missing": True}
+    assert "error" in await setup("save", code_roots=["relative"])
+    assert await setup("save", code_roots=[str(tmp_path)]) == {"missing": False}
+    assert "error" in await setup("skip")
+    assert memory.topic_memory_squid_config("demo")["code_roots"] == [str(tmp_path)]
+    request["topic"] = "notes"
+    assert await setup("skip") == {"missing": False}
+    assert memory.topic_memory_squid_config("notes")["code_roots_skipped"]
+    request["uid"] = "stale"
+    with pytest.raises(PermissionError):
+        await setup("check")

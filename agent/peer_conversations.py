@@ -132,5 +132,6 @@ def check_launch(topic, agent, mid, roots):
             peer_label(link["peer"])
         except PermissionError:
             raise ValueError("Shared peer key revoked") from None
-        if execution_roots(topic, agent) != (roots or []):
+        from .memory import topic_memory_squid_config
+        if topic_memory_squid_config(topic)["code_roots_missing"] or execution_roots(topic, agent) != (roots or []):
             raise ValueError("Shared repository scope changed")

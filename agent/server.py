@@ -3078,6 +3078,17 @@ async def seed_topic_memory_route(topic: str):
     return JSONResponse(ensure_topic_memory_placeholder(topic))
 
 
+@app.post("/topics/{topic}/remote-code-roots")
+async def remote_code_roots(topic: str, alias: str, destination: str, payload: dict):
+    from . import peer_roots
+    try:
+        return await asyncio.wait_for(peer_roots.relay(normalize_topic_slug(topic), alias, destination, payload), 15)
+    except (PermissionError, KeyError, ValueError, TypeError):
+        return JSONResponse({"error": "Check the remote agent and pairing in Settings."}, status_code=409)
+    except (OSError, asyncio.TimeoutError, remote_squid.WebSocketException):
+        return JSONResponse({"error": "Remote host unavailable. Retry when connected."}, status_code=503)
+
+
 @app.put("/topics/{topic}/memory/squid/code-roots")
 async def put_topic_memory_code_roots_route(topic: str, req: TopicMemoryCodeRootsRequest):
     topic = _normalize_topic_response(topic)

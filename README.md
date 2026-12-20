@@ -507,6 +507,13 @@ messages remain readable.
 
 The desktop queues prompts from both sides and uses its own `#squid` memory,
 code roots and provider rules. The laptop checks its own rules when sending.
+Before sending a direct shared prompt, the laptop checks the desktop's root
+topic. If it has no code root decision, choose folders on the desktop or
+select **Not a code project**. The choice applies to all desktop subtopics
+under that root. Cancel keeps the draft. A paired key can suggest desktop
+folders and set an undecided root, but cannot replace an existing decision
+through this setup form.
+
 Receiving a desktop message requires no laptop provider approval. Both sides
 can stop an active turn. Desktop prompts and replies, isolated follow-on
 steps, filtered tool activity, status and usage sync back to the laptop,

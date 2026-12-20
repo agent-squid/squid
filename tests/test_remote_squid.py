@@ -207,6 +207,17 @@ uvicorn.main()
                            for line in events.iter_lines() if line.startswith("data:"))
                 assert client.post(path + "/cancel").is_success
             assert client.get(path).status_code == 404
+            params = dict(alias="desk_testecho", destination=f"{address}/testecho")
+            def setup(topic, action, **kwargs):
+                response = client.post(f"/topics/{topic}/remote-code-roots", params=params,
+                                       json=dict(action=action, **kwargs))
+                assert response.is_success, response.text
+                return response.json()
+            assert setup("one.feature", "check") == {"missing": True}
+            assert setup("one", "save", code_roots=[str(tmp_path)]) == {"missing": False}
+            assert setup("one.feature", "check") == {"missing": False}
+            for name in ("two", "sequence", "fail", "cancel"):
+                assert setup(name, "skip") == {"missing": False}
             assert not rows(remote, "SELECT msg_id FROM peer_requests")
             assert client.post("/chat", json=dict(agent="desk_testecho", message="!pwd")).status_code == 403
             with client.stream("POST", "/chat", json=dict(agent="desk_testecho", topic="one", message="first")) as response:
@@ -356,7 +367,7 @@ uvicorn.main()
                     wait_for(lambda: rows(local, f"SELECT status FROM chat_messages WHERE id={local_id}") == [('cancelled',)])
                     assert rows(remote, f"SELECT status FROM chat_messages WHERE id={remote_id}") == [('cancelled',)]
             assert client.put("/topics/one/memory", json={"content": "laptop-only"}).is_success
-            assert remote_client.put("/topics/one/memory", json={"content": "---\nsquid:\n  deny_providers: [echo]\n---"}).is_success
+            assert remote_client.put("/topics/one/memory", json={"content": "---\nsquid:\n  deny_providers: [echo]\n  code_roots_skipped: true\n---"}).is_success
             blocked = client.post("/chat", json=dict(agent="echo_remote", topic="one", message="remote blocked",
                                                      include_topic_memory=True))
             assert "provider_denied" in blocked.text and "laptop-only" not in blocked.text, blocked.text

@@ -259,6 +259,9 @@ async def _admit(peer, payload, grant, token, recheck, digest, sequence, name):
     lane = "peer_" + hashlib.sha256(json.dumps(lane_key).encode()).hexdigest()
     roots = (grant or {}).get("roots", {}).get(agent, [])
     if sharing:
+        from .memory import topic_memory_squid_config
+        if topic_memory_squid_config(topic)["code_roots_missing"]:
+            raise StartRefused("Set up remote code roots or choose Not a code project before sending.")
         link = shared.reserve(peer, payload["origin_epoch"], topic, agent, uid, shared.peer_label(peer))
         lane = link["topic"]
         roots = shared.execution_roots(lane, agent)
@@ -369,9 +372,16 @@ async def serve(ws):
             await ws.send_json({"v": 1, "epoch": epoch, "agents": agents, "profiles": discovered})
             await ws.close()
             return
-        await ws.send_json({"v": 1, "epoch": epoch, "sequence": True, "login": True, "shared": grant is None, "replay": grant is None})
+        await ws.send_json({"v": 1, "epoch": epoch, "sequence": True, "login": True, "root_setup": grant is None, "shared": grant is None, "replay": grant is None})
         request = await asyncio.wait_for(ws.receive_json(), 15)
         recheck()
+        if "root_setup" in request:
+            if grant is not None:
+                raise PermissionError
+            from . import peer_roots
+            await ws.send_json(await peer_roots.respond(request["root_setup"], recheck))
+            await ws.close()
+            return
         if "login" in request:
             from . import peer_login
             return await peer_login.serve(ws, request, grant, recheck)
@@ -434,6 +444,20 @@ async def serve(ws):
         await ws.close(code=1008)
 
 
+def shared_chat(conn, record, endpoint, topic, uid, provider):
+    if not (uid and record.get("epoch") and provider):
+        return False
+    # Continue pre-upgrade sessions on their original opaque lane.
+    legacy = conn.execute("""SELECT 1 FROM remote_turns WHERE principal=? AND endpoint=?
+        AND json_extract(payload,'$.topic')=? AND json_extract(payload,'$.adhoc')=0
+        AND json_extract(payload,'$.origin_epoch') IS NULL
+        AND json_extract(payload,'$.automation') IS NULL
+        AND json_extract(payload,'$.loop_passes') IS NULL
+        AND coalesce(json_extract(payload,'$.agent_uid'),?)=? LIMIT 1""",
+        (identity(record), endpoint, topic, uid, uid)).fetchone()
+    return not legacy
+
+
 def register(mid, alias, endpoint, topic, message, adhoc, history, record, *, automation=None, loop=None):
     host, agent = ENDPOINT.fullmatch(endpoint).groups()
     if history:
@@ -450,17 +474,8 @@ def register(mid, alias, endpoint, topic, message, adhoc, history, record, *, au
     if loop:
         payload["loop_passes"], payload["loop_prompt"] = loop
     with db._connection() as conn:
-        if uid and record.get("epoch") and payload["provider"] and not (automation or loop or adhoc):
-            # Continue pre-upgrade sessions on their original opaque lane.
-            legacy = conn.execute("""SELECT 1 FROM remote_turns WHERE principal=? AND endpoint=?
-                AND json_extract(payload,'$.topic')=? AND json_extract(payload,'$.adhoc')=0
-                AND json_extract(payload,'$.origin_epoch') IS NULL
-                AND json_extract(payload,'$.automation') IS NULL
-                AND json_extract(payload,'$.loop_passes') IS NULL
-                AND coalesce(json_extract(payload,'$.agent_uid'),?)=? LIMIT 1""",
-                (identity(record), endpoint, topic, uid, uid)).fetchone()
-            if not legacy:
-                payload["origin_epoch"] = shared.epoch(conn)
+        if not (automation or loop or adhoc) and shared_chat(conn, record, endpoint, topic, uid, payload["provider"]):
+            payload["origin_epoch"] = shared.epoch(conn)
         conn.execute("INSERT INTO remote_turns(msg_id,endpoint,principal,payload,reporting_prefix) VALUES(?,?,?,?,?)",
                      (mid, endpoint, identity(record), json.dumps(payload), record.get("prefix", host)))
     db.insert_run_event(mid, 0, "meta", json.dumps(dict(msg_id=mid, harness="squid", agent=alias,

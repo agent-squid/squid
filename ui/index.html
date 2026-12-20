@@ -29,7 +29,7 @@
   <link rel="stylesheet" href="/vendor/atom-one-dark.min.css" />
   <link rel="stylesheet" href="/vendor/xterm.css" />
   <link rel="stylesheet" href="/vendor/katex.min.css" />
-  <link rel="stylesheet" href="style.css?v=20261219-563" />
+  <link rel="stylesheet" href="style.css?v=20261219-564" />
   <script src="/vendor/highlight.min.js"></script>
   <script src="/vendor/katex.min.js"></script>
   <script src="/vendor/marked.min.js"></script>
@@ -471,6 +471,10 @@
 
       <div id="autocomplete"></div>
       <div id="tag-bar">
+        <div id="route-advisory" role="alert" hidden>
+          <span id="route-advisory-msg"></span>
+          <button id="route-advisory-dismiss" type="button" aria-label="Dismiss route notice">×</button>
+        </div>
         <div id="session-advisory" hidden>
           <span id="session-advisory-msg"></span>
           <button id="session-advisory-clear" type="button">
@@ -1056,6 +1060,6 @@
   <div id="app-tooltip"></div>
   <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.4/dist/chart.umd.min.js"></script>
   <script src="flow-lang.js?v=20261212-387"></script>
-  <script src="app.js?v=20261219-563"></script>
+  <script src="app.js?v=20261219-564"></script>
 </body>
 </html>

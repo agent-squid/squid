@@ -5261,7 +5261,7 @@ button.fv-favorite-star:hover:not(:disabled) { color: var(--accent); }
   gap: 0.4rem;
   min-height: 0;
 }
-#tag-bar:has(> :is(#session-advisory:not([hidden]), #search-bar.active, .restore-hint)) {
+#tag-bar:has(> :is(#route-advisory:not([hidden]), #session-advisory:not([hidden]), #search-bar.active, .restore-hint)) {
   display: flex;
 }
 #tag-bar:has(> #search-bar.active) {
@@ -6605,6 +6605,7 @@ button {
 #topic-chip.needs-agent { border-color: #5a3a10; }
 
 /* Filter badge */
+#route-advisory,
 #session-advisory {
   display: none;
   align-items: center;
@@ -6619,6 +6620,19 @@ button {
   width: 100%;
   box-sizing: border-box;
 }
+#route-advisory-msg { overflow-wrap: anywhere; }
+#route-advisory-dismiss {
+  margin-left: auto;
+  flex-shrink: 0;
+  width: var(--composer-button-height);
+  height: var(--composer-button-height);
+  background: none;
+  border: none;
+  color: inherit;
+  font-size: var(--text-lg);
+  cursor: pointer;
+}
+#route-advisory:not([hidden]),
 #session-advisory:not([hidden]) { display: flex; }
 #session-advisory-dismiss { margin-left: auto; }
 #session-advisory-clear {
