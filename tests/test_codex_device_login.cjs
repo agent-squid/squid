@@ -23,7 +23,7 @@ test('recognizes complete success lines, including terminal wrapping', () => {
 test('parsed success completes immediately without cancelling the CLI; stale terminals are ignored', () => {
   let callback; const queued = []; const completions = [];
   const term = { buffer: { active: buffer([['Successfully logged in']]) }, onWriteParsed: fn => { callback = fn; } };
-  const ctx = vm.createContext({ term, deviceLogin:true, claudeLogin:false, cursorLogin:false, _authSession:{term,running:true},
+  const ctx = vm.createContext({ term, deviceLogin:true, agyLogin:false, claudeLogin:false, cursorLogin:false, _authSession:{term,running:true},
     queueMicrotask: fn => queued.push(fn), finishExit:(code, options)=>completions.push([code,options.cancelSession]) });
   vm.runInContext(parser, ctx);
   vm.runInContext(source.slice(source.indexOf('  if (deviceLogin) term.onWriteParsed('), source.indexOf('  const fitAddon = new FitAddon.FitAddon();')), ctx);
@@ -41,14 +41,14 @@ test('Claude and Codex show success once, then close and retry without cancellin
       const term = { dispose: () => { disposed = true; } };
       const session = { id:'auth-test', term, panel, mode:'login', running:true, transport:'ws',
         stopCompletionMonitor:()=>{}, onSuccessRetry:()=>{retried++} };
-      const ctx = vm.createContext({ _authSession:session, term, deviceLogin:true, claudeLogin, cursorLogin:false, isCatalogOperation:false,
+      const ctx = vm.createContext({ _authSession:session, term, deviceLogin:true, agyProfileQuota:false, harness:claudeLogin ? "claudecode" : "codex", HARNESS_LABELS:{codex:"Codex"}, claudeLogin, cursorLogin:false, isCatalogOperation:false,
         panelTitle:{}, deviceStatus:{}, deviceLink:{}, deviceCodeRow:{}, claudeCodeRow:{}, panelRetryBtn:{},
         showCmdFeedback:text=>{feedback.push(text);return {setAttribute:()=>{}}},
         setTimeout:(fn,delay)=>{assert.equal(delay,800);timers.push(fn);return 1}, clearTimeout:()=>{},
         window:{removeEventListener:()=>{}}, realtimeV1:{clearAuth:()=>{}, authSend:()=>{cancelled++}},
         form:{classList:{remove:()=>{}}}, authPanel:panel });
       const finish = source.slice(source.indexOf('  const finishExit = '), source.indexOf('  // cols/rows travel with the spawn request'));
-      const close = source.slice(source.indexOf('async function closeAuthPanel('), source.indexOf('authPanelCancelBtn.addEventListener('));
+      const close = source.slice(source.indexOf('async function closeAuthPanel('), source.indexOf('authPanelAgySetupBtn.addEventListener('));
       vm.runInContext(close + finish + '\nfinishExit(0); finishExit(0);', ctx);
       const label = claudeLogin ? 'Claude' : 'Codex';
       assert.equal(ctx.panelTitle.textContent, `Signed in to ${label} ✓`);
@@ -74,12 +74,26 @@ test('Claude login URL survives terminal wrapping and rejects unrelated origins'
   }
 });
 
+test('Claude links survive hard wraps and partial terminal updates', () => {
+  const ctx = vm.createContext({ URL }); vm.runInContext(parser, ctx);
+  const url = 'https://claude.com/cai/oauth/authorize?code=true&client_id=abc&redirect_uri=https%3A%2F%2Fplatform.claude.com%2Foauth%2Fcode&code_challenge=abc-123&code_challenge_method=S256&state=XYZ_123';
+  for (let split = 8; split < url.length; split++) {
+    const rows = [['Visit: ' + url.slice(0, split)], ['│  ' + url.slice(split) + '  │'], ['Paste code here > ']];
+    assert.equal(ctx.claudeWebPrompt(buffer(rows)).url, url);
+  }
+  const read = (...lines) => ctx.claudeWebPrompt(buffer(lines.map(line => [line]))).url;
+  assert.equal(read(url.split('&state')[0]), null);
+  assert.equal(read(url, '---', 'Paste code here >'), url);
+  assert.equal(read(url, '', url.replace('XYZ_123', 'new')), url.replace('XYZ_123', 'new'));
+  assert.equal(read(url.replace('claude.com', 'claude.com@evil.test')), null);
+});
+
 test('Claude code submission preserves the full code, clears it after sending, and rejects terminal controls', async () => {
   const submitSource = source.slice(source.indexOf('  claudeCodeSubmit.onclick = '), source.indexOf('  claudeCodeInput.onkeydown = '));
   const term = {}; const session = {id:'claude-session',term,running:true};
   const requests = [];
   const input = {value:' code#state ',disabled:false}; const button = {disabled:false};
-  const ctx = vm.createContext({term,_authSession:session,claudeCodeInput:input,claudeCodeSubmit:button,
+  const ctx = vm.createContext({term,agyLogin:false,_authSession:session,claudeCodeInput:input,claudeCodeSubmit:button,
     deviceStatus:{textContent:''},fetch:async (url, options)=>{requests.push([url,JSON.parse(options.body)]);return {ok:true};}});
   vm.runInContext(submitSource,ctx);
   await button.onclick();

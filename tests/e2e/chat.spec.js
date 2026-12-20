@@ -4852,12 +4852,29 @@ test('websocket transport drives the auth panel over WS without POST /auth/sessi
   expect(start.request_id.length).toBeGreaterThan(0);
 
   await page.evaluate(() => window.__ws.receive({ v: 1, type: 'auth.output', payload: {
-    session_id: 'sess-1', data: btoa('https://claude.com/cai/oauth/authorize?client_id=test&code_challenge=test&state=test\r\nPaste code here if prompted > '),
+    session_id: 'sess-1', data: btoa('Visit: https://claude.com/cai/oauth/authorize?client_id=test\r\n  &code_challenge=test'),
   } }));
   const loginLink = page.locator('#codex-device-link');
+  await expect(loginLink).toBeHidden();
+  await page.evaluate(() => window.__ws.receive({ v: 1, type: 'auth.output', payload: {
+    session_id: 'sess-1', data: btoa('&sta\r\n  te=test\r\nPaste code here if prompted > '),
+  } }));
   await expect(loginLink).toBeVisible();
   await expect(loginLink).toHaveAttribute('target', '_blank');
   await expect(loginLink).toHaveAttribute('href', 'https://claude.com/cai/oauth/authorize?client_id=test&code_challenge=test&state=test');
+  // The CLI may print a short label and put the full URL only in OSC 8.
+  const target = 'https://claude.com/cai/oauth/authorize?client_id=test&code_challenge=other&state=new%2Bstate';
+  await page.evaluate(url => {
+    for (const chunk of ['\x1b]8;;' + url.slice(0, 50), url.slice(50) + '\x07Sign in\x1b]8;;\x07']) {
+      window.__ws.receive({ v: 1, type: 'auth.output', payload: { session_id: 'sess-1', data: btoa(chunk) } });
+    }
+  }, target);
+  await expect(loginLink).toHaveAttribute('href', target);
+  const renewed = target.replace('new%2Bstate', 'renewed');
+  await page.evaluate(url => window.__ws.receive({ v: 1, type: 'auth.output', payload: {
+    session_id: 'sess-1', data: btoa('\r\nVisit: ' + url + '\r\nPaste code here > '),
+  } }), renewed);
+  await expect(loginLink).toHaveAttribute('href', renewed);
   await page.locator('#claude-login-code').fill('code#state');
   await page.locator('#claude-login-submit').click();
   await expect.poll(() => submittedCode).toBe('code#state\r');

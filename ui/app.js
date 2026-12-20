@@ -6103,19 +6103,42 @@ function authPromptText(buffer, start = 0) {
   return text;
 }
 
+// xterm joins soft wraps, but CLIs also print explicit line breaks, padding
+// and box borders inside URLs. Keep the original query encoding intact.
+function terminalLoginUrl(buffer, endpoint, required, start = 0) {
+  const lines = authPromptText(buffer, start).split('\n').map(line =>
+    line.trim().replace(/^[│┃]\s*|\s*[│┃]$/g, ''));
+  // Rows after the cursor are often empty screen space, not a completed URL.
+  const cursor = buffer.baseY + buffer.cursorY;
+  let active = cursor - start;
+  for (let i = start + 1; i <= cursor; i++) {
+    if (buffer.getLine(i)?.isWrapped) active--;
+  }
+  for (let i = lines.length - 1; i >= 0; i--) {
+    const offset = lines[i].lastIndexOf('https://');
+    if (offset < 0) continue;
+    let url = lines[i].slice(offset).match(/^[^\s<>"│┃]+/)[0];
+    let end = i;
+    while (end + 1 < lines.length && url.length < 8192) {
+      if (!required.length && endpoint.test(url)) break;
+      const next = lines[end + 1];
+      if (!/^[A-Za-z0-9._~/?&=%+*-]+$/.test(next) || /^[-_]{3,}$/.test(next)) break;
+      url += next;
+      end++;
+    }
+    if (end === active || !endpoint.test(url)) continue;
+    const params = new URL(url).searchParams;
+    if (required.every(key => params.get(key))) return url;
+  }
+  return null;
+}
+
+const claudeLoginEndpoint = /^https:\/\/(?:(?:claude\.ai|platform\.claude\.com|console\.anthropic\.com)\/|claude\.com\/cai\/)oauth\/authorize\/?\?/i;
+const claudeLoginParams = ['client_id', 'code_challenge', 'state'];
+
 function claudeWebPrompt(buffer) {
-  const text = authPromptText(buffer);
-  const urls = text.match(/https:\/\/[^\s<>\"]+/g) || [];
-  const url = urls.find(value => {
-    try {
-      const parsed = new URL(value);
-      const endpoint = parsed.origin + parsed.pathname;
-      return ['https://claude.ai/oauth/authorize', 'https://claude.com/cai/oauth/authorize',
-        'https://platform.claude.com/oauth/authorize', 'https://console.anthropic.com/oauth/authorize'].includes(endpoint)
-        && parsed.searchParams.has('client_id') && parsed.searchParams.has('code_challenge');
-    } catch { return false; }
-  });
-  return { url: url || null, code: null, success: false };
+  const url = terminalLoginUrl(buffer, claudeLoginEndpoint, claudeLoginParams);
+  return { url, code: null, success: false };
 }
 
 function codexDevicePrompt(buffer) {
@@ -6366,6 +6389,18 @@ async function openAuthPanel(harness, onSuccessRetry, opts = {}) {
       else agyOpen.removeAttribute('href');
     });
   }
+  // Claude can emit an OSC 8 hyperlink with a shortened visible label.
+  // Let xterm assemble split escape sequences and retain its normal handler.
+  let pendingClaudeLink = null;
+  let lastClaudeTextUrl = null;
+  if (claudeLogin) term.parser.registerOscHandler(8, data => {
+    const url = data.slice(data.indexOf(';') + 1);
+    if (data.includes(';') && claudeLoginEndpoint.test(url) && !/[\s\x00-\x1f]/.test(url)) {
+      const params = new URL(url).searchParams;
+      if (claudeLoginParams.every(key => params.get(key))) pendingClaudeLink = url;
+    }
+    return false;
+  });
   if (deviceLogin) term.onWriteParsed(() => {
     if (_authSession?.term !== term || !_authSession.running) return;
     const buffer = term.buffer.active;
@@ -6377,8 +6412,15 @@ async function openAuthPanel(harness, onSuccessRetry, opts = {}) {
       ]);
     } else if (cursorLogin) {
       prompt = terminalWebPrompt(buffer, ['https://cursor.com/loginDeepControl']);
+    } else if (claudeLogin) {
+      // Old URLs stay in scrollback. Only a newly printed URL should
+      // replace a hyperlink from an earlier terminal update.
+      const { url } = claudeWebPrompt(buffer);
+      prompt = { url: pendingClaudeLink || (url !== lastClaudeTextUrl ? url : null) };
+      pendingClaudeLink = null;
+      if (url) lastClaudeTextUrl = url;
     } else {
-      prompt = claudeLogin ? claudeWebPrompt(buffer) : codexDevicePrompt(buffer);
+      prompt = codexDevicePrompt(buffer);
     }
     if (prompt.success && !_authSession.provider) {
       // Leave xterm's parser callback before disposing its terminal. Codex has
