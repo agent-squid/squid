@@ -540,7 +540,7 @@ function mergeAgentCache(agents) {
 }
 
 function quotaGaugeColor(backend) {
-  return agentThemeColor(backend);
+  return quotaState[backend]?.remoteColor || agentThemeColor(backend);
 }
 
 function backendDisplayName(backend) {
@@ -12567,6 +12567,7 @@ function quotaStateFor(backend) {
 }
 
 function gaugeTypeFor(backend) {
+  if (typeof backend === 'string' && backend.startsWith('@')) return quotaState[backend]?.remoteGauge || 'squid';
   return _backendMetadata[backend]?.gauge?.type || providerMetadataForBackend(backend)?.gauge?.type || 'none';
 }
 
@@ -12668,6 +12669,7 @@ function quotaTrackEnd(backend) {
 const quotaTrackedMsgIds = new Map();
 
 async function refreshRemoteQuota(msgId) {
+  if (activeQuotaBackend?.startsWith('@')) void updateActiveQuotaGauge(true);
   try {
     const result = await fetch('/config/peers/turn/' + msgId);
     if (!result.ok) return;
@@ -12724,7 +12726,7 @@ function setVisibleQuotaBackend(backend) {
     const displayEl = document.getElementById(cfg.displayId);
     displayEl?.classList.remove('quota-hidden', 'loaded', 'error');
     if (gaugeType === 'squid') {
-      displayEl.style.setProperty('--quota-accent', agentThemeColor(backend));
+      displayEl.style.setProperty('--quota-accent', quotaGaugeColor(backend));
       renderSquidUsage(quotaStateFor(backend).dailyUsage);
       return;
     }
@@ -12733,7 +12735,7 @@ function setVisibleQuotaBackend(backend) {
     const meterIssue = dedicatedClaude && snapshot?.status === 'error';
     if (gaugeType === 'claude') {
       quotaDisplay.classList.toggle('auth-required', meterIssue);
-      quotaDisplay.disabled = dedicatedClaude && !meterIssue;
+      quotaDisplay.disabled = backend.startsWith('@') || (dedicatedClaude && !meterIssue);
       if (meterIssue) quotaDisplay.setAttribute('aria-label', `${backendDisplayName(backend)} usage settings`);
       else quotaDisplay.removeAttribute('aria-label');
     }
@@ -12767,10 +12769,10 @@ async function resolveActiveQuotaBackend() {
   const topicName = firstRoute.topic || stickyChip?.topic || null;
   const agentName = firstRoute.agent || stickyChip?.agent || null;
 
-  return resolveQuotaProvider(topicName, agentName);
+  return resolveQuotaProvider(topicName, agentName, true);
 }
 
-async function resolveQuotaProvider(topicName, agentName) {
+async function resolveQuotaProvider(topicName, agentName, displayOnly = false) {
   if (!Object.keys(_providerMetadata).length) {
     await ensureQuotaMetadata();
   }
@@ -12782,17 +12784,71 @@ async function resolveQuotaProvider(topicName, agentName) {
 
   const agents = await _acAgents();
   const agent = agents.find(a => a.name === agentName);
-  if (agent?.destination) return null;
+  // Display routing must never start local quota accounting for a peer turn.
+  if (agent?.destination) return displayOnly ? '@' + agent.name : null;
   return agent?.provider || splitAgentRef(agent?.backend).provider || null;
 }
 
-async function updateActiveQuotaGauge() {
+async function fetchPeerGauge(key, refresh = false) {
+  const state = quotaStateFor(key);
+  const alias = key.slice(1);
+  const agent = (_agentsCache || []).find(a => a.name === alias);
+  if (!agent?.destination) return null;
+  if (state.peerRequest) {
+    if (!refresh && state.pendingDestination === agent.destination) return state.peerRequest;
+    await state.peerRequest;
+    return fetchPeerGauge(key, refresh);
+  }
+  if (!refresh && state.destination === agent.destination && Date.now() - state.checked < 30000) {
+    return state.local || key;
+  }
+  state.pendingDestination = agent.destination;
+  state.peerRequest = (async () => {
+    const offset = new Date().getTimezoneOffset();
+    const res = await fetch('/config/peers/quota/' + encodeURIComponent(alias) + '?tz_offset_minutes=' + offset);
+    if (!res.ok) throw new Error('Remote quota unavailable');
+    const data = await res.json();
+    state.destination = agent.destination;
+    state.checked = Date.now();
+    state.local = data.local;
+    if (data.local) return data.local;
+    state.remoteGauge = data.gauge || 'squid';
+    state.remoteColor = data.color || (data.gauge ? agentThemeColor(data.gauge) : agentSlugColor(alias));
+    if (state.remoteGauge === 'squid') {
+      state.dailyUsage = data.daily;
+      return key;
+    }
+    const reset = value => typeof value === 'number' ? value * 1000 : Date.parse(value) || null;
+    renderQuotaLoaded(key, {
+      raw: data.used_percent, pct: Math.round(data.used_percent), resetAt: reset(data.reset_at),
+      title: agent.destination.split('/')[0] + ' · ' + data.used_percent + '% used',
+      sevenDay: data.seven_day ? {
+        pct: Math.round(data.seven_day.used_percent), resetAt: reset(data.seven_day.reset_at),
+      } : null,
+    });
+    return key;
+  })().catch(() => {
+    state.checked = 0;
+    state.local = null;
+    return null;
+  }).finally(() => { state.peerRequest = null; });
+  return state.peerRequest;
+}
+
+async function updateActiveQuotaGauge(refreshPeer = false) {
   const seq = ++quotaResolveSeq;
-  const backend = await resolveActiveQuotaBackend();
+  let backend = await resolveActiveQuotaBackend();
+  if (seq !== quotaResolveSeq) return;
+  if (backend?.startsWith('@')) {
+    if (backend !== activeQuotaBackend && quotaState[backend]?.local !== activeQuotaBackend) {
+      setVisibleQuotaBackend(null);
+    }
+    backend = await fetchPeerGauge(backend, refreshPeer);
+  }
   if (seq !== quotaResolveSeq) return;
   const previousBackend = activeQuotaBackend;
   setVisibleQuotaBackend(backend);
-  if (activeQuotaBackend && activeQuotaBackend !== previousBackend) {
+  if (activeQuotaBackend && !activeQuotaBackend.startsWith('@') && activeQuotaBackend !== previousBackend) {
     if (gaugeTypeFor(activeQuotaBackend) === 'antigravity') {
       const state = quotaStateFor(activeQuotaBackend);
       if (state.raw == null && !state.inFlight) {
@@ -12999,7 +13055,8 @@ function renderSquidUsage(days) {
   const label = document.getElementById('squid-usage-label');
   const details = document.getElementById('squid-usage-details');
   const scope = document.createElement('p');
-  scope.textContent = 'Only Squid runs using this provider setup count here. Each setup has its own total, even when setups use the same vendor.';
+  const remote = activeQuotaBackend?.startsWith('@');
+  scope.textContent = remote ? 'Squid runs for ' + activeQuotaBackend + ' on ' + quotaState[activeQuotaBackend].destination.split('/')[0] : 'Only Squid runs using this provider setup count here. Each setup has its own total, even when setups use the same vendor.';
   bars.replaceChildren();
   if (!days) {
     button.title = 'Squid usage unavailable';
@@ -13022,13 +13079,13 @@ function renderSquidUsage(days) {
   const statsButton = document.createElement('button');
   statsButton.type = 'button';
   statsButton.className = 'stats-preset-icon-btn';
-  statsButton.title = 'View provider token stats';
+  statsButton.title = remote ? 'View remote agent token stats' : 'View provider token stats';
   statsButton.setAttribute('aria-label', statsButton.title);
   statsButton.innerHTML = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 19v-5m7 5V9m7 10V5"></path></svg>';
   const provider = activeQuotaBackend;
   statsButton.addEventListener('click', () => {
     closeSquidUsageDetails();
-    void _navigateToProviderStats(provider);
+    void _navigateToUsageStats(provider);
   });
   const header = document.createElement('div');
   header.className = 'squid-usage-header';
@@ -13037,6 +13094,10 @@ function renderSquidUsage(days) {
 }
 
 async function fetchQuotaForBackend(backend, explicitRefresh = false, turnId = null) {
+  if (backend?.startsWith('@')) {
+    if (backend === activeQuotaBackend) await updateActiveQuotaGauge(explicitRefresh);
+    return null;
+  }
   const provider = quotaStatusProviderKey(backend);
   let cfg = quotaConfigFor(provider);
   if (!cfg && !Object.keys(_providerMetadata).length) {
@@ -13353,7 +13414,9 @@ function initCodexQuota() {
       <span id="${cfg.labelId}"></span>
     </span>`;
   const credsPopup = document.getElementById(cfg.credsPopupId);
-  codexQuotaDisplay.addEventListener('click', () => credsPopup.classList.toggle('open'));
+  codexQuotaDisplay.addEventListener('click', () => {
+    if (!activeQuotaBackend?.startsWith('@')) credsPopup.classList.toggle('open');
+  });
   document.addEventListener('click', (e) => {
     if (!codexQuotaDisplay.contains(e.target) && !credsPopup.contains(e.target))
       credsPopup.classList.remove('open');
@@ -15356,6 +15419,7 @@ function quotaSnapshotForProvider(provider) {
 }
 
 function shouldShowQuotaStatusProvider(provider) {
+  if (provider.startsWith('@')) return false; // Peer snapshots belong to the selected chat only.
   const info = _providerMetadata[provider] || _backendMetadata[provider];
   const snapshot = quotaSnapshotForProvider(provider);
   const snapshotGaugeType = snapshot ? gaugeTypeFor(snapshot.backend) : 'none';
@@ -18571,6 +18635,7 @@ function setupPeerSettings() {
     if (updateAgents) {
       _agentsCache = null;
       await Promise.all([_acAgents(), loadAgents()]);
+      void updateActiveQuotaGauge(true);
     }
   }
   hostForm.elements.prefix.oninput = () => {
@@ -22268,9 +22333,17 @@ async function replyToMessage(bubbleEl, topic, agent, adhoc) {
   setPinnedItems([...pinned, { id: msgId, topic: msgTopic, agent: msgAgent, session_id: sid, content: text, selectedTrees: [_memoryRootTopic(msgTopic)] }]);
 }
 
-async function _navigateToProviderStats(provider) {
+async function _navigateToUsageStats(provider) {
   const state = _deepDiveStatsState();
-  state.dimensions.provider = { mode: 'selected', values: [provider] };
+  if (provider.startsWith('@')) {
+    const host = quotaState[provider].destination.split('/')[0];
+    state.time = { period: 'daily', days: 7 };
+    state.dimensions.host = { mode: 'selected', values: [host] };
+    state.dimensions.agent = { mode: 'selected', values: [provider.slice(1)] };
+    state.dimensions.status = { mode: 'all', values: [] };
+  } else {
+    state.dimensions.provider = { mode: 'selected', values: [provider] };
+  }
   _activeStatsPresetId = null;
   _applyStatsState(state);
 

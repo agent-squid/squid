@@ -828,3 +828,32 @@ test('remote patches show file summaries when the patch is unavailable', async (
   expect(render.body).toContain('notes.md');
   expect(render.context).not.toContain('new:443/agent');
 });
+
+test('remote composer gauge follows account mapping, remote color and token fallback', async ({ page }) => {
+  await mockApp(page);
+  let reading = { gauge: 'codex', used_percent: 23, color: '#123456', seven_day: { used_percent: 45 } };
+  await page.route('**/config/peers/quota/**', r => r.fulfill({ json: reading }));
+  await page.goto('/');
+  await page.evaluate(async () => {
+    _agentsCache = [{ name: 'desk', destination: 'desktop:443/worker' }];
+    stickyChip = { topic: 'squid', agent: 'desk' };
+    await updateActiveQuotaGauge(true);
+  });
+  await expect(page.locator('#codex-5h-pct')).toHaveText('23');
+  await expect(page.locator('#codex-7d-label')).toHaveText('45');
+  await expect(page.locator('#codex-pie-arc')).toHaveAttribute('stroke', '#123456');
+  await expect(page.locator('#codex-quota-display')).toHaveAttribute('title', /desktop:443/);
+  reading = { daily: [{ input_tokens: 10, output_tokens: 2 }] };
+  await page.evaluate(() => updateActiveQuotaGauge(true));
+  await expect(page.locator('#squid-usage-label')).toHaveText('12 · 7d');
+  await page.evaluate(() => document.querySelector('#squid-usage-details button').click());
+  expect(await page.evaluate(() => ({ ...statsFilters, period: statsPeriod }))).toMatchObject({
+    host: 'desktop:443', agents: ['desk'], days: 7, period: 'daily', adhoc: 'all', status: [], provider: [],
+  });
+  reading = { local: 'anthropic' };
+  expect(await page.evaluate(async () => {
+    _providerMetadata.anthropic.gauge = { type: 'claude' };
+    await updateActiveQuotaGauge(true);
+    return activeQuotaBackend;
+  })).toBe('anthropic');
+});

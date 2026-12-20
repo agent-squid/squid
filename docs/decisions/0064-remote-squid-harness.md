@@ -88,12 +88,17 @@ leaves provider permissions unchanged.
 
 Compare Codex subject and workspace or dedicated Claude login and
 organization using HMAC-SHA256 keyed by the pairing credential. A local
-match is for reporting only. Never forward provider secrets. A host
+match controls reporting and gauge display only. Never forward provider secrets. A host
 without a stable identity may be manually mapped to a compatible local
 meter. Recheck the execution profile for each new request and persist the
 chosen reporting provider, original provider and destination. Preserve
-historic attribution when the discovery cache changes. Remote-only
-readings are snapshots taken at discovery. Follow [ADR-0023](0023-quota-deltas-are-observational.md)
+historic attribution when the discovery cache changes. Settings shows snapshots
+from saved discovery. The chat gauge reuses the matched local provider or
+requests a fresh discovery snapshot for a separate Claude or Codex provider.
+Validate the host epoch, agent identity, provider and gauge before displaying
+remote percentages, reset times and color. Fall back to seven days of
+recorded token usage scoped to the agent and host. Display readings do not
+change turn attribution. Follow [ADR-0023](0023-quota-deltas-are-observational.md)
 for overlapping usage. Do not attach a local quota delta to a remote turn.
 
 ### Native subscription matching

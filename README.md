@@ -616,3 +616,15 @@ provider, reporting provider and model across reconnects and mapping changes.
 Squid rejects a second local turn claiming the same remote execution.
 
 Peers without provider profiles remain separate.
+
+**Chat gauge for remote agents**
+
+- An automatic account match or **Share with** selection uses the local
+  provider’s gauge and color.
+- For a separate Claude or Codex account, Squid asks the remote host for
+  quota usage. Hover over the gauge to see the host. Older hosts may
+  return only a percentage. Update the remote host to also share its
+  provider color, reset times, and weekly usage when available.
+- If the separate provider has no supported meter or the host is offline,
+  the chart shows seven days of token usage recorded by this Squid for
+  the selected agent on that host.

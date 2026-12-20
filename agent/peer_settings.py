@@ -492,10 +492,60 @@ def remove(prefix: str):
     return {"ok": True}
 
 
-async def discover(host, token):
+def meter_window(data):
+    if not isinstance(data, dict):
+        return None
+    used = data.get("used_percent")
+    if type(used) not in (int, float) or not 0 <= used <= 100:
+        return None
+    window = {"used_percent": used}
+    reset = data.get("reset_at")
+    if (type(reset) in (int, float) and 0 < reset < 10**11
+            or isinstance(reset, str) and re.fullmatch(r"[0-9T:.+Z-]{10,40}", reset)):
+        window["reset_at"] = reset
+    return window
+
+
+@router.get("/quota/{alias}")
+async def remote_quota(alias: str, tz_offset_minutes: int = 0):
+    from . import remote_squid, server
+    endpoint = remote_squid.aliases().get(alias, {}).get("destination")
+    if not endpoint:
+        return JSONResponse({"error": "Unknown remote agent"}, status_code=404)
+    host, agent = endpoint.split("/", 1)
+    record = outgoing(host)
+    profile = (record or {}).get("profiles", {}).get(agent, {})
+    if profile:
+        token = record["token"]
+        local = await asyncio.to_thread(match_profile, profile, token, record["mappings"].get(agent),
+                                        fingerprints=_display_cache(token))
+        if local:
+            return {"local": local}
+        provider = record["providers"].get(agent)
+        if provider and profile.get("gauge") in ("claude", "codex"):
+            try:
+                epoch, agents, profiles = await discover(host, token, meter_provider=provider)
+                live = profiles.get(agent, {})
+                window = meter_window(live.get("meter") or {"used_percent": live.get("used")})
+                if (window and epoch == record["epoch"] and agents.get(agent) == provider
+                        and live.get("gauge") == profile["gauge"]
+                        and live.get("agent_uid") == profile.get("agent_uid")
+                        and outgoing(host) == record):
+                    color = live.get("color")
+                    return dict(window, gauge=live["gauge"], seven_day=meter_window(live.get("weekly")),
+                                color=color if isinstance(color, str) and re.fullmatch(r"#[0-9a-fA-F]{6}", color) else None)
+            except (WebSocketException, OSError, TimeoutError, ValueError, TypeError, KeyError):
+                pass
+    return await server._daily_usage(tz_offset_minutes, agent=alias, host=host)
+
+
+async def discover(host, token, *, meter_provider=None):
     from .remote_squid import DirectConnection
     async with DirectConnection(f"wss://{host}/ws/peer/v1", open_timeout=6, close_timeout=2) as ws:
-        await ws.send(json.dumps({"token": token, "discover": True, "meters": True}))
+        request = {"token": token, "discover": True, "meters": True}
+        if meter_provider:
+            request["meter_provider"] = meter_provider
+        await ws.send(json.dumps(request))
         hello = json.loads(await asyncio.wait_for(ws.recv(), 18))
         agents = hello["agents"]
         if (hello["v"] != 1 or not re.fullmatch("[a-f0-9]{64}", hello["epoch"])
@@ -513,6 +563,10 @@ async def discover(host, token):
             raise ValueError
         profiles = {k: {field: v.get(field) for field in ("account", "gauge", "used", "subscription_harness", "agent_uid", "revision")
                         if field in v} for k, v in profiles.items()}
+        if meter_provider:
+            for key, profile in profiles.items():
+                for field in ("meter", "weekly", "color"):
+                    profile[field] = hello["profiles"][key].get(field)
         ids = [v["agent_uid"] for v in profiles.values() if "agent_uid" in v]
         if len(ids) != len(set(ids)):
             raise ValueError

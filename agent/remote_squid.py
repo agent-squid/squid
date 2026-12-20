@@ -157,6 +157,9 @@ async def _profile(provider, token, *, meter=False):
             used = data.get("used_percent")
             if not data.get("stale") and isinstance(used, (int, float)) and 0 <= used <= 100:
                 profile["used"] = used
+                profile["meter"] = peer_settings.meter_window(data)
+                profile["weekly"] = peer_settings.meter_window(data.get("seven_day"))
+                profile["color"] = getattr(provider, "color", None)
         except (TimeoutError, asyncio.TimeoutError, OSError, ValueError):
             pass
     return profile
@@ -360,7 +363,8 @@ async def serve(ws):
                     agents[item["name"]] = provider.id
                 except ValueError:
                     agents[item["name"]] = None
-            profiles = await asyncio.gather(*(_profile(p, token, meter=auth.get("meters") is True)
+            profiles = await asyncio.gather(*(_profile(p, token, meter=auth.get("meters") is True
+                                                       and auth.get("meter_provider", p.id) == p.id)
                                                for p in providers.values()))
             by_id = dict(zip(providers, profiles))
             discovered = {k: dict(by_id[v]) for k, v in agents.items() if v in by_id}

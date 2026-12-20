@@ -1529,3 +1529,54 @@ async def test_cancel_peer_login_before_connect(monkeypatch):
     assert await auth.cancel_session(session.id)
     assert session.state == "exited" and session.returncode == -1
     assert auth.get_session(session.id) is None
+
+
+@pytest.mark.asyncio
+async def test_remote_quota_uses_mapping_or_allowlisted_live_meter(monkeypatch):
+    from agent import peer_settings as peers, remote_squid, server
+    record = dict(token="pair", epoch="epoch", mappings={}, providers={"worker": "paid"},
+                  profiles={"worker": {"gauge": "codex", "agent_uid": "uid"}})
+    monkeypatch.setattr(remote_squid, "aliases", lambda: {"desk": {"destination": "desk:443/worker"}})
+    monkeypatch.setattr(peers, "outgoing", lambda host: record)
+    monkeypatch.setattr(peers, "match_profile", lambda *args, **kwargs: "local")
+    assert await peers.remote_quota("desk") == {"local": "local"}
+    monkeypatch.setattr(peers, "match_profile", lambda *args, **kwargs: None)
+    live = dict(record["profiles"]["worker"], color="#abc123", used=0,
+                meter={"used_percent": 0, "reset_at": 1780000000, "private": "secret"},
+                weekly={"used_percent": 42, "private": "secret"})
+
+    async def discover(host, token, meter_provider):
+        assert meter_provider == "paid"
+        return "epoch", record["providers"], {"worker": live}
+
+    monkeypatch.setattr(peers, "discover", discover)
+    assert await peers.remote_quota("desk") == dict(gauge="codex", used_percent=0, color="#abc123",
+                                                    reset_at=1780000000, seven_day={"used_percent": 42})
+    live.pop("meter")
+    assert (await peers.remote_quota("desk"))["used_percent"] == 0
+    live["agent_uid"] = "changed"
+    monkeypatch.setattr(server, "get_aggregated_stats", lambda **kw: [] if kw["agent"] == "desk"
+                        and kw["host"] == "desk:443" else pytest.fail())
+    assert len(json.loads((await peers.remote_quota("desk")).body)["daily"]) == 7
+
+
+@pytest.mark.asyncio
+async def test_peer_meter_exports_only_usage_windows_and_color(monkeypatch):
+    from types import SimpleNamespace
+    from agent import peer_settings, remote_squid, server
+
+    provider = SimpleNamespace(id="personal", color="#123456", gauge=SimpleNamespace(type="claude"),
+                               subscription_harness="claudecode")
+    monkeypatch.setattr(peer_settings, "fingerprint", lambda *_: None)
+
+    async def quota(_):
+        return server.JSONResponse({"used_percent": 12, "reset_at": "2026-12-21T00:00:00Z",
+                                    "seven_day": {"used_percent": 35, "private": "secret"},
+                                    "title": "secret"})
+
+    monkeypatch.setattr(server, "quota_provider", quota)
+    profile = await remote_squid._profile(provider, "pair", meter=True)
+    assert profile["meter"] == {"used_percent": 12, "reset_at": "2026-12-21T00:00:00Z"}
+    assert profile["weekly"] == {"used_percent": 35}
+    assert profile["color"] == provider.color
+    assert "secret" not in json.dumps(profile)

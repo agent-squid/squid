@@ -5021,6 +5021,28 @@ async def _shared_quota_snapshot(key: str, fetch: Callable[[], Any], *,
         return JSONResponse(entry["error"], status_code=502)
 
 
+async def _daily_usage(tz_offset_minutes, **filters):
+    offset = max(-840, min(840, tz_offset_minutes))
+    now = datetime.now(timezone.utc)
+    today = (now - timedelta(minutes=offset)).date()
+    rows = await asyncio.to_thread(
+        get_aggregated_stats, days=7, tz_offset_minutes=offset, **filters,
+        anchor=now.isoformat(),
+        chart_series=[{"metric": "tokens_in", "agg": "sum"}],
+    )
+    by_date = {row["period"]: row for row in rows}
+    daily = []
+    for age in range(6, -1, -1):
+        date = (today - timedelta(days=age)).isoformat()
+        row = by_date.get(date, {})
+        daily.append({
+            "date": date,
+            "input_tokens": row.get("chart_tokens_in_sum") or 0,
+            "output_tokens": row.get("output_tokens") or 0,
+        })
+    return JSONResponse({"status": "ok", "daily": daily})
+
+
 async def _quota_snapshot_for_provider(
     provider: Provider, ref: str, *, fresh: bool = False, tz_offset_minutes: int = 0,
 ) -> JSONResponse:
@@ -5028,25 +5050,7 @@ async def _quota_snapshot_for_provider(
     attribute (ADR-0028) — this never needs to know which harness is using it."""
     gauge = provider.gauge
     if gauge.type == "squid":
-        offset = max(-840, min(840, tz_offset_minutes))
-        now = datetime.now(timezone.utc)
-        today = (now - timedelta(minutes=offset)).date()
-        rows = await asyncio.to_thread(
-            get_aggregated_stats, days=7, tz_offset_minutes=offset, provider=provider.id,
-            anchor=now.isoformat(),
-            chart_series=[{"metric": "tokens_in", "agg": "sum"}],
-        )
-        by_date = {row["period"]: row for row in rows}
-        daily = []
-        for age in range(6, -1, -1):
-            date = (today - timedelta(days=age)).isoformat()
-            row = by_date.get(date, {})
-            daily.append({
-                "date": date,
-                "input_tokens": row.get("chart_tokens_in_sum") or 0,
-                "output_tokens": row.get("output_tokens") or 0,
-            })
-        return JSONResponse({"status": "ok", "daily": daily})
+        return await _daily_usage(tz_offset_minutes, provider=provider.id)
     dedicated_gauge = _uses_dedicated_gauge(provider)
     if gauge.type == "none" or (provider.dedicated_login and not dedicated_gauge):
         return JSONResponse({"status": "none"})
