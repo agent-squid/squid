@@ -55,6 +55,7 @@ def _load_frontmatter(content: str, *, strict: bool = False) -> dict:
 
 _CODE_ROOTS_HINT_LINES = [
     "  # Repository paths for code context; relative paths use Squid's working directory.",
+    "  # Keep repositories on a local SSD for faster turn startup.",
     "  # code_roots:",
     "  #   - ~/Work/my-repo",
 ]
@@ -67,9 +68,8 @@ _PROVIDER_HINTS = {
 _PLACEHOLDER_MEMORY = (
     "---\n"
     "squid:\n"
-    "  # Repository paths for code context; relative paths use Squid's working directory.\n"
-    "  # code_roots:\n"
-    "  #   - ~/Work/my-repo\n"
+    + "\n".join(_CODE_ROOTS_HINT_LINES)
+    + "\n"
     "  # code_roots_skipped: true  # set if this topic has no local codebase\n"
     + "\n".join(_PROVIDER_HINTS.values())
     + "\n---\n"

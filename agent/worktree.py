@@ -1,7 +1,7 @@
 """
 worktree.py — per-turn code-root isolation for (topic, agent) sessions.
 
-Turn directories live at ~/.squid/worktrees/<repo_hash>/sqd-<session_key>/ so
+By default, turn directories live at ~/.squid/worktrees/<repo_hash>/sqd-<session_key>/ so
 they never appear in the user's project directory. Despite the module name,
 a turn directory is a plain directory with no .git of its own — not a real
 `git worktree` — so there is nothing in it for an agent to `git branch`/
@@ -20,6 +20,7 @@ import logging
 import os
 import re
 import shutil
+import sqlite3
 import subprocess
 import tempfile
 import threading
@@ -32,7 +33,7 @@ from .admission_reads import local_git_read
 
 log = logging.getLogger(__name__)
 
-_WORKTREES_HOME = Path.home() / ".squid" / "worktrees"
+_WORKTREES_HOME = config.WORKTREE_DIRECTORY
 
 # Minimum time since a worktree was last touched before cleanup_worktrees()
 # will remove it. A turn's own CLI process is tracked and excluded via
@@ -409,8 +410,27 @@ def base_ref_name(topic: str, agent: str) -> str:
 
 
 def worktree_path(repo_root: Path, topic: str, agent: str) -> Path:
+    from .stats_db import get_worktrees
+
     repo_hash = hashlib.md5(str(repo_root).encode()).hexdigest()[:8]
-    return _WORKTREES_HOME / repo_hash / branch_name(topic, agent)
+    suffix = Path(repo_hash) / branch_name(topic, agent)
+    wt = _WORKTREES_HOME / suffix
+    # Pending syncs, conflict recovery and cleanup must survive a directory change.
+    try:
+        records = get_worktrees(topic, agent)
+    except sqlite3.OperationalError as exc:
+        if "no such table: worktrees" not in str(exc):
+            raise
+        records = []
+    for record in records:
+        if record["repo_root"] == str(repo_root):
+            saved = Path(record["worktree_path"])
+            if saved.is_absolute() and saved.parts[-2:] == suffix.parts:
+                wt = saved
+            break
+    if wt.resolve().is_relative_to(repo_root.resolve()):
+        raise ValueError("worktree.directory must be outside the code repository")
+    return wt
 
 
 def ensure_worktree(repo_root: Path, topic: str, agent: str) -> Path:
@@ -497,6 +517,8 @@ def sync_after_turn(
     task = check_destination(repo_root, topic, agent)
     wt = worktree_path(repo_root, topic, agent)
     if not task and not wt.exists():
+        if wt.parent.parent != _WORKTREES_HOME:
+            raise FileNotFoundError(f"Previous worktree storage is unavailable: {wt}")
         return []
 
     with _lock_for(repo_root):

@@ -25,6 +25,9 @@ updates:
 worktree:
   # Per-turn code-root isolation. Set enabled: false to write directly to code roots.
   enabled: true
+  # Keep this directory and your repositories on local SSD storage.
+  # Choose a dedicated directory outside all repositories. Restart after changing.
+  directory: ~/.squid/worktrees
   # Symlink allowlisted Git-ignored dependency/cache directories such as
   # .venv/node_modules into turn worktrees so local tools do not need
   # reinstalling there.

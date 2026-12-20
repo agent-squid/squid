@@ -1930,6 +1930,7 @@ Use $HOME/.config:$PATH. Prices $5 and $10.` + '\n\n`$x$`\n\n```tex\n$$z$$\n```'
     const href = await page.locator(`${RESPONSE} a`).getAttribute('href');
     expect(href).toBe('#');
     expect(href).not.toContain('/localfile?path=');
+    expect(await page.evaluate(() => _isSquidWorktreePath('/mnt/ssd/ef27c425/sqd-squid-2066-921e61/app.py'))).toBe(true);
   });
 
   test('external links leave the loaded transcript open at the reading position', async ({ page }) => {

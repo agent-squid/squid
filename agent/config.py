@@ -87,6 +87,16 @@ def shore_identity_dir(config: dict) -> Path:
     return path
 
 
+def worktree_directory(config: dict) -> Path:
+    value = _config_section(config, "worktree").get("directory", "~/.squid/worktrees")
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError("worktree.directory must be a non-empty path")
+    path = Path(value).expanduser()
+    if not path.is_absolute() or path.resolve() == Path("/"):
+        raise ValueError("worktree.directory must be an absolute directory below the filesystem root")
+    return path
+
+
 def config_text() -> str:
     return _USER_CONFIG.read_text(encoding="utf-8")
 
@@ -223,6 +233,7 @@ PASTED_IMAGE_DIR = f"/tmp/{_CURRENT_USER}/squid-clipboard"
 # Per-turn Git worktree isolation (see ADR-0025). Set `worktree.enabled: false`
 # in squid.yaml to write directly to code roots.
 _worktree_cfg = _cfg.get("worktree", {})
+WORKTREE_DIRECTORY = worktree_directory(_cfg)
 WORKTREE_ISOLATION_ENABLED: bool = bool(_worktree_cfg.get("enabled", True))
 WORKTREE_TRACK_DIRTY_CHANGES: bool = bool(_worktree_cfg.get("track_dirty_changes", True))
 

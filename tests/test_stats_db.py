@@ -2532,6 +2532,13 @@ def test_get_message_previews_fetches_lightweight_batch(tmp_path, monkeypatch):
     assert "sqd-squid-1234-deadbe" not in previews[1]["preview"]
 
 
+def test_historical_worktree_path_after_storage_change():
+    path = "/mnt/old/abcd1234/sqd-squid-2066-921e61/app.py"
+    assert stats_db.is_squid_worktree_path(path)
+    assert stats_db._sanitize_pinned_assistant_content(path) == "[temporary Squid worktree]"
+    assert not stats_db.is_squid_worktree_path("/mnt/old/project/app.py")
+
+
 def test_get_messages_by_ids_sanitizes_transient_worktree_paths(tmp_path, monkeypatch):
     monkeypatch.setattr(stats_db, "_DB_PATH", tmp_path / "squid.db")
     stats_db.init_db()

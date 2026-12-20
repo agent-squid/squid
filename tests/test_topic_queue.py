@@ -163,6 +163,35 @@ def test_worker_marks_item_processing_before_runner_starts():
     assert persisted.args == (101, 2, "processing", '{"topic": "work"}')
 
 
+def test_worker_blocks_invalid_worktree_storage(tmp_path, monkeypatch):
+    stats_db.init_db()
+    repos = [tmp_path / "one", tmp_path / "two"]
+    for repo in repos:
+        repo.mkdir()
+        init_repo(repo)
+    monkeypatch.setattr(worktree_mod.config, "WORKTREE_ISOLATION_ENABLED", True)
+
+    async def run():
+        worker = TopicWorker("invalid_storage")
+        item = QueueItem(seq=0, topic=worker.topic, agent="codex", prompt="edit",
+                         context_history=[], backend="codex", cwd=str(repos[0]),
+                         code_roots=list(map(str, repos)), msg_id=903)
+        with patch("agent.runners.run_codex") as runner, patch("agent.stats_db.update_assistant_message"):
+            await worker._process(item)
+            runner.assert_not_called()
+        assert "Worktree setup failed" in item.out_q.get_nowait()["_error"]
+        assert item.out_q.get_nowait() is None
+
+    nested = repos[1] / "turns"
+    monkeypatch.setattr(worktree_mod, "_WORKTREES_HOME", nested)
+    asyncio.run(run())
+    assert not nested.exists()
+    invalid = tmp_path / "file"
+    invalid.touch()
+    monkeypatch.setattr(worktree_mod, "_WORKTREES_HOME", invalid)
+    asyncio.run(run())
+
+
 def test_worker_defers_worktree_setup_until_queued_item_runs(tmp_path, monkeypatch):
     stats_db.init_db()
     repo = tmp_path / "repo"

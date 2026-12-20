@@ -70,6 +70,28 @@ def test_branch_name_has_sqd_prefix():
     assert branch_name("t", "a").startswith("sqd-")
 
 
+def test_custom_worktree_directory(tmp_path, monkeypatch):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    directory = worktree_mod.config.worktree_directory
+    assert directory({}) == tmp_path / ".squid/worktrees"
+    root = directory({"worktree": {"directory": "~/ssd/turns"}})
+    monkeypatch.setattr(worktree_mod, "_WORKTREES_HOME", root)
+    repo = init_repo(tmp_path / "repo")
+    wt = ensure_worktree(repo, "t", "42")
+    assert wt.parent.parent == tmp_path / "ssd/turns"
+    assert (wt / "file.txt").read_text() == "base\n"
+    remove_worktree(repo, "t", "42")
+    assert not wt.exists()
+    with pytest.raises(ValueError, match="outside"):
+        worktree_path(tmp_path, "t", "42")
+
+
+@pytest.mark.parametrize("value", ["", None, "relative", "/", "/.."])
+def test_invalid_worktree_directory(value):
+    with pytest.raises(ValueError, match="worktree.directory"):
+        worktree_mod.config.worktree_directory({"worktree": {"directory": value}})
+
+
 def test_worktree_path_outside_repo(tmp_path):
     repo = init_repo(tmp_path / "repo")
     wt = worktree_path(repo, "t", "42")
@@ -638,6 +660,25 @@ def test_cleanup_worktrees_removes_once_grace_period_elapses(tmp_path, monkeypat
     assert conflicts == {}
     assert not wt.exists()
     assert stats_db.get_worktrees("sweeptopic", "802") == []
+
+
+def test_cleanup_syncs_registered_path_after_directory_change(tmp_path, monkeypatch):
+    monkeypatch.setattr("agent.runners.get_active_msg_ids", lambda: set())
+    monkeypatch.setattr(worktree_mod, "_CLEANUP_GRACE_SECONDS", 0)
+    stats_db.init_db()
+    repo = init_repo(tmp_path / "repo")
+    wt = ensure_worktree(repo, "move", "555")
+    stats_db.save_worktree("move", "555", str(repo), str(wt), branch_name("move", "555"))
+    (wt / "file.txt").write_text("pending change")
+    monkeypatch.setattr(worktree_mod, "_WORKTREES_HOME", tmp_path / "ssd")
+    assert worktree_path(repo, "move", "556").is_relative_to(tmp_path / "ssd")
+    offline = wt.rename(tmp_path / "offline")
+    with pytest.raises(FileNotFoundError, match="Previous worktree storage"):
+        sync_after_turn(repo, "move", "555")
+    offline.rename(wt)
+    assert asyncio.run(cleanup_worktrees("move")) == {}
+    assert (repo / "file.txt").read_text() == "pending change"
+    assert not wt.exists()
 
 
 def test_cleanup_worktrees_removes_synced_without_resyncing(tmp_path, monkeypatch):

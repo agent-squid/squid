@@ -8881,7 +8881,7 @@ function _gitDiffDisplayPaths(files) {
 }
 
 function _isSquidWorktreePath(path) {
-  return /(^|\/)\.squid\/worktrees\//.test(path || '');
+  return /(^|\/)(?:\.squid\/worktrees\/|[a-f0-9]{8}\/sqd-[\w-]*-[a-f0-9]{6}(?:-integration)?(?:\/|$))/.test(path || '');
 }
 
 function _gitDiffSourceRepo(tool) {

@@ -133,6 +133,7 @@ async def _setup_worktrees(
         branch_name,
         base_commit_for,
         integration_worktree_path,
+        _WORKTREES_HOME,
     )
 
     worktree_map: dict[Path, Path] = {}
@@ -149,6 +150,11 @@ async def _setup_worktrees(
             log.exception("worktree setup failed for root=%s topic=%s agent=%s", root, topic, agent)
             return code_roots, cwd, False
 
+    # Validate all destinations before writing into a sibling code root.
+    home = _WORKTREES_HOME.resolve()
+    if any(home.is_relative_to(repo) for repo in repo_roots):
+        raise RuntimeError("worktree.directory must be outside all code repositories")
+
     for repo_root in repo_roots:
         try:
             wt_path = await asyncio.to_thread(ensure_worktree, repo_root, topic, agent)
@@ -160,9 +166,9 @@ async def _setup_worktrees(
                 str(integration_worktree_path(repo_root, topic, agent)),
                 "active",
             )
-        except Exception:
+        except Exception as exc:
             log.exception("worktree setup failed for repo=%s topic=%s agent=%s", repo_root, topic, agent)
-            return code_roots, cwd, False
+            raise RuntimeError(f"Could not create isolated worktree for {repo_root}: {exc}") from exc
 
     if not worktree_map or len(worktree_map) != len(repo_roots):
         return code_roots, cwd, False
@@ -689,9 +695,16 @@ class TopicWorker:
                     return
 
             setup_started_at = time.perf_counter()
-            tracking_roots, proc_cwd, item.worktree_isolated = await _setup_worktrees(
-                item.code_roots, item.cwd, item.topic, str(item.msg_id)
-            )
+            try:
+                tracking_roots, proc_cwd, item.worktree_isolated = await _setup_worktrees(
+                    item.code_roots, item.cwd, item.topic, str(item.msg_id)
+                )
+            except (RuntimeError, OSError) as exc:
+                error = f"Worktree setup failed: {exc}"
+                update_assistant_message(item.msg_id, error, None, "error", only_if_pending=True)
+                await item.out_q.put({"_error": error})
+                await item.out_q.put(None)
+                return
             item.worktree_setup_elapsed_ms = (time.perf_counter() - setup_started_at) * 1000
             display_cwd = item.source_cwd or (item.cwd or SQUID_HOME)
         if task:

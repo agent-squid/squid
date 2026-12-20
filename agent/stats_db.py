@@ -11,7 +11,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Callable, Optional
 
-from .config import SQUID_HOME
+from .config import SQUID_HOME, WORKTREE_DIRECTORY
 from .harnesses import SUPPORTED_HARNESSES, default_provider_for, is_installed
 from .resolve import agent_ref_for_storage, split_agent_ref
 
@@ -49,7 +49,22 @@ _REVIEW_AGENT_HARNESS: dict[str, str] = {
 # Store database in ~/.squid/ so it persists across installs/updates.
 # Override with SQUID_DB_PATH env var (e.g. for containers).
 _DB_PATH = Path(os.environ.get("SQUID_DB_PATH", Path.home() / ".squid" / "squid.db"))
-_SQUID_WORKTREE_PATH_RE = re.compile(r"(?:~|/[^`'\"<>\s]*)/\.squid/worktrees/[^`'\"<>\s),]+")
+# Recognize historical turn directories even after worktree.directory changes.
+_TURN_DIRECTORY = r"[a-f0-9]{8}/sqd-[\w-]*-[a-f0-9]{6}(?:-integration)?"
+_SQUID_WORKTREE_PATH_RE = re.compile(
+    rf"(?:{re.escape(str(WORKTREE_DIRECTORY))}/{_TURN_DIRECTORY}"
+    rf"|(?:~|/[^`'\"<>\s]*)/(?:\.squid/worktrees/[^`'\"<>\s),]+|{_TURN_DIRECTORY}))"
+    r"(?:/[^`'\"<>\s),]*)?"
+)
+
+
+def is_squid_worktree_path(value: object) -> bool:
+    return isinstance(value, str) and bool(
+        re.search(r"(^|/)\.squid/worktrees/", value)
+        or re.search(rf"/{_TURN_DIRECTORY}(?:/|$)", value)
+    )
+
+
 _CHANGED_FILES_BLOCK_RE = re.compile(r"\n*Changed files from this response:\n<changed_files>.*?</changed_files>", re.DOTALL)
 _realtime_commit_listener: Optional[Callable[[int], None]] = None
 try:

@@ -70,7 +70,7 @@ from . import topic_provider_policy as provider_policy
 from .resolve import agent_ref_for_storage, remove_pi_models_store, resolve_agent, split_agent_ref
 from .runners import list_active_procs, kill_all_procs, kill_procs_by_topic, kill_proc_by_msg_id, get_active_agent_for_topic, set_process_change_listener
 from .history import list_history, list_history_by_ids, list_history_around
-from .stats_db import get_usage_stats
+from .stats_db import get_usage_stats, is_squid_worktree_path
 from .topic_queue import TopicDispatcher
 from .context_sync import sync_now, maybe_sync
 from .topics import normalize_topic_slug
@@ -2654,14 +2654,10 @@ async def _run_history_query(frame: dict, outbound, principal: str, last_acked_c
         worker.cancel()
 
 
-def _is_squid_worktree_path(value: object) -> bool:
-    return isinstance(value, str) and bool(re.search(r"(^|/)\.squid/worktrees/", value))
-
-
 def _tool_source_repo(tool: dict) -> str:
     for key in ("source", "repo", "cwd"):
         value = tool.get(key)
-        if isinstance(value, str) and value and not _is_squid_worktree_path(value):
+        if isinstance(value, str) and value and not is_squid_worktree_path(value):
             return value
     return ""
 

@@ -354,6 +354,26 @@ It may be overkill if:
 - You want a hosted team chat product.
 - You want Squid to be the coding agent itself.
 
+## Turn worktree storage
+
+For faster turn startup, keep both your code repositories and Squid’s temporary
+worktrees on local SSD storage. Large repositories on HDDs or network mounts
+can be slow to read. If you can move only one, prioritize the code repository
+for read-heavy stalls. Squid reads Git objects and local changes there before
+writing the turn files. On cloud VMs, check disk latency and IOPS limits even
+on SSD-backed volumes.
+
+To move temporary worktrees from `~/.squid/worktrees`, set `directory` under
+`worktree` in `~/.squid/squid.yaml` and restart Squid after active turns finish.
+
+```yaml
+worktree:
+  directory: /mnt/ssd/squid-worktrees
+```
+
+Use a dedicated, writable directory outside all repositories. Absolute paths
+and paths starting with `~/` are supported. Existing worktrees stay in place.
+
 ## Diagnosing Linux VM freezes
 
 While the server runs on Linux, a separate thread logs `vm_io` every five
