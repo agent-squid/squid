@@ -36,8 +36,8 @@ grants access to a session.
   their declared prompts. Generated launch wrappers stay on the desktop.
   Receiving a mirrored turn cannot start local work. Either host can stop
   a running shared turn. A completed turn wins a late stop.
-- The composer shows the execution host, opposite topic and recent feed
-  activity. An issuing host can identify a revoked key. A disconnected
+- Opening a message’s context popup checks recent feed activity and shows
+  the opposite topic. The composer does not poll for status. An issuing host can identify a revoked key. A disconnected
   client may only know that the feed is offline.
 
 ## Boundaries and checks
@@ -51,5 +51,5 @@ answer may quote material from the execution environment. Use trusted peers.
 Run `tests/test_peer_conversations.py` for enrollment, identity, replay and
 revocation checks and `tests/test_remote_squid.py::test_peer_recovery` for
 two-host TLS recovery, permission checks, cancellation and usage. The
-shared composer test in `tests/e2e/agents-mobile.spec.js` exercises both
-ends, offline status and private-route clearing.
+shared status test in `tests/e2e/agents-mobile.spec.js` exercises both
+ends, offline status and exclusion of ad hoc messages.

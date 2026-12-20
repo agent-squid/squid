@@ -341,8 +341,24 @@ def _public_agent_config(agent_config: dict) -> dict:
     return item
 
 
-def _public_agent_map() -> dict:
-    return {**remote_squid.aliases(), **{a["name"]: _public_agent_config(a) for a in list_agents() if a.get("name")}}
+def _public_agent_map(*, inventory=False) -> dict:
+    agents = remote_squid.aliases()
+    if inventory:
+        for host in peer_settings.hosts():
+            for agent, alias in host["aliases"].items():
+                agents[alias["name"]] = dict(**alias, harness="squid", backend="squid",
+                                             destination=f"{host['host']}/{agent}",
+                                             remoteAgent=agent, remoteHost=host["prefix"])
+    records = {}
+    for alias in agents.values():
+        host, agent = alias["destination"].split("/", 1)
+        if host not in records:
+            records[host] = peer_settings.outgoing(host)
+        alias["provider_color"] = peer_settings.alias_provider_color(records[host], agent)
+        profile = (records[host] or {}).get("profiles", {}).get(agent, {})
+        alias["login_harness"] = profile.get("subscription_harness")
+    agents.update({a["name"]: _public_agent_config(a) for a in list_agents() if a.get("name")})
+    return agents
 
 
 _check_deps()
@@ -616,11 +632,83 @@ async def require_instance_access(request: Request, call_next):
     return response
 
 
+_DEFAULT_APP_NAME = "AgentSquid"
+_APP_NAME_LIMIT = 10
+
+
+def _app_name():
+    if "app_name" in _cfg:
+        value = _cfg["app_name"]
+        return (value.strip()[:_APP_NAME_LIMIT] or _DEFAULT_APP_NAME) if isinstance(value, str) else _DEFAULT_APP_NAME
+    # Keep names saved before the YAML setting was introduced.
+    try:
+        return (_USER_CONFIG.parent / "app-name").read_text(encoding="utf-8").strip()[:_APP_NAME_LIMIT] or _DEFAULT_APP_NAME
+    except (OSError, UnicodeError):
+        return _DEFAULT_APP_NAME
+
+
+def _rename_in_yaml(content: str, name: str) -> str:
+    # Edit only the scalar, preserving comments, ordering and quoting elsewhere.
+    root = yaml.compose(content, Loader=yaml.SafeLoader)
+    if not isinstance(root, yaml.MappingNode):
+        raise ValueError("Configuration must be a YAML mapping")
+    encoded = json.dumps(name, ensure_ascii=False)
+    values = [v for k, v in root.value if k.value == "app_name"]
+    if len(values) > 1:
+        raise ValueError("Duplicate app_name in YAML")
+    if values:
+        node = values[0]
+        updated = content[:node.start_mark.index] + encoded + content[node.end_mark.index:]
+    elif root.flow_style:
+        i = root.start_mark.index + 1
+        updated = content[:i] + "app_name: " + encoded + (", " if root.value else "") + content[i:]
+    else:
+        i = root.end_mark.index
+        prefix = content[:i]
+        if not prefix.endswith("\n"):
+            prefix += "\n"
+        updated = prefix + " " * root.start_mark.column + "app_name: " + encoded + "\n" + content[i:]
+    expected = yaml.safe_load(content)
+    expected["app_name"] = name
+    if yaml.safe_load(updated) != expected:
+        raise ValueError("Edit app_name directly in YAML")
+    return updated
+
+
+class AppNameRequest(BaseModel):
+    name: str = Field(max_length=_APP_NAME_LIMIT)
+
+
+@app.put("/config/app-name")
+def set_app_name(req: AppNameRequest, request: Request):
+    if not _same_origin(request):
+        return JSONResponse({"error": "Origin not allowed"}, status_code=403)
+    name = req.name.strip() or _DEFAULT_APP_NAME
+    if not name.isprintable():
+        return JSONResponse({"error": "Use a single line of text"}, status_code=400)
+    try:
+        content = config_text()
+        write_config_text(_rename_in_yaml(content, name), config_revision(content))
+    except RuntimeError as exc:
+        return JSONResponse({"error": str(exc)}, status_code=409)
+    except (OSError, ValueError, yaml.YAMLError):
+        return JSONResponse({"error": "Could not update app_name in squid.yaml"}, status_code=400)
+    _cfg["app_name"] = name
+    return {"app_name": name}
+
+
+@app.api_route("/manifest.webmanifest", methods=["GET", "HEAD"])
+def app_manifest():
+    manifest = json.loads((UI_DIR / "manifest.webmanifest").read_text(encoding="utf-8"))
+    manifest["name"] = manifest["short_name"] = _app_name()
+    return JSONResponse(manifest, media_type="application/manifest+json", headers={"Cache-Control": "no-store"})
+
+
 @app.get("/config/features")
 async def get_features(request: Request):
     if not _same_origin(request):
         return JSONResponse({"error": "cross-origin configuration reads are not allowed"}, status_code=403)
-    return JSONResponse({"shore": shore_enabled()}, headers={"Cache-Control": "no-store"})
+    return JSONResponse({"shore": shore_enabled(), "app_name": _app_name()}, headers={"Cache-Control": "no-store"})
 
 
 app.add_middleware(CORSMiddleware, allow_origins=["*"], allow_methods=["*"], allow_headers=["*"])
@@ -790,10 +878,12 @@ def _codex_bearer_header(token: str) -> Optional[str]:
 
 
 class CmdRequest(BaseModel):
-    command: Literal["stop", "stopall", "deq", "list", "restart", "shutdown", "clear", "stop_msg", "journal"]
+    command: Literal["stop", "stopall", "deq", "list", "restart", "shutdown", "clear", "stop_msg", "edit_queued", "journal"]
     topic: str = "default"
     agent: Optional[str] = None
     adhoc: Optional[bool] = None
+    prompt: Optional[str] = None
+    original_prompt: Optional[str] = None
     pos: Optional[int] = None
     msg_id: Optional[int] = None
     upgrade: Optional[bool] = None
@@ -852,6 +942,11 @@ def _validate_config_content(content: str) -> dict:
         raise ValueError(f"invalid YAML: {exc}") from exc
     if not isinstance(parsed, dict):
         raise ValueError("configuration must be a YAML mapping")
+
+    if "app_name" in parsed:
+        name = parsed["app_name"]
+        if not isinstance(name, str) or len(name) > _APP_NAME_LIMIT or not name.isprintable():
+            raise ValueError("app_name must be a single line of up to 10 characters")
 
     server_cfg = parsed.get("server")
     if not isinstance(server_cfg, dict):
@@ -2031,6 +2126,14 @@ async def run_cmd(req: CmdRequest):
     if isinstance(topic, JSONResponse):
         return topic
 
+    if req.command == "edit_queued":
+        prompt = (req.prompt or "").strip()
+        if not req.msg_id or not req.original_prompt or not prompt or prompt.startswith(("!", "/")):
+            return JSONResponse({"error": "Enter a regular prompt."}, status_code=400)
+        if not dispatcher.edit_queued(topic, req.msg_id, req.original_prompt, prompt):
+            return JSONResponse({"error": "Prompt changed or is no longer editable."}, status_code=409)
+        return JSONResponse({"ok": True})
+
     if req.command == "stop_msg":
         drained = 0
         if req.msg_id:
@@ -2191,6 +2294,7 @@ class AuthSessionRequest(BaseModel):
     mode: Literal[AUTH_SESSION_MODES] = "login"
     model: Optional[str] = None
     provider: Optional[str] = None
+    remote: Optional[dict] = None
 
 
 class AuthSessionInputRequest(BaseModel):
@@ -2211,12 +2315,13 @@ async def auth_session_create(req: AuthSessionRequest, request: Request):
         return JSONResponse({"error": error}, status_code=400)
     try:
         session = await create_session(req.harness, req.cols, req.rows, mode=req.mode, model=req.model,
+                                       **({"remote": req.remote} if req.remote is not None else {}),
                                        **({"provider_id": req.provider} if req.provider is not None else {}))
     except NoLoginCommand as exc:
         return JSONResponse({"error": str(exc)}, status_code=400)
     except AuthSessionError as exc:
         return JSONResponse({"error": str(exc)}, status_code=400)
-    if req.mode == "unlock":
+    if req.mode == "unlock" or req.remote is not None:
         session.browser_session_id = request.state.browser_session_id
     return JSONResponse({
         "id": session.id,
@@ -3155,6 +3260,7 @@ async def update_config_yaml(req: ConfigRequest, request: Request):
     return JSONResponse({
         "ok": True,
         "revision": revision,
+        "app_name": _app_name(),
         "restart_required": True,
         "backup": str(_USER_CONFIG.with_suffix(_USER_CONFIG.suffix + ".bak")),
     })
@@ -3206,13 +3312,8 @@ def update_localfile_favorite(req: LocalfileFavoriteRequest, request: Request):
 
 @app.get("/config/agents")
 async def get_agents(request: Request):
-    agents = _public_agent_map()
-    if request.headers.get("X-Squid-Inventory") == "1":
-        for host in peer_settings.hosts():
-            for agent, alias in host["aliases"].items():
-                agents[alias["name"]] = dict(**alias, harness="squid", backend="squid",
-                                             destination=f"{host['host']}/{agent}",
-                                             remoteAgent=agent, remoteHost=host["prefix"])
+    inventory = request.headers.get("X-Squid-Inventory") == "1"
+    agents = await asyncio.to_thread(_public_agent_map, inventory=inventory)
     return JSONResponse(list(agents.values()), headers={"Cache-Control": "no-store"})
 
 
@@ -4793,8 +4894,9 @@ def _claude_quota_credentials(home: Path) -> tuple[str | None, str | None]:
         return codex_subscription.claude_quota_credentials(home)
 
 
-async def _dedicated_claude_quota(provider: Provider) -> JSONResponse:
+async def _dedicated_claude_quota(provider: Provider, *, ref: str | None = None, fresh: bool = False) -> JSONResponse:
     try:
+        cache_key = _quota_snapshot_key(provider, ref or provider.id, True)
         home = codex_subscription.home_for(provider.id, "claudecode")
         if not home.is_dir():
             return JSONResponse({"error": "Provider is signed out"}, status_code=401)
@@ -4802,11 +4904,17 @@ async def _dedicated_claude_quota(provider: Provider) -> JSONResponse:
         token, revision = await asyncio.to_thread(_claude_quota_credentials, home)
         if not token:
             return JSONResponse({"error": "Provider is signed out"}, status_code=401)
-        response = await _fetch_claude_oauth_quota(token)
-        _, current_revision = await asyncio.to_thread(_claude_quota_credentials, home)
-        if current_revision != revision:
-            return JSONResponse({"error": "Provider login changed"}, status_code=401)
-        return response
+
+        async def fetch():
+            response = await _fetch_claude_oauth_quota(token)
+            _, current_revision = await asyncio.to_thread(_claude_quota_credentials, home)
+            if current_revision != revision:
+                return JSONResponse({"error": "Provider login changed"}, status_code=401)
+            return _normalize_quota_snapshot(provider.gauge, response)
+
+        return await _shared_quota_snapshot(
+            cache_key, fetch, fresh=fresh, credential_fingerprint=revision,
+        )
     except codex_subscription.SubscriptionBusy:
         return JSONResponse({"error": "Provider sign-in is in progress"}, status_code=401)
     except codex_subscription.ClaudeKeychainInteractionRequired:
@@ -4885,9 +4993,15 @@ async def _shared_quota_snapshot(key: str, fetch: Callable[[], Any], *,
             }
             return response
         if response.status_code in (400, 401, 403):
-            # Credentials are missing or rejected. Show that now and let the
-            # next request retry after the user signs in again.
-            _quota_snapshot_cache.pop(key, None)
+            if credential_fingerprint is None:
+                _quota_snapshot_cache.pop(key, None)
+                return response
+            # Never hide rejected credentials behind a stale success.
+            _quota_snapshot_cache[key] = {
+                "fetched_at": now, "data": None, "credential_fingerprint": credential_fingerprint,
+                "retry_at": now + _QUOTA_ERROR_BACKOFF,
+                "error": _json_response_data(response), "error_status": response.status_code,
+            }
             return response
         entry = _quota_snapshot_cache.setdefault(key, {
             "fetched_at": 0.0, "data": None, "credential_fingerprint": credential_fingerprint,
@@ -4948,6 +5062,9 @@ async def _quota_snapshot_for_provider(
     if gauge.type == "antigravity":
         return JSONResponse({"status": "none"})
 
+    if dedicated_gauge and gauge.type == "claude":
+        return await _dedicated_claude_quota(provider, ref=ref, fresh=fresh)
+
     host_request = None
     fingerprint = None
     if not dedicated_gauge and gauge.type not in _BALANCE_GAUGES:
@@ -4989,11 +5106,14 @@ async def _fetch_quota_snapshot(provider: Provider, ref: str, dedicated_gauge: b
         return await _balance_snapshot(provider, ref, _BALANCE_GAUGES[gauge.type])
 
     if dedicated_gauge:
-        fetch = {"claude": _dedicated_claude_quota, "codex": _dedicated_codex_quota}[gauge.type]
-        raw_response = await fetch(provider)
+        raw_response = await _dedicated_codex_quota(provider)
     else:
         fetch, credentials = host_request
         raw_response = await fetch(*credentials)
+    return _normalize_quota_snapshot(gauge, raw_response)
+
+
+def _normalize_quota_snapshot(gauge, raw_response: JSONResponse) -> JSONResponse:
     if raw_response.status_code >= 400:
         return raw_response
     data = _json_response_data(raw_response)
@@ -6136,13 +6256,14 @@ async def _realtime_auth_start(payload: dict, websocket: WebSocket) -> tuple[dic
 
     try:
         session = await create_session(harness, cols, rows, mode=mode, model=model,
+                                       **({"remote": payload["remote"]} if payload.get("remote") is not None else {}),
                                        **({"provider_id": provider} if provider is not None else {}))
     except NoLoginCommand as exc:
         return {"ok": False, "error": "no_login_command", "detail": str(exc)}, None
     except AuthSessionError as exc:
         return {"ok": False, "error": "auth_session_error", "detail": str(exc)}, None
 
-    if mode == "unlock":
+    if mode == "unlock" or payload.get("remote") is not None:
         session.browser_session_id = websocket.state.browser_session_id
 
     result = {

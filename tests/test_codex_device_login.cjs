@@ -102,3 +102,27 @@ test('Claude code submission preserves the full code, clears it after sending, a
   input.value='code\nextra'; await button.onclick(); assert.equal(requests.length,1);
   input.value='code'; ctx._authSession={...session,term:{}}; await button.onclick(); assert.equal(requests.length,1);
 });
+
+test('AGY, Cursor and Codex detect hard wraps, avoid partial links and reject unrelated hosts', () => {
+  const ctx = vm.createContext({ URL }); vm.runInContext(parser, ctx);
+  const google = 'https://accounts.google.com/o/oauth2/auth?client_id=test&redirect_uri=https%3A%2F%2Fexample.org&response_type=code&state=x';
+  for (const [parse, url] of [
+    [ctx.agySetupWebUrl, google],
+    [ctx.agySetupWebUrl, google.replace('/auth?', '/v2/auth?')],
+    [ctx.cursorLoginUrl, 'https://cursor.com/loginDeepControl?uuid=test&challenge=x%2By'],
+    [b => ctx.codexDevicePrompt(b).url, 'https://auth.openai.com/codex/device'],
+  ]) {
+    for (let i = 8; i < url.length; i++) {
+      const rows = [['Open ' + url.slice(0, i)], ['│ ' + url.slice(i) + ' │'], ['']];
+      const screen = { ...buffer(rows), baseY: 0, cursorY: 1 };
+      assert.equal(parse(screen), null);
+      screen.cursorY = 2;
+      assert.equal(parse(screen), url);
+    }
+    assert.equal(parse(buffer([[url.replace('.com/', '.com.evil.test/')]])), null);
+    assert.equal(parse(buffer([[url.replace('https://', 'https://user@')]])), null);
+  }
+  const result = ctx.codexDevicePrompt(buffer([['https://auth.openai.com/codex/'], ['device'], ['ABCD-12345']]));
+  assert.equal(result.url, 'https://auth.openai.com/codex/device');
+  assert.equal(result.code, 'ABCD-12345');
+});

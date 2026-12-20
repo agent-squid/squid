@@ -1,4 +1,5 @@
 """Exercise real TLS peer dispatch with separate homes, databases and server processes."""
+import base64
 import hashlib
 import json
 import os
@@ -63,6 +64,7 @@ from agent.instance_auth import instance_credentials
 db.init_db()
 db.upsert_agent("testecho", "echo", None, None)
 db.upsert_agent("testreview", "echo", None, None)
+db.upsert_agent("testclaude", "claudecode", "anthropic", None)
 c = instance_credentials()
 print(c.redeem(c.issue()))
 """
@@ -151,6 +153,11 @@ async def scripted(prompt, **kw):
 runners.run_echo = scripted
 uvicorn.main()
 """
+        if port == remote:
+            fake = home / "claude"
+            fake.write_text("#!/bin/sh\necho remote-ready\nread code\n[ x$code = xtest-code ] && echo remote-ok\n")
+            fake.chmod(0o700)
+            bootstrap = f"from agent import auth_sessions as auth; auth.CLAUDE_PATH = {str(fake)!r}\n" + bootstrap
         process = subprocess.Popen([sys.executable, "-c", bootstrap, "agent.server:app",
                                     "--port", str(port), *args], env=env)
         processes.append(process)
@@ -175,6 +182,32 @@ uvicorn.main()
             assert added.is_success, added.text
             assert issued["token"] not in client.get("/config/peers").text
             assert "desk_testecho" in [a["name"] for a in client.get("/config/agents").json()]
+            target = dict(alias="desk_testclaude", destination=f"{address}/testclaude")
+            login = dict(harness="claudecode", remote=target)
+            assert client.post("/auth/session", json=dict(login, mode="install")).status_code == 400
+            started = client.post("/auth/session", json=login)
+            assert started.is_success, started.text
+            path = "/auth/session/" + started.json()["id"]
+            with client.stream("GET", path + "/events") as events:
+                output = b""
+                for line in events.iter_lines():
+                    if line.startswith("data:"):
+                        output += base64.b64decode(line[5:].strip())
+                        if b"remote-ready" in output:
+                            break
+                assert b"remote-ready" in output, output
+                assert client.post(path + "/resize", json=dict(cols=90, rows=12)).is_success
+                assert client.post(path + "/input", json={"data": "test-code\r"}).is_success
+                wait_for(lambda: client.get(path).json()["state"] == "exited")
+                assert client.get(path).json()["returncode"] == 0
+            cancelled = client.post("/auth/session", json=login).json()["id"]
+            path = "/auth/session/" + cancelled
+            with client.stream("GET", path + "/events") as events:
+                assert any("remote-ready" in base64.b64decode(line[5:]).decode()
+                           for line in events.iter_lines() if line.startswith("data:"))
+                assert client.post(path + "/cancel").is_success
+            assert client.get(path).status_code == 404
+            assert not rows(remote, "SELECT msg_id FROM peer_requests")
             assert client.post("/chat", json=dict(agent="desk_testecho", message="!pwd")).status_code == 403
             with client.stream("POST", "/chat", json=dict(agent="desk_testecho", topic="one", message="first")) as response:
                 assert response.status_code == 200, response.read()
@@ -271,6 +304,8 @@ uvicorn.main()
                 return side.get("/config/peers/conversation", params=dict(topic=topic, agent=agent)).json()
             wait_for(lambda: status(client, "one", "echo_remote") == dict(
                 host=address, topic="one.laptop", status="Connected"))
+            assert client.get("/config/peers/conversation", params=dict(
+                topic="one", agent="echo_remote", destination=f"{address}/another_agent")).json() == {}
             assert status(remote_client, "one.laptop", "testecho") == dict(
                 host="This host", peer="laptop", topic="one", status="Connected")
             assert status(remote_client, "one.laptop", "testreview") == {}
@@ -1422,3 +1457,64 @@ def test_refresh_review(tmp_path, monkeypatch):
     assert peers.outgoing(host)["mappings"] == {"a": "work", "d": "work"}
     assert peers.outgoing(host)["checked"] == saved["checked"]
     assert refresh(**changes).status_code == 409
+
+
+def test_alias_provider_color_uses_local_matches(monkeypatch):
+    from types import SimpleNamespace
+    from agent import peer_settings as peers, providers
+
+    provider = SimpleNamespace(color="#123456", gauge=SimpleNamespace(type="codex"))
+    monkeypatch.setattr(providers, "PROVIDERS", {"local": provider})
+    monkeypatch.setattr(peers, "fingerprint", lambda provider, token: "matched")
+    monkeypatch.setattr(peers, "_display_cache", lambda token, cache={}: cache)
+    record = {"token": "display-test", "mappings": {"manual": "local"}, "profiles": {
+        "manual": {"gauge": "codex"}, "auto": {"gauge": "codex", "account": "matched"},
+        "other": {"gauge": "codex", "account": "different"}}}
+    assert peers._review_matches(record["profiles"], record["token"])["auto"] == "local"
+    monkeypatch.setattr(peers, "fingerprint", lambda *_: pytest.fail("repeated account probe"))
+    assert peers.alias_provider_color(record, "manual") == provider.color
+    assert peers.alias_provider_color(record, "auto") == provider.color
+    assert peers.alias_provider_color(record, "other") is None
+    record["mappings"].clear()
+    assert peers.alias_provider_color(record, "manual") is None
+    assert peers.alias_provider_color(None, "legacy") is None
+
+
+@pytest.mark.asyncio
+async def test_peer_login_resolves_dedicated_provider_on_execution_host(monkeypatch):
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+    from agent import auth_sessions, peer_login, remote_squid, server
+
+    monkeypatch.setattr(remote_squid, "aliases", lambda: {})
+    monkeypatch.setattr(remote_squid.db, "get_agent", lambda name: {"name": name})
+    provider = SimpleNamespace(id="remote_personal", dedicated_login=True, subscription_harness="claudecode")
+    monkeypatch.setattr(server, "_resolve_agent_runtime", lambda config:
+                        ("claudecode", None, None, SimpleNamespace(provider=provider)))
+    session = auth_sessions.AuthSession("peer-login-test", "claudecode", 0, -1, "login")
+    session.mark_exited(0)
+    create = AsyncMock(return_value=session)
+    monkeypatch.setattr(auth_sessions, "create_session", create)
+    request = dict(login="claudecode", agent="worker", cols=80, rows=20)
+    with pytest.raises(PermissionError):
+        await peer_login.serve(None, request, {"agents": []}, lambda: None)
+    with pytest.raises(remote_squid.StartRefused):
+        await peer_login.serve(None, dict(request, provider="other"), None, lambda: None)
+    create.assert_not_called()
+    import asyncio
+    ws = SimpleNamespace(receive=asyncio.Event().wait, send_bytes=AsyncMock(), send_json=AsyncMock())
+    await peer_login.serve(ws, request, None, lambda: None)
+    create.assert_awaited_once_with("claudecode", 80, 20, provider_id="remote_personal")
+    ws.send_json.assert_awaited_once_with({"exit": 0})
+
+
+@pytest.mark.asyncio
+async def test_cancel_peer_login_before_connect(monkeypatch):
+    from agent import auth_sessions as auth, remote_squid
+
+    target = dict(alias="desk_worker", destination="desk:443/worker")
+    monkeypatch.setattr(remote_squid, "aliases", lambda: {"desk_worker": target})
+    session = await auth.create_session("claudecode", 80, 20, remote=target)
+    assert await auth.cancel_session(session.id)
+    assert session.state == "exited" and session.returncode == -1
+    assert auth.get_session(session.id) is None

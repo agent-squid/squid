@@ -5093,7 +5093,7 @@ for (const exitCode of [0, 1]) {
     await output('?uuid=abc');
     await expect.poll(() => page.evaluate(() => authPromptText(_authSession.term.buffer.active))).toContain('uuid=abc');
     await expect(link).toBeHidden();
-    await output('&challenge=def\r\n');
+    await output('&cha\r\n  llenge=def\r\n');
     await expect(link).toBeVisible();
     await expect(link).toHaveAttribute('href', 'https://cursor.com/loginDeepControl?uuid=abc&challenge=def');
     await page.evaluate(code => window.__ws.receive({ v: 1, type: 'auth.done',
@@ -5576,4 +5576,45 @@ test('the original loop prompt keeps its pass count in live chat and history', a
   } }));
   await page.reload();
   await expect(page.locator('.history-item .response-header-text .topic-tag')).toContainText('#squid@claude*3');
+});
+
+test('remote Claude login uses the selected alias for slash command and retry', async ({ page }) => {
+  const remote = { alias: 'rclape', destination: 'desk:443/clape' };
+  await page.route('**/config/agents', route => route.fulfill({ json: [
+    { name: remote.alias, harness: 'squid', destination: remote.destination, login_harness: 'claudecode' },
+  ] }));
+  await page.route('**/auth/session', route => route.fulfill({ status: 400, json: { error: 'Test retry' } }));
+  await page.goto('/');
+  const request = () => page.waitForRequest('**/auth/session');
+  const start = request();
+  await page.evaluate(() => handleCommand(parseCommand('/login claude'), 'squid', 'rclape'));
+  const body = (await start).postDataJSON();
+  expect(body).toMatchObject({ remote, mode: 'login', harness: 'claudecode' });
+  expect(body.provider).toBeUndefined();
+  const retry = request();
+  await page.locator('#auth-panel-retry-btn').click();
+  expect((await retry).postDataJSON()).toMatchObject({ remote });
+});
+
+test('remote login error uses the recorded endpoint and retries the original prompt', async ({ page }) => {
+  await mockBackend(page);
+  const destination = 'desk:443/clape';
+  await page.route('**/history**', route => route.fulfill({ json: { items: [{
+    id: 91, topic: 'squid', agent: 'rclape', destination, status: 'error', prompt: 'hello',
+    content: '[[cli-auth-required:claudecode:anthropic_pers]] Sign in to this subscription provider.',
+  }], has_more: false } }));
+  await page.route('**/auth/session', route => route.fulfill({ json: { id: 'peer-login', command: 'remote login' } }));
+  await page.route('**/auth/session/peer-login/events', route => route.fulfill({
+    headers: SSE_HEADERS, body: sse({ event: 'exit', data: '0' }),
+  }));
+  await page.route('**/auth/session/peer-login', route => route.fulfill({ json: { state: 'running' } }));
+  await page.route('**/chat', route => route.fulfill({ headers: SSE_HEADERS, body: sse(META, DONE) }));
+  await page.goto('/');
+  const start = page.waitForRequest('**/auth/session');
+  const retry = page.waitForRequest('**/chat');
+  await page.getByRole('button', { name: 'Log in on @rclape' }).click();
+  const body = (await start).postDataJSON();
+  expect(body.remote).toEqual({ alias: 'rclape', destination });
+  expect(body.provider).toBeUndefined();
+  expect((await retry).postDataJSON()).toMatchObject({ agent: 'rclape', topic: 'squid', message: 'hello' });
 });

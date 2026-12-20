@@ -340,6 +340,7 @@ test('dedicated AGY profile opens setup and keeps quick OAuth available', async 
   await page.locator('#auth-panel').getByRole('button', { name: 'Quick Google sign-in' }).click();
   expect((await oauth).postDataJSON()).toMatchObject({ ...target, mode: 'login' });
   await expect(page.locator('#codex-device-login')).toBeVisible();
+  await expect(page.locator('#codex-device-link')).toHaveAttribute('href', signInUrl);
   await expect(keychainHint).toBeVisible();
   await page.locator('#auth-panel-cancel-btn').click();
 
@@ -661,35 +662,43 @@ test('remote account choices follow manual refresh and retain the remote gauge',
   expect(requests[3]).toEqual({ prefix: 'desk', refresh: true, review: 'snapshot', cached: false, allProviders: false, imports: [{ enabled: true, excluded: ['review'] }], targets: [''] });
 });
 
-test('shared composer shows both ends, updates status and clears private routes', async ({ page }) => {
+test('shared status loads only when opening context on either end', async ({ page }) => {
   await page.setViewportSize({ width: 390, height: 844 });
   await mockApp(page);
+  let requests = 0;
   let status = 'Connected';
   await page.route('**/config/peers/conversation?*', route => {
+    requests++;
     const query = new URL(route.request().url()).searchParams;
     const topic = query.get('topic');
     const agent = query.get('agent');
-    const json = topic === 'squid' && agent === 'desk_dev'
+    const json = topic === 'squid' && agent === 'desk_dev' && query.get('destination') === 'desktop.example.ts.net:443/dev'
       ? { host: 'desktop.example.ts.net:443', topic: 'squid.1.laptop', status }
       : topic === 'squid.1.laptop' && agent === 'dev'
         ? { host: 'This host', topic: 'squid', peer: 'laptop', status } : {};
     return route.fulfill({ json });
   });
   await page.goto('/');
-  const line = page.locator('#input-area > #shared-conversation');
-  await page.evaluate(() => setTopicChip('squid', 'desk_dev'));
-  await expect(line).toHaveText('Shared · Runs on desktop.example.ts.net:443 · #squid.1.laptop · Connected');
-  expect(await line.evaluate(el => el.scrollWidth <= el.clientWidth)).toBe(true);
+  await page.evaluate(() => {
+    const remote = { topic: 'squid', agent: 'desk_dev', destination: 'desktop.example.ts.net:443/dev' };
+    setTopicChip(remote.topic, remote.agent);
+    for (const item of [remote, { topic: 'squid.1.laptop', agent: 'dev' }, { ...remote, adhoc: true }]) {
+      document.querySelector('#messages').append(makeHistoryContextControl(item, false));
+    }
+  });
+  await expect(page.locator('#input-area #shared-conversation')).toHaveCount(0);
+  expect(requests).toBe(0);
+  const controls = page.locator('#messages > .user-ctx');
+  const popup = page.locator('#ctx-popup');
+  await controls.first().click();
+  await expect(popup).toContainText('Shared · #squid.1.laptop · Connected');
+  await expect(popup).toContainText('desktop.example.ts.net:443/dev');
   status = 'Offline';
-  await expect(line).toContainText('Offline', { timeout: 8500 });
-  await page.evaluate(() => setTopicChip('squid.1.laptop', 'dev'));
-  await expect(line).toHaveText('Shared · Runs here · laptop #squid · Offline');
-  await page.evaluate(() => setTopicChip('squid', 'dev'));
-  await expect(line).toBeHidden();
-  await page.evaluate(() => setTopicChip('squid', 'desk_dev', true));
-  await expect(line).toBeHidden();
-  await page.evaluate(() => clearTopicChip());
-  await expect(line).toBeHidden();
+  await controls.nth(1).click();
+  await expect(popup).toContainText('Shared with laptop · #squid · Offline');
+  await controls.last().click();
+  await expect(popup.locator('.ctx-shared')).toHaveCount(0);
+  expect(requests).toBe(2);
 });
 
 test('remove locally, restore and choose remote providers on mobile', async ({ page }) => {
@@ -727,6 +736,7 @@ test('remove locally, restore and choose remote providers on mobile', async ({ p
   await page.locator('#restart-modal-confirm').click();
   await expect(list).not.toContainText('desk_a');
   await page.locator('#remote-hosts-tab').click();
+  await page.locator('#peer-list .peer-host > summary').click();
   const imports = page.locator('.peer-imports');
   await imports.locator('summary').first().click();
   await imports.getByLabel('@desk_a').check();
@@ -738,4 +748,83 @@ test('remove locally, restore and choose remote providers on mobile', async ({ p
   expect(host.importProviders).toEqual(['work']);
   await page.locator('#agents-tab').click();
   await expect(list).toContainText('desk_a');
+});
+
+test('remote composer keeps the alias compact when provider colors change', async ({ page }) => {
+  await mockApp(page);
+  await page.goto('/');
+  await page.evaluate(() => {
+    mergeAgentCache([{ name: 'rcope', destination: 'desk:443/worker', provider_color: '#123456' }]);
+    setTopicChip('squid', 'rcope');
+  });
+  const agent = page.locator('#topic-chip .chip-agent');
+  await expect(agent).toHaveText('@rcope');
+  const color = () => agent.evaluate(el => el.style.getPropertyValue('--agent-color'));
+  expect(await color()).toBe('#123456');
+  const fallback = await page.evaluate(() => {
+    mergeAgentCache([{ name: 'rcope', destination: 'desk:443/worker', provider_color: null }]);
+    return AGENT_THEME_COLORS.default;
+  });
+  expect(await color()).toBe(fallback);
+  await expect(agent).toHaveText('@rcope');
+});
+
+test('one saved remote starts collapsed and nests agents under its provider', async ({ page }) => {
+  await mockApp(page);
+  const host = savedPeer({ host: 'desk:443', prefix: 'desk', agents: ['worker'],
+    providers: { worker: 'enterprise' } });
+  await page.route('**/config/peers', r => r.fulfill({ json: { keys: [], hosts: [host] } }));
+  await page.goto('/');
+  await page.evaluate(() => switchView('agents'));
+  await page.getByRole('tab', { name: 'Remotes' }).click();
+  const row = page.locator('#peer-list .peer-host');
+  await expect(row).toHaveJSProperty('open', false);
+  await row.locator(':scope > summary').click();
+  const provider = row.locator('.peer-provider');
+  const heading = await provider.locator('label strong').boundingBox();
+  const summary = await provider.locator('.peer-controls summary').boundingBox();
+  expect(summary.x).toBeCloseTo(heading.x, 0);
+});
+
+test('remote routes keep endpoints in context and hide empty change reports', async ({ page }) => {
+  await mockApp(page);
+  await page.goto('/');
+  const changes = await page.evaluate(() => {
+    const item = { topic: 'squid', agent: 'rcope', destination: 'original:443/cope' };
+    mergeAgentCache([{ name: item.agent, destination: 'current:443/cope' }]);
+    setTopicChip(item.topic, item.agent);
+    _renderChipTurnCount(0, { allowZero: true });
+    const messages = document.querySelector('#messages');
+    messages.append(makeTopicTag(item.topic, item.agent), makeHistoryContextControl(item, false));
+    refreshAgentSlugColors();
+    const diff = input => ({ name: 'Remote GitDiff', input });
+    const sync = status => ({ name: 'Remote WorktreeSync', input: { status } });
+    return changeTools([diff({ file_count: 0, files: [], diff: '' }), sync('synced'),
+      diff({ file_count: 1, diff: '' }), sync('conflict'), sync('promotion_failed')])
+      .map(tool => tool.input.status || tool.input.file_count);
+  });
+  expect(changes).toEqual([1, 'conflict', 'promotion_failed']);
+  await expect(page.locator('#topic-chip .chip-turn-count')).toHaveCount(0);
+  await expect(page.locator('#messages > .topic-tag')).toHaveText('#squid@rcope');
+  await page.locator('#messages > .user-ctx').click();
+  await expect(page.locator('#ctx-popup')).toContainText('original:443/cope');
+});
+
+test('remote patches show file summaries when the patch is unavailable', async ({ page }) => {
+  await mockApp(page);
+  await page.goto('/');
+  const render = await page.evaluate(() => {
+    const input = { repo: '/work/project', files: [{ path: 'notes.md' }], diff: '', diff_deferred: true };
+    const block = makeTraceToolBlock({ name: 'Remote GitDiff', input });
+    const ctx = makeHistoryContextControl({ topic: 'squid', agent: 'reused' }, false);
+    mergeAgentCache([{ name: 'reused', destination: 'new:443/agent' }]);
+    document.querySelector('#messages').append(ctx);
+    showCtxPopup(ctx);
+    return { title: block.querySelector('.tool-toggle').textContent,
+      body: block.querySelector('pre').textContent, context: document.querySelector('#ctx-popup').textContent };
+  });
+  expect(render.title).toBe('Remote changes · 1 file');
+  expect(render.body).toContain('Remote patch unavailable.');
+  expect(render.body).toContain('notes.md');
+  expect(render.context).not.toContain('new:443/agent');
 });

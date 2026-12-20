@@ -1,4 +1,6 @@
 :root {
+  --icon-gap: 0.05rem;
+
   /* ── Backgrounds / Surfaces ─────────────────────────────────── */
   --bg:           #0f0f13;  /* page background */
   --surface:      #13131c;  /* panels, popups, modals */
@@ -1080,6 +1082,7 @@ body {
 #proc-popup-close:hover { color: var(--accent-light); }
 
 .text-logo {
+  min-width: 0;
   display: flex;
   align-items: center;
   font-family: 'Rubik', ui-sans-serif, system-ui, sans-serif;
@@ -1088,7 +1091,28 @@ body {
   letter-spacing: 0.02em;
   color: var(--accent);
 }
+#app-name-label { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+#app-name-label, #app-name-form button { background: transparent; color: inherit; font: inherit; padding: 0; }
+#app-name-form[hidden] { display: none; }
+#app-name-form { display: flex; min-width: 0; }
+#topbar:has(#app-name-form:not([hidden])) #mobile-view-title { display: none; }
+#app-name-form input {
+  box-sizing: content-box;
+  width: 10ch;
+  min-width: 0;
+  font-family: ui-monospace, monospace;
+  font-size: var(--text-fixed-sm);
+}
+#app-name-hint {
+  color: var(--text-muted);
+  font-size: var(--text-body);
+  font-weight: normal;
+  letter-spacing: normal;
+  white-space: nowrap;
+}
+#app-name-form button { display: inline-flex; align-items: center; min-height: var(--toolbar-control-size); }
 .logo-icon {
+  flex-shrink: 0;
   height: 2.8em;
   width: auto;
 }
@@ -1320,6 +1344,7 @@ body {
 
 /* thinking / status bubble */
 .msg.assistant.msg-thinking {
+  --thinking-action-width: 1.45rem;
   box-sizing: border-box;
   width: 100%;
   min-width: 0;
@@ -2161,8 +2186,12 @@ body {
 #peer-list strong { color: var(--text); overflow-wrap: anywhere; }
 #peer-list .peer-prefix { flex-basis: 100%; min-width: 0; }
 #peer-list .peer-prefix summary, .peer-review summary { color: var(--accent-light); cursor: pointer; overflow-wrap: anywhere; }
-#peer-list .peer-imports label { display: flex; gap: .5rem; align-items: center; margin: .5rem 0; overflow-wrap: anywhere; }
-#peer-list .peer-imports input { width: 1rem; height: 1rem; margin: 0; flex-shrink: 0; }
+#peer-list .peer-imports { --peer-checkbox-size: 1rem; --peer-label-gap: .5rem; }
+#peer-list .peer-imports label { display: flex; gap: var(--peer-label-gap); align-items: center; margin: .5rem 0; overflow-wrap: anywhere; }
+#peer-list .peer-imports input { width: var(--peer-checkbox-size); height: var(--peer-checkbox-size); margin: 0; flex-shrink: 0; }
+#peer-list .peer-imports .peer-controls > details {
+  padding-inline-start: calc(var(--peer-checkbox-size) + var(--peer-label-gap));
+}
 #peer-list .peer-imports button { margin: .25rem .5rem .25rem 0; overflow-wrap: anywhere; }
 #peer-list .peer-provider { flex-basis: 100%; margin-top: 0; padding-top: .5rem; }
 #peer-list .peer-provider span { display: block; }
@@ -3047,7 +3076,7 @@ body {
   background: var(--bg);
   min-width: 0;
 }
-.fv-nav-btns:not([hidden]) { display: flex; gap: 0.05rem; flex-shrink: 0; }
+.fv-nav-btns:not([hidden]) { display: flex; gap: var(--icon-gap); flex-shrink: 0; }
 .fv-nav-btn {
   display: inline-flex;
   align-items: center;
@@ -3086,7 +3115,7 @@ body {
 .fv-crumb:hover { color: #aaa; }
 .fv-crumb-current { color: #999; }
 .fv-crumb-sep { color: var(--text-mid); padding: 0 0.05rem; user-select: none; }
-.fv-header-actions { display: flex; gap: 0.05rem; flex-shrink: 0; align-items: center; }
+.fv-header-actions { display: flex; gap: var(--icon-gap); flex-shrink: 0; align-items: center; }
 .fv-action-btn {
   display: inline-flex;
   align-items: center;
@@ -4125,11 +4154,10 @@ button.fv-favorite-star:hover:not(:disabled) { color: var(--accent); }
 .thinking-height-btn {
   font-size: var(--triangle-icon-size);
 }
+.thinking-edit-btn,
 .thinking-kill-btn {
-  position: absolute;
-  top: 0.25rem;
-  right: 0.3rem;
-  width: 1.45rem;
+  flex-shrink: 0;
+  width: var(--thinking-action-width, 1.45rem);
   height: 1.25rem;
   display: flex;
   align-items: center;
@@ -4145,13 +4173,39 @@ button.fv-favorite-star:hover:not(:disabled) { color: var(--accent); }
   opacity: 0.85;
   transition: opacity 0.15s, color 0.15s;
 }
+.thinking-edit-btn {
+  margin-right: calc(var(--icon-gap) - var(--header-gap));
+  color: var(--text-dim);
+  opacity: 0.8;
+}
+.thinking-edit-btn:hover { color: var(--accent); opacity: 1; }
+.thinking-kill-btn { margin-right: calc(-1 * var(--thinking-action-width)); }
+.thinking-kill-btn[hidden],
+.thinking-edit-btn:has(+ .thinking-kill-btn:is([hidden], :disabled)),
+.msg-thinking:not([data-msg-id]) .thinking-edit-btn { display: none; }
+.queued-editor {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 0.5rem;
+  font-style: normal;
+}
+.queued-editor textarea {
+  width: 100%;
+  background: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  color: var(--text);
+  font: inherit;
+  resize: vertical;
+}
 .thinking-kill-btn:hover { opacity: 1; color: var(--danger); }
 .thinking-kill-btn:disabled { opacity: 0.3; cursor: default; }
 .thinking-height-btn {
   position: absolute;
   right: 0.3rem;
   bottom: 0.25rem;
-  width: 1.45rem;
+  width: var(--thinking-action-width, 1.45rem);
   height: 1.25rem;
   display: flex;
   align-items: center;
@@ -5413,16 +5467,6 @@ button.fv-favorite-star:hover:not(:disabled) { color: var(--accent); }
   width: 100%;
 }
 #chip-row[hidden] { display: none; }
-#shared-conversation {
-  max-width: 100%;
-  padding: 0.15rem 0.25rem;
-  box-sizing: border-box;
-  font-size: var(--text-sm);
-  color: var(--text-muted);
-  overflow-wrap: anywhere;
-}
-#shared-conversation strong { color: var(--accent-light); }
-#shared-conversation[data-connected="true"] strong { color: var(--text); }
 #chip-actions { display: flex; align-items: center; gap: 0.3rem; margin-left: auto; flex: 0 0 auto; }
 .composer-tool-btn {
   display: inline-flex;
@@ -5566,6 +5610,10 @@ button {
     padding: var(--topbar-height, calc(45px + env(safe-area-inset-top))) 0.75rem calc(0.75rem + env(safe-area-inset-bottom));
     gap: var(--space-md);
   }
+
+  /* Keep the name and save action together even with several usage gauges. */
+  #topbar:has(#app-name-form:not([hidden])) :is(#right-rail, #proc-status) { display: none; }
+  #app-name-form input { min-height: var(--toolbar-control-size); padding-block: 0; }
 
   #topbar {
     position: fixed;
@@ -6790,9 +6838,10 @@ mark.search-kw-highlight {
 
 /* response header — inside the assistant bubble, above streamed content */
 .response-header {
+  --header-gap: 0.4rem;
   display: flex;
   align-items: center;
-  gap: 0.4rem;
+  gap: var(--header-gap);
   font-size: var(--text-sm);
   color: var(--text-dim);
   padding-bottom: 0.35rem;

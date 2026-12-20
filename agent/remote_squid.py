@@ -369,9 +369,12 @@ async def serve(ws):
             await ws.send_json({"v": 1, "epoch": epoch, "agents": agents, "profiles": discovered})
             await ws.close()
             return
-        await ws.send_json({"v": 1, "epoch": epoch, "sequence": True, "shared": grant is None, "replay": grant is None})
+        await ws.send_json({"v": 1, "epoch": epoch, "sequence": True, "login": True, "shared": grant is None, "replay": grant is None})
         request = await asyncio.wait_for(ws.receive_json(), 15)
         recheck()
+        if "login" in request:
+            from . import peer_login
+            return await peer_login.serve(ws, request, grant, recheck)
         sequence = request.get("sequence") is True
         child = request.get("child")
         reverse = "conversation" in request
@@ -577,6 +580,16 @@ async def shutdown():
     await asyncio.gather(*tasks, return_exceptions=True)
 
 
+def peer_auth(ws, record):
+    auth = {"token": record["token"]}
+    if "sha256" in record:
+        cert = ws.transport.get_extra_info("ssl_object").getpeercert(binary_form=True)
+        if hashlib.sha256(cert).hexdigest() != record["sha256"]:
+            raise PermissionError
+        auth["peer"] = record["peer"]
+    return auth
+
+
 class DirectConnection(connect):
     def process_redirect(self, exc):
         return exc
@@ -702,13 +715,7 @@ async def observe(mid):
                 # Connecting and waiting for the greeting both yield to Settings.
                 # A disconnect during either wait must stop the next disclosure.
                 record = current_pairing()
-                auth = {"token": record["token"]}
-                if "sha256" in record:
-                    cert = ws.transport.get_extra_info("ssl_object").getpeercert(binary_form=True)
-                    if hashlib.sha256(cert).hexdigest() != record["sha256"]:
-                        raise PermissionError
-                    auth["peer"] = record["peer"]
-                await ws.send(json.dumps(auth))
+                await ws.send(json.dumps(peer_auth(ws, record)))
                 hello = json.loads(await asyncio.wait_for(ws.recv(), 15))
                 if hello["v"] != 1 or not hello["epoch"] or record.get("epoch", hello["epoch"]) != hello["epoch"]:
                     raise PermissionError

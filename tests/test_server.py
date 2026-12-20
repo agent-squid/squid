@@ -3452,6 +3452,31 @@ def test_dedicated_claude_gauge_uses_its_own_login(tmp_path, monkeypatch, platfo
         assert snapshot["seven_day"]["used_percent"] == 34
 
 
+@pytest.mark.parametrize("status", [401, 429])
+@pytest.mark.asyncio
+async def test_claude_gauge_retries_on_token_change(tmp_path, monkeypatch, status):
+    subscription = server.codex_subscription
+    monkeypatch.setattr(subscription, "ROOT", tmp_path.resolve() / "provider-homes")
+    provider = Provider(id="personal", dedicated_login=True, gauge=Gauge(type="claude"),
+                        supported_apis=frozenset({"/v1/messages"}))
+    subscription.ensure_home(provider.id, "claudecode")
+    token = "expired"
+    monkeypatch.setattr(server, "_claude_quota_credentials", lambda home: (token, token + "-revision"))
+    fetch = AsyncMock(side_effect=[
+        JSONResponse({"error": "unavailable"}, status_code=status),
+        JSONResponse({"five_hour": {"utilization": 12}}),
+    ])
+    monkeypatch.setattr(server, "_fetch_claude_oauth_quota", fetch)
+    for fresh in (False, True, False):
+        response = await server._quota_snapshot_for_provider(provider, provider.id, fresh=fresh)
+        assert response.status_code == (401 if status == 401 else 502)
+    fetch.assert_awaited_once_with("expired")
+    token = "renewed"
+    response = await server._quota_snapshot_for_provider(provider, provider.id)
+    assert json.loads(response.body)["used_percent"] == 12
+    fetch.assert_awaited_with("renewed")
+
+
 def test_quota_snapshots_are_shared_and_back_off_after_rate_limit(monkeypatch):
     monkeypatch.setattr(server, "_quota_snapshot_cache", {})
     monkeypatch.setattr(server, "_quota_snapshot_locks", {})
@@ -3497,7 +3522,7 @@ def test_quota_snapshots_are_shared_and_back_off_after_rate_limit(monkeypatch):
     assert snapshot("b").status_code == 502
     assert len(calls) == 5
 
-    # Auth failures are not cached, so a new sign-in is picked up at once.
+    # Without a credential fingerprint, sign-in must be picked up at once.
     replies.append(JSONResponse({"error": "signed out"}, status_code=401))
     assert snapshot("c").status_code == 401
     replies.append(JSONResponse(ok))
@@ -3579,3 +3604,32 @@ async def test_host_codex_quota_drops_snapshot_and_backoff_on_account_switch(mon
         ("first-token", "first-account"), ("second-token", "second-account"),
         ("third-token", "third-account"),
     ]
+
+
+def test_disabled_remote_alias_keeps_inventory_color(monkeypatch):
+    monkeypatch.setattr(server.remote_squid, "aliases", lambda: {})
+    monkeypatch.setattr(server, "list_agents", lambda: [])
+    monkeypatch.setattr(server.peer_settings, "hosts", lambda: [
+        {"prefix": "desk", "host": "desk:443", "aliases": {
+            "worker": {"name": "desk_worker", "enabled": False}}}])
+    monkeypatch.setattr(server.peer_settings, "outgoing", lambda host: {"worker": "#123456"})
+    monkeypatch.setattr(server.peer_settings, "alias_provider_color", lambda record, agent: record[agent])
+    assert server._public_agent_map() == {}
+    alias = server._public_agent_map(inventory=True)["desk_worker"]
+    assert alias["provider_color"] == "#123456"
+    assert alias["enabled"] is False
+
+
+def test_edit_queued_command_checks_prompt_and_rejects_stale_saves():
+    def edit(prompt):
+        return asyncio.run(server.run_cmd(server.CmdRequest(
+            command="edit_queued", topic="squid", msg_id=42, original_prompt="old", prompt=prompt,
+        )))
+
+    with patch.object(server.dispatcher, "edit_queued", side_effect=[True, False]) as update:
+        for invalid in (" ", "!ls", "/clear"):
+            assert edit(invalid).status_code == 400
+        update.assert_not_called()
+        assert edit("new").status_code == 200
+        update.assert_called_once_with("squid", 42, "old", "new")
+        assert edit("stale").status_code == 409

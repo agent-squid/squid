@@ -172,6 +172,7 @@ class AuthSession:
         self.listeners: list[asyncio.Queue] = []
         self.reader_task: Optional[asyncio.Task] = None
         self.idle_task: Optional[asyncio.Task] = None
+        self.remote_input = None
         self.api_task: Optional[asyncio.Task] = None
         self._closed = asyncio.Event()
         self.browser_session_id: Optional[str] = None
@@ -275,14 +276,12 @@ async def _run_ollama_api(session: AuthSession, provider, action: str, model: st
         session.mark_exited(1)
     else:
         session.mark_exited(0)
-    expiry_task = asyncio.create_task(_expire_session(session.id))
-    _expiry_tasks.add(expiry_task)
-    expiry_task.add_done_callback(_expiry_tasks.discard)
+    schedule_expiry(session.id)
 
 
 async def create_session(
     target_id: str, cols: int, rows: int, mode: str = "login", model: Optional[str] = None,
-    provider_id: Optional[str] = None,
+    provider_id: Optional[str] = None, remote: Optional[dict] = None,
 ) -> AuthSession:
     """`target_id` is a harness id for login, setup, or install, or "ollama"
     for install, pull, or remove. Setup runs the Antigravity terminal.
@@ -290,6 +289,19 @@ async def create_session(
     argv purposes (fixed `security unlock-keychain` command) — it is still
     used as the session's registry/prompt label. Raises AuthSessionError /
     NoLoginCommand."""
+    if remote is not None:
+        from . import peer_login, remote_squid
+        if (mode != "login" or target_id not in peer_login.HARNESSES or provider_id is not None
+                or model is not None or not isinstance(remote, dict)
+                or not isinstance(remote.get("alias"), str) or not remote.get("destination")
+                or remote_squid.aliases().get(remote["alias"], {}).get("destination") != remote["destination"]):
+            raise AuthSessionError("Invalid or changed remote login target. Refresh the host in Settings.")
+        session = AuthSession(uuid.uuid4().hex, target_id, 0, -1, f"remote login @{remote['alias']}")
+        session.remote_input = asyncio.Queue(maxsize=256)
+        _sessions[session.id] = session
+        session.idle_task = asyncio.create_task(_idle_reaper(session))
+        session.api_task = asyncio.create_task(peer_login.run(session, remote, cols, rows))
+        return session
     credential_lock = None
     credential_account = None
     spawn_options = {}
@@ -491,9 +503,13 @@ async def _finalize(session: AuthSession) -> None:
         pass
     if session.idle_task:
         session.idle_task.cancel()
-    expiry_task = asyncio.create_task(_expire_session(session.id))
-    _expiry_tasks.add(expiry_task)
-    expiry_task.add_done_callback(_expiry_tasks.discard)
+    schedule_expiry(session.id)
+
+
+def schedule_expiry(session_id):
+    task = asyncio.create_task(_expire_session(session_id))
+    _expiry_tasks.add(task)
+    task.add_done_callback(_expiry_tasks.discard)
 
 
 async def _expire_session(session_id: str) -> None:
@@ -570,6 +586,12 @@ def write_input(session: AuthSession, data: bytes) -> None:
     if session.state != "running":
         raise AuthSessionError("session is not running")
     session.touch()
+    if session.remote_input is not None:
+        try:
+            session.remote_input.put_nowait(data)
+        except asyncio.QueueFull:
+            raise AuthSessionError("Remote login terminal busy") from None
+        return
     if session.api_task:
         return
     try:
@@ -585,6 +607,10 @@ def resize(session: AuthSession, cols: int, rows: int) -> None:
     # dragging a window or rotating a device sends only resizes, never input,
     # so without this the idle reaper could kill a live session mid-use.
     session.touch()
+    if session.remote_input is not None:
+        if not session.remote_input.full():
+            session.remote_input.put_nowait(json.dumps(dict(cols=cols, rows=rows)))
+        return
     if session.api_task:
         return
     winsize = struct.pack("HHHH", rows, cols, 0, 0)
@@ -599,6 +625,10 @@ async def cancel_session(session_id: str) -> bool:
         if session.api_task:
             session.api_task.cancel()
             await asyncio.gather(session.api_task, return_exceptions=True)
+            # Cancellation may precede the relay coroutine's first instruction.
+            if session.remote_input is not None and session.state == "running":
+                session.mark_exited(-1)
+                session.idle_task.cancel()
             _sessions.pop(session_id, None)
             return True
         if not session.child_reaped:

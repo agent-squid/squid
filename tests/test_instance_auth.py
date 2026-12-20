@@ -196,3 +196,33 @@ def test_http_keychain_unlock_requires_pairing_and_owns_prompt(monkeypatch):
     assert starts == [("keychain", "unlock")]
     assert owner.get(f"/auth/session/{session.id}").status_code == 200
     assert other.get(f"/auth/session/{session.id}").status_code == 404
+
+
+def test_instance_app_name(tmp_path, monkeypatch):
+    from agent import server
+    from tests.browser_client import PairedBrowserClient
+
+    credentials = instance_auth.InstanceCredentials(tmp_path / "credentials")
+    monkeypatch.setattr(instance_auth, "instance_credentials", lambda: credentials)
+    from agent import config
+    path_yaml = tmp_path / "squid.yaml"
+    original = "# Keep this comment\nserver:\n  port: 1234  # port\n"
+    path_yaml.write_text(original)
+    monkeypatch.setattr(config, "_USER_CONFIG", path_yaml)
+    monkeypatch.setattr(server, "_USER_CONFIG", path_yaml)
+    monkeypatch.setattr(server, "_cfg", {})
+    public = TestClient(server.app)
+    owner = PairedBrowserClient(server.app)
+    path = "/config/app-name"
+    assert public.put(path, json={"name": "Other"}).status_code == 401
+    assert owner.put(path, json={"name": "X" * 11}).status_code == 422
+    assert owner.put(path, json={"name": "Squid Work"}).status_code == 200
+    assert original in path_yaml.read_text()
+    assert server.yaml.safe_load(path_yaml.read_text())["app_name"] == "Squid Work"
+    manifest = public.get("/manifest.webmanifest").json()
+    assert manifest["name"] == manifest["short_name"] == "Squid Work"
+    assert manifest["id"] == "/"
+    assert owner.get("/config/features").json()["app_name"] == "Squid Work"
+    assert owner.put(path, json={"name": ""}).json()["app_name"] == "AgentSquid"
+    assert path_yaml.read_text().count("app_name:") == 1
+    assert public.get("/manifest.webmanifest").json()["name"] == "AgentSquid"

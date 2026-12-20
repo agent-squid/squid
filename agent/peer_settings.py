@@ -6,6 +6,8 @@ import json
 import re
 import secrets
 import sqlite3
+import time
+from functools import lru_cache
 from contextlib import contextmanager
 
 from fastapi import APIRouter
@@ -125,6 +127,28 @@ def match_profile(profile, token, manual=None, *, fingerprints=None):
     return None
 
 
+@lru_cache(maxsize=64)
+def _display_fingerprints(pairing_digest, minute):
+    # Display only. Avoid repeated CLI probes when refreshing composer data.
+    return {}
+
+
+def _display_cache(token):
+    return _display_fingerprints(hashlib.sha256(token.encode()).digest(), int(time.monotonic() // 60))
+
+
+def alias_provider_color(record, agent):
+    from .providers import get_provider
+    if not record or agent not in record["profiles"]:
+        return None
+    token = record["token"]
+    fingerprints = _display_cache(token)
+    name = match_profile(record["profiles"][agent], token, record["mappings"].get(agent),
+                         fingerprints=fingerprints)
+    provider = get_provider(name) if name else None
+    return provider.color if provider else None
+
+
 def manual_target(record, agent, provider, execution):
     """Only use a mapping for the remote provider and meter it was made for."""
     from .providers import get_provider
@@ -167,11 +191,11 @@ def turn_mapping(mid):
 
 
 @router.get("/conversation")
-def conversation(topic: str, agent: str = ""):
+def conversation(topic: str, agent: str = "", destination: str = ""):
     """Expose only the selected route's labels and recent feed activity."""
     from . import peer_conversations, peer_replay, remote_squid
     link = peer_conversations.lookup(topic)
-    if link and (not agent or agent == link["agent"]):
+    if link and not destination and (not agent or agent == link["agent"]):
         with stats_db._connection() as conn:
             if not conn.execute("SELECT 1 FROM peer_conversation_turns WHERE conversation_id=? LIMIT 1",
                                 (link["id"],)).fetchone():
@@ -184,7 +208,7 @@ def conversation(topic: str, agent: str = ""):
         return dict(host="This host", peer=name, topic=link["origin_topic"],
                     status="Connected" if valid and peer_replay.connected(link["id"]) else "Offline")
     endpoint = destinations().get(agent)
-    if not endpoint:
+    if not endpoint or (destination and endpoint != destination):
         return {}
     host, name = endpoint.split("/")
     record = outgoing(host)
@@ -400,6 +424,7 @@ def settings():
                 seen_accounts.add(pool)
             item["accounts"][agent] = dict(local=name, choices=choices, used=used, gauge=profile.get("gauge"),
                                             changed=profile.get("changed", False))
+        _display_cache(record["token"]).update(fingerprints)
         matches = {a: account["local"] for a, account in item["accounts"].items()}
         item.update(_saved_review(record["providers"], record["profiles"], record["mappings"], matches,
                                   (item["importProviders"], item["removed"]), item["aliasPrefix"],
@@ -497,8 +522,10 @@ async def discover(host, token):
 def _review_matches(profiles, token):
     # Dedicated login probes may run a CLI. Keep them outside the SQLite transaction.
     fingerprints = {}
-    return {agent: match_profile(profile, token, fingerprints=fingerprints)
-            for agent, profile in profiles.items() if profile.get("account")}
+    matches = {agent: match_profile(profile, token, fingerprints=fingerprints)
+               for agent, profile in profiles.items() if profile.get("account")}
+    _display_cache(token).update(fingerprints)
+    return matches
 
 
 def _refresh_review(agents, profiles, old_agents, old_profiles, mappings, choices, matches, selection, stem, overrides):

@@ -289,8 +289,18 @@ test.describe('touch composer history', () => {
     await expect(composer).toHaveValue('latest prompt');
     await composer.fill('my edited draft');
     await swipe(-40);
+    await expect(composer).toHaveValue('latest prompt');
+    expect(await page.evaluate(() => getStashedPrompts()[0])).toBe('#squid@codex my edited draft');
+    await swipe(-40);
+    await expect(composer).toHaveValue('older\nprompt');
+    await swipe(32);
+    await expect(composer).toHaveValue('latest prompt');
     await swipe(32);
     await expect(composer).toHaveValue('my edited draft');
+    // The draft is now the newest entry. Skip it on the next swipe.
+    await swipe(-40);
+    await expect(composer).toHaveValue('latest prompt');
+    await expect(chip).toHaveText('#squid@codex');
   });
 
   test('a second finger outside the composer cancels route navigation', async ({ page }) => {
@@ -319,7 +329,7 @@ test.describe('touch composer history', () => {
     await expect(chip).toContainText('#other@codex');
   });
 
-  test('horizontal swipes browse routes only in an empty composer', async ({ page, browserName }) => {
+  test('horizontal swipes browse routes with or without a draft', async ({ page, browserName }) => {
     test.skip(browserName !== 'chromium', 'Uses Chromium touch injection');
     await mockBackend(page);
     await page.addInitScript(() => localStorage.setItem('squid_sticky_chip', JSON.stringify({
@@ -376,8 +386,20 @@ test.describe('touch composer history', () => {
     await page.evaluate(() => setTopicChip('squid', 'codex'));
     await composer.fill('keep my draft');
     await swipe(80, 0, chip);
-    await swipe(80);
+    await expect(chip).toContainText('#other@codex');
+    await expect(composer).toHaveValue('keep my draft');
+    await swipe(-80);
     await expect(chip).toContainText('#squid@codex');
+    await expect(composer).toHaveValue('keep my draft');
+
+    await chip.click();
+    const popup = page.locator('#autocomplete');
+    await expect(popup).toBeVisible();
+    await swipe(15);
+    await expect(popup).toBeVisible();
+    await swipe(80);
+    await expect(popup).toBeHidden();
+    await expect(chip).toContainText('#other@codex');
     await expect(composer).toHaveValue('keep my draft');
   });
 });
@@ -798,7 +820,7 @@ test('help menu documents route history arrow shortcuts', async ({ page }) => {
 
   await expect(page.locator('#help-panel')).toHaveClass(/open/);
   await expect(page.locator('#help-content .help-mobile-only')).toContainText('swipe right for older routes and left for newer routes');
-  await expect(page.locator('#help-content')).toContainText('Swipe up in the empty message box to recall a prompt');
+  await expect(page.locator('#help-content')).toContainText('Swipe up in the message box to stash your draft and recall the previous prompt');
   await expect(page.locator('#help-content')).toContainText('use short downward swipes to move to newer prompts');
   await expect(page.locator('#help-content')).toContainText('with empty input or only a route: browse recent routes');
   await expect(page.locator('#help-content')).toContainText('navigate autocomplete, route history, or prompt history');

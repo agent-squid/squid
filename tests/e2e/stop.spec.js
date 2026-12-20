@@ -441,3 +441,122 @@ test('queued prompt kill leaves dequeued label', async ({ page }) => {
 
   await page.evaluate(() => window._testSseWriter?.close().catch(() => {}));
 });
+
+async function startEditableTurn(page, queued = false) {
+  await mockBackend(page);
+  await page.goto('/');
+  await page.evaluate(queued => {
+    const orig = window.fetch;
+    window.fetch = async (url, opts) => {
+      if (url !== '/chat') return orig(url, opts);
+      const stream = new ReadableStream({
+        start(controller) {
+          window.editStream = controller;
+          const meta = 'event: meta\ndata: {"agent":"claude","msg_id":42,"adhoc":false}\n\n';
+          const queue = 'event: queued\ndata: {"topic":"squid","position":2}\n\n';
+          controller.enqueue(new TextEncoder().encode(meta + (queued ? queue : '')));
+        },
+      });
+      return new Response(stream, { headers: { 'Content-Type': 'text/event-stream' } });
+    };
+  }, queued);
+  await page.fill('#input', '#squid@claude hello');
+  await page.keyboard.press('Enter');
+  await expect(page.locator('.thinking-edit-btn')).toBeVisible();
+}
+
+test('edit running prompt waits for cancellation and keeps the current draft', async ({ page }) => {
+  await startEditableTurn(page);
+  await page.route('**/cmd', route => route.fulfill({ json: { ok: true } }));
+  await page.route('**/chat/42/status', route => route.fulfill({ json: { status: 'cancelled' } }));
+  await page.fill('#input', 'another draft');
+  await page.locator('.thinking-edit-btn').click();
+  await expect(page.locator('#input')).toHaveValue('hello');
+  await expect(page.locator('#input')).toBeFocused();
+  await expect(page.locator('#topic-chip')).toContainText('#squid@claude');
+  await expect(page.locator('.msg-thinking, .msg.user')).toHaveCount(0);
+  expect(await page.evaluate(() => getStashedPrompts().some(p => p.includes('another draft')))).toBe(true);
+});
+
+test('edit queued prompt saves in place without stopping the turn', async ({ page }) => {
+  await startEditableTurn(page, true);
+  let body;
+  await page.route('**/cmd', route => {
+    body = route.request().postDataJSON();
+    return route.fulfill({ json: { ok: true } });
+  });
+  await page.locator('.thinking-edit-btn').click();
+  await page.getByLabel('Queued prompt', { exact: true }).fill('updated');
+  await page.locator('.queued-editor').getByText('Save').click();
+  await expect(page.locator('.msg-thinking .history-prompt-full')).toHaveText('updated');
+  await expect(page.locator('.msg.user')).toContainText('updated');
+  expect(body).toMatchObject({ command: 'edit_queued', msg_id: 42, original_prompt: 'hello', prompt: 'updated' });
+});
+
+test('edit leaves the draft alone if completion wins the cancellation race', async ({ page }) => {
+  await startEditableTurn(page);
+  await page.route('**/cmd', route => route.fulfill({ json: { ok: true } }));
+  await page.route('**/chat/42/status', route => route.fulfill({ json: { status: 'done' } }));
+  await page.fill('#input', 'unsent');
+  await page.locator('.thinking-edit-btn').click();
+  await expect(page.locator('.cancel-error')).toContainText('Cancellation was not confirmed');
+  await expect(page.locator('#input')).toHaveValue('unsent');
+  await expect(page.locator('.msg.user')).toContainText('hello');
+});
+
+test('edit recovered prompt restores attachments and hides only that cancellation after reload', async ({ page }) => {
+  await mockBackend(page);
+  const item = { id: 42, status: 'pending', topic: 'squid', agent: 'claude', prompt: 'check files',
+    prompt_context: JSON.stringify({ attached_paths: ['/tmp/example.txt'] }), timestamp: new Date().toISOString() };
+  await page.route('**/queue', r => r.fulfill({ json: [] }));
+  await page.route('**/history**', r => r.fulfill({ json: { items: [item,
+    { ...item, id: 41, status: 'cancelled', prompt: 'other prompt', content: 'Cancelled' }], has_more: false } }));
+  await page.route('**/cmd', r => {
+    item.status = 'cancelled';
+    item.content = 'Cancelled';
+    return r.fulfill({ json: { ok: true } });
+  });
+  await page.route('**/chat/42/status', r => r.fulfill({ json: item }));
+  await page.goto('/');
+  await page.locator('.thinking-edit-btn').click();
+  await expect(page.locator('#input')).toHaveValue('check files');
+  expect(await page.evaluate(() => getAttachedFiles('squid'))).toContainEqual(
+    expect.objectContaining({ path: '/tmp/example.txt', selected: true }));
+  await page.reload();
+  await expect(page.locator('.assistant[data-msg-id="41"]')).toBeVisible();
+  await expect(page.locator('.assistant[data-msg-id="42"]')).toHaveCount(0);
+});
+
+test('worktree promotion hides Edit only on the syncing turn and leaves Stop available', async ({ page }) => {
+  await startEditableTurn(page);
+  const pending = { name: 'GitDiff', worktree_status: 'pending', worktree_repo: '/tmp/worktree' };
+  await page.evaluate(tool => {
+    messages.append(makeWipBubble({ id: 43, topic: 'squid', prompt: 'another turn' }));
+    messages.append(makeWipBubble({ id: 44, topic: 'squid', prompt: 'recovered', context: JSON.stringify([tool]) }));
+    window.editStream.enqueue(new TextEncoder().encode('event: tool\ndata: ' + JSON.stringify(tool) + '\n\n'));
+  }, pending);
+  const turn = id => page.locator('.msg-thinking[data-msg-id="' + id + '"]');
+  await expect(turn(42).locator('.thinking-edit-btn')).toBeHidden();
+  await expect(turn(42).locator('.thinking-kill-btn')).toBeVisible();
+  await expect(turn(43).locator('.thinking-edit-btn')).toBeVisible();
+  await expect(turn(44).locator('.thinking-edit-btn')).toBeHidden();
+});
+
+test('prompt pencil aligns with context and Stop at phone and desktop widths', async ({ page }) => {
+  await startEditableTurn(page);
+  const header = page.locator('.msg-thinking .response-header');
+  for (const width of [375, 1280]) {
+    await page.setViewportSize({ width, height: 800 });
+    const [ctx, pencil, stop] = await Promise.all(['.user-ctx', '.thinking-edit-btn svg', '.thinking-kill-btn']
+      .map(selector => header.locator(selector).boundingBox()));
+    const center = box => box.y + box.height / 2;
+    expect(Math.abs(center(pencil) - center(ctx))).toBeLessThan(1);
+    expect(Math.abs(center(pencil) - center(stop))).toBeLessThan(1);
+    expect(pencil.x - ctx.x - ctx.width).toBeGreaterThan(4);
+    const edit = await header.locator('.thinking-edit-btn').boundingBox();
+    const gap = stop.x - edit.x - edit.width;
+    expect(gap).toBeGreaterThanOrEqual(0);
+    expect(gap).toBeLessThan(2);
+    expect(stop.x + stop.width).toBeLessThanOrEqual(width);
+  }
+});

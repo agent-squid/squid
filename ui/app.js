@@ -11,8 +11,18 @@ function checkInstanceAccess() {
   }
   return instanceAccessCheck;
 }
+function applyAppName(name) {
+  document.title = name;
+  document.querySelector('meta[name="apple-mobile-web-app-title"]').content = name;
+  document.getElementById('app-name-label').textContent = name;
+  try { localStorage.setItem('squid_app_name', name); } catch {}
+}
+try { applyAppName(localStorage.getItem('squid_app_name') || document.title); } catch {}
 const featureFlags = checkInstanceAccess()
-  .then(flags => { shoreEnabled = flags.shore === true; });
+  .then(flags => {
+    shoreEnabled = flags.shore === true;
+    if (flags.app_name) applyAppName(flags.app_name);
+  });
 
 
 const messages     = document.getElementById('messages');
@@ -493,6 +503,7 @@ function agentThemeColor(backend) {
 
 function agentSlugColor(agent, backendFallback = null) {
   const config = (_agentsCache || []).find(a => a.name === agent);
+  if (config?.destination) return config.provider_color || AGENT_THEME_COLORS.default;
   if (config?.color) return config.color;
   if (config?.provider_color) return config.provider_color;
   if (config?.provider && _providerMetadata[config.provider]?.color) return _providerMetadata[config.provider].color;
@@ -501,10 +512,6 @@ function agentSlugColor(agent, backendFallback = null) {
 
 function setAgentSlugColor(el, agent, backendFallback = null) {
   el.dataset.agentName = agent || '';
-  if (el.dataset.showDestination) {
-    const destination = el.dataset.destination || _agentsCache?.find(a => a.name === agent)?.destination;
-    if (destination) el.textContent = '@' + agent + ' → ' + destination;
-  }
   if (backendFallback) el.dataset.backendFallback = backendFallback;
   el.style.setProperty('--agent-color', agentSlugColor(agent, backendFallback));
   if (agent && !backendFallback && !_agentsCache) _acAgents().catch(() => {});
@@ -526,6 +533,9 @@ function mergeAgentCache(agents) {
   }
   _agentsCache = Array.from(merged.values());
   refreshAgentSlugColors();
+  if (topicChipEl.querySelector('.chip-turn-count[data-count="0"]')) {
+    _renderChipTurnCount(0, { allowZero: true });
+  }
   return _agentsCache;
 }
 
@@ -1734,43 +1744,6 @@ function parseOriginBroadcast(route) {
   return { topic: agents[0].topic, agents, route: _broadcastRouteText(agents) };
 }
 
-let sharedConversationTimer;
-function watchSharedConversation(chip) {
-  clearTimeout(sharedConversationTimer);
-  const line = document.getElementById('shared-conversation');
-  line.hidden = true;
-  if (!chip || chip.adhoc || chip.route || chip.loopRoute || (!chip.agent && !chip.topic?.includes('.'))) return;
-  const query = new URLSearchParams({ topic: chip.topic || 'default', agent: chip.agent || '' });
-  async function refresh() {
-    if (chip !== stickyChip) return;
-    if (!document.hidden) {
-      try {
-        const response = await fetch('/config/peers/conversation?' + query, { cache: 'no-store' });
-        if (!response.ok) throw new Error();
-        const data = await response.json();
-        if (chip !== stickyChip) return;
-        line.hidden = !data.host;
-        if (data.host) {
-          const status = document.createElement('strong');
-          status.textContent = data.status;
-          line.dataset.connected = String(data.status === 'Connected');
-          const peer = data.peer ? data.peer + ' ' : '';
-          const execution = data.host === 'This host' ? 'Runs here' : 'Runs on ' + data.host;
-          line.replaceChildren('Shared · ' + execution + ' · ' + peer + '#' + data.topic + ' · ', status);
-        } else if (!data.pending) return;
-      } catch {
-        if (chip !== stickyChip) return;
-        if (!line.hidden) {
-          line.dataset.connected = 'false';
-          line.querySelector('strong').textContent = 'Status unavailable';
-        }
-      }
-    }
-    sharedConversationTimer = setTimeout(refresh, 4000);
-  }
-  refresh();
-}
-
 function setTopicChip(topic, agent, adhoc = false, lookback = 0, opts = {}) {
   editingExpandedSlug = false;
   expandedSlugEditToken++;
@@ -1803,7 +1776,6 @@ function setTopicChip(topic, agent, adhoc = false, lookback = 0, opts = {}) {
     localStorage.setItem('squid_sticky_chip', JSON.stringify(storedChip));
   }
 
-  watchSharedConversation(stickyChip);
   topicChipEl.innerHTML = '';
   topicChipEl.classList.toggle('route-chain', !!route && !broadcastAgents);
   topicChipEl.classList.toggle('origin-broadcast', !!broadcastAgents);
@@ -1867,7 +1839,6 @@ function setTopicChip(topic, agent, adhoc = false, lookback = 0, opts = {}) {
     if (agent) {
       const aSpan = document.createElement('span');
       aSpan.className = 'chip-agent';
-      aSpan.dataset.showDestination = '1';
       aSpan.textContent = '@' + agent;
       setAgentSlugColor(aSpan, agent);
       topicChipEl.appendChild(aSpan);
@@ -1946,7 +1917,6 @@ function setTopicChip(topic, agent, adhoc = false, lookback = 0, opts = {}) {
 
 function clearTopicChip() {
   stickyChip = null;
-  watchSharedConversation(null);
   localStorage.removeItem('squid_sticky_chip');
   topicChipEl.classList.remove('visible', 'needs-agent', 'route-chain', 'origin-broadcast');
   input.placeholder = '#topic or #topic@agent message…';
@@ -1959,12 +1929,14 @@ function clearTopicChip() {
 function _renderChipTurnCount(count, opts = {}) {
   let tcSpan = topicChipEl.querySelector('.chip-turn-count');
   if (stickyChip?.suppressTurnCount || stickyChip?.route) count = 0;
-  if (count < 0 || (count === 0 && !opts.allowZero)) { tcSpan?.remove(); return; }
+  const remote = _agentsCache?.some(a => a.name === stickyChip?.agent && a.destination);
+  if (count < 0 || (count === 0 && (!opts.allowZero || remote))) { tcSpan?.remove(); return; }
   if (!tcSpan) {
     tcSpan = document.createElement('span');
     tcSpan.className = 'chip-turn-count';
     topicChipEl.appendChild(tcSpan);
   }
+  tcSpan.dataset.count = String(count);
   tcSpan.textContent = `·${count}t`;
   tcSpan.classList.toggle('mid', count > 10 && count <= 20);
   tcSpan.classList.toggle('high', count > 20);
@@ -2379,7 +2351,7 @@ function parseInput(text) {
 
 // ── topic tag helper (colored, clickable) ──────────────────────────────────────
 
-function makeTopicTag(topic, agent, { destination = null, clickable = false, adhoc = false, lookback = 0, backend = null, loopPasses = null } = {}) {
+function makeTopicTag(topic, agent, { clickable = false, adhoc = false, lookback = 0, backend = null, loopPasses = null } = {}) {
   const wrap = document.createElement('span');
   wrap.className = 'topic-tag' + (clickable ? ' clickable' : '');
 
@@ -2391,8 +2363,6 @@ function makeTopicTag(topic, agent, { destination = null, clickable = false, adh
   if (agent) {
     const aSpan = document.createElement('span');
     aSpan.className = 'tag-agent';
-    if (destination) aSpan.dataset.destination = destination;
-    aSpan.dataset.showDestination = '1';
     aSpan.textContent = '@' + agent;
     setAgentSlugColor(aSpan, agent, backend);
     wrap.appendChild(aSpan);
@@ -2973,6 +2943,7 @@ function appendHistoryItems(items, fragment, insertItem = null) {
     const item = chronologicalItems[i];
     const target = insertItem ? document.createDocumentFragment() : fragment;
     const render = () => {
+      if (hiddenEditedTurn(item)) return;
       // Skip if a bubble for this message is already in the DOM — e.g. an
       // in-progress live (SSE) bubble that survived a search → back round-trip.
       // Without this, loadHistory would render a second, polling-driven bubble
@@ -4215,7 +4186,7 @@ function traverseRouteHistory(direction, source = 'keyboard') {
   const index = items.findIndex(item => item.routeKey === selected);
   const next = direction === 'previous' ? Math.min(index + 1, items.length - 1) : Math.max(index - 1, 0);
   if (next === index) return true;
-  applyRouteTarget(items[next].routeTarget);
+  applyRouteTarget(items[next].routeTarget, input.value);
   routeTraversal = { start, lookback, selected: items[next].routeKey, chip: stickyChip, source };
   return true;
 }
@@ -4599,6 +4570,9 @@ async function handleCommand(cmd, topic, agent, adhoc = false, lookback = 0, opt
         const response = await fetch('/config/agents', { cache: 'no-store' });
         if (!response.ok) throw new Error('Agent settings unavailable');
         const selected = (await response.json()).find(item => item.name === selectedAgent);
+        if (selected?.destination) {
+          return openPeerLogin(harness || selected.login_harness, selectedAgent, selected.destination);
+        }
         if (!selected?.harness || typeof selected.dedicated_login !== 'boolean') {
           throw new Error('Agent login target unavailable');
         }
@@ -5238,6 +5212,7 @@ function fmtCtxLabel(adhoc, pinCount = 0, mem = false, sessionTurnCount = 0) {
 }
 
 function setCtxLabel(spanEl, adhoc, pinCount = 0, mem = false, sessionTurnCount = 0) {
+  spanEl.dataset.adhoc = String(!!adhoc);
   spanEl.textContent = `ctx: ${fmtCtxLabel(adhoc, pinCount, mem, sessionTurnCount)}`;
 }
 
@@ -5676,9 +5651,16 @@ function endPromptSwipeHistory() {
   input.classList.remove('browsing-prompt-history');
 }
 
-function canSwipePromptHistory() {
-  return !input.value ||
-    input.value === promptSwipeHistory?.prompts[promptSwipeHistory.index];
+function closeSwipeAutocomplete() {
+  if (acOpen) {
+    _acRestoreDraft();
+    if (editingExpandedSlug && originalExpandedRoute) {
+      const { tag, lookback } = originalExpandedRoute;
+      const target = parseHistoryRouteTarget(tag);
+      const separator = input.value.indexOf(' ');
+      if (target) applyRouteTarget({ ...target, lookback }, separator < 0 ? '' : input.value.slice(separator + 1));
+    }
+  }
 }
 
 function swipePromptHistory(older) {
@@ -5688,7 +5670,14 @@ function swipePromptHistory(older) {
     const recent = matchingPromptHistory('', Infinity);
     // Match textarea.value so CRLF prompts remain swipeable after recall.
     const prompts = [...new Set(recent.map(entry => splitPromptHistoryEntry(entry).prompt.replace(/\r\n?/g, '\n')))];
+    const draft = input.value.trim();
+    const current = prompts.indexOf(draft);
+    if (current >= 0) prompts.splice(current, 1);
     if (!prompts.length) return false;
+    if (draft) {
+      const route = currentPromptHistoryRoute();
+      recordPrompt(route ? route + ' ' + draft : draft, { shareStash: true });
+    }
     promptSwipeHistory = { prompts, index: -1, draft: input.value };
   }
 
@@ -5711,7 +5700,7 @@ function handleDownwardPromptSwipe(event, start, touch) {
     if (event.cancelable) event.preventDefault();
     return true;
   }
-  if (!start.canBrowsePrompts || !promptSwipeHistory || !canSwipePromptHistory()) return false;
+  if (!start.canBrowsePrompts || !promptSwipeHistory || input.value !== promptSwipeHistory.prompts[promptSwipeHistory.index]) return false;
   const dx = touch.clientX - start.clientX;
   const dy = touch.clientY - start.clientY;
   if (dy < 6 || dy < Math.abs(dx) * 1.4) return false;
@@ -5730,9 +5719,8 @@ document.addEventListener('touchstart', e => {
 }, { capture: true, passive: true });
 inputArea.addEventListener('touchstart', e => {
   composerSwipe = null;
-  if (e.touches.length !== 1 || pastedImages.size || acOpen) return;
-  const canBrowsePrompts = (e.target === input || !!promptSwipeHistory) && canSwipePromptHistory();
-  if (input.value && !canBrowsePrompts) return;
+  if (e.touches.length !== 1 || pastedImages.size) return;
+  const canBrowsePrompts = e.target === input || !!promptSwipeHistory;
   if (!promptSwipeHistory && topicChipEl.contains(e.target) && topicChipEl.classList.contains('is-overflowing')) return;
   const touch = e.touches[0];
   if (touch.clientX < 24 || touch.clientX > window.innerWidth - 24) return;
@@ -5748,16 +5736,18 @@ inputArea.addEventListener('touchcancel', () => { composerSwipe = null; });
 inputArea.addEventListener('touchend', e => {
   const start = composerSwipe;
   composerSwipe = null;
-  if (!start || e.touches.length || pastedImages.size || acOpen) return;
+  if (!start || e.touches.length || pastedImages.size) return;
   const end = e.changedTouches[0];
   if (!end || end.identifier !== start.identifier) return;
-  if (handleDownwardPromptSwipe(e, start, end)) return;
+  if (!acOpen && handleDownwardPromptSwipe(e, start, end)) return;
   const dx = end.clientX - start.clientX;
   const dy = end.clientY - start.clientY;
-  if (e.target === input && start.canBrowsePrompts && canSwipePromptHistory() && -dy >= 28 && -dy >= Math.abs(dx) * 1.75) {
+  if (e.target === input && start.canBrowsePrompts && -dy >= 28 && -dy >= Math.abs(dx) * 1.75) {
+    closeSwipeAutocomplete();
     if (swipePromptHistory(true) && e.cancelable) e.preventDefault();
-  } else if (!input.value && Math.abs(dx) >= 48 && Math.abs(dx) >= Math.abs(dy) * 1.5) {
+  } else if ((!acOpen || acEl.dataset.routes === 'true') && Math.abs(dx) >= 48 && Math.abs(dx) >= Math.abs(dy) * 1.5) {
     if (e.cancelable) e.preventDefault();
+    closeSwipeAutocomplete();
     traverseRouteHistory(dx > 0 ? 'previous' : 'next', 'touch');
   }
 }, { passive: false });
@@ -6022,9 +6012,23 @@ function authActionButtonHtml(harness, errorText = '', provider = null) {
   return `<button type="button" class="auth-login-btn" data-harness="${escapeHtml(harness)}"${target}>Log in to ${escapeHtml(label)}</button> `;
 }
 
-function wireAuthLoginButtons(root, onSuccessRetry) {
+function openPeerLogin(harness, alias, destination, retry = null) {
+  if (!['claudecode', 'codex'].includes(harness)) {
+    showToast('Remote sign-in supports /login claude and /login codex');
+    return;
+  }
+  if (!alias || !destination) {
+    showToast('Remote login target unavailable. Refresh the host in Settings.');
+    return;
+  }
+  return openAuthPanel(harness, retry, { remote: { alias, destination } });
+}
+
+function wireAuthLoginButtons(root, onSuccessRetry, remote = null) {
   root.querySelectorAll('.auth-login-btn').forEach(btn => {
+    if (remote) btn.textContent = 'Log in on @' + remote.alias;
     btn.addEventListener('click', () => {
+      if (remote) return openPeerLogin(btn.dataset.harness, remote.alias, remote.destination, onSuccessRetry);
       if (btn.dataset.authMode === 'unlock') {
         openAuthPanel('keychain', onSuccessRetry, { mode: 'unlock' });
         return;
@@ -6098,7 +6102,7 @@ function authPromptText(buffer, start = 0) {
   for (let i = start; i < buffer.length; i++) {
     const line = buffer.getLine(i);
     if (!line) continue;
-    text += (line.isWrapped ? '' : '\n') + line.translateToString(true);
+    text += (i === start || line.isWrapped ? '' : '\n') + line.translateToString(true);
   }
   return text;
 }
@@ -6144,57 +6148,19 @@ function claudeWebPrompt(buffer) {
 function codexDevicePrompt(buffer) {
   const text = authPromptText(buffer);
   return {
-    url: text.match(/https:\/\/auth\.openai\.com\/codex\/device(?![\w/?#.-])/)?.[0] || null,
+    url: terminalLoginUrl(buffer, /^https:\/\/auth\.openai\.com\/codex\/device\/?$/, []),
     code: text.match(/\b[A-Z0-9]{4}-[A-Z0-9]{5}\b/)?.[0] || null,
     success: /(?:^|\n)\s*Successfully logged in[.!]?\s*(?:\n|$)/.test(text),
   };
 }
 
-function terminalWebPrompt(buffer, endpoints) {
-  // Only consume completed terminal lines. A URL at the cursor can still be
-  // receiving query parameters in a later PTY chunk, even if its path parses.
-  let text = '';
-  const cursorLine = buffer.baseY + buffer.cursorY;
-  for (let i = 0; i < cursorLine; i++) {
-    const line = buffer.getLine(i);
-    if (line) text += (line.isWrapped ? '' : '\n') + line.translateToString(true);
-  }
-  const current = buffer.getLine(cursorLine);
-  if (current && !current.isWrapped) text += '\n';
-  const urls = [...text.matchAll(/https:\/\/[^\s<>\"]+(?=\s)/g)].map(match => match[0]);
-  const url = urls.find(value => {
-    try {
-      const parsed = new URL(value);
-      return endpoints.includes(parsed.origin + parsed.pathname);
-    } catch { return false; }
-  });
-  return { url: url || null, code: null, success: false };
+function cursorLoginUrl(buffer) {
+  return terminalLoginUrl(buffer, /^https:\/\/cursor\.com\/loginDeepControl\?/, ['uuid', 'challenge']);
 }
 
-function agySetupWebUrl(buffer) {
-  // AGY hard-wraps the URL in both its browser-launch screen and its
-  // terminal-only flow. Wait for the code prompt or the closing rule.
-  const text = authPromptText(buffer, buffer.baseY);
-  const start = [...text.matchAll(/(?:^|[ \t])(?=https:\/\/)/gm)].at(-1);
-  if (!start) return null;
-  const frame = text.slice(start.index + start[0].length);
-  const rows = frame.match(/^((?:[ \t]*[^\s<>"│─]+[ \t]*│?\n)+?)(?:[ \t]*[└├╰╭╞]?[─━═]{3,}|[ \t]*\n[ \t]*If you aren['’]t automatically redirected)/)?.[1];
-  const url = rows
-    ? rows.split('\n').map(row => row.replace(/│$/, '').trim()).join('')
-    : terminalWebPrompt(buffer, [
-      'https://accounts.google.com/o/oauth2/auth',
-      'https://accounts.google.com/o/oauth2/v2/auth',
-    ]).url;
-  if (!url || (!rows && !frame.startsWith(url))) return null;
-  try {
-    const parsed = new URL(url);
-    if (parsed.protocol !== 'https:' || parsed.username || parsed.password) return null;
-    if (parsed.origin !== 'https://accounts.google.com') return null;
-    const required = ['client_id', 'redirect_uri', 'response_type', 'state'];
-    if (!/^\/o\/oauth2\/(?:v2\/)?auth$/.test(parsed.pathname)
-        || !required.every(key => parsed.searchParams.get(key))) return null;
-    return url;
-  } catch { return null; }
+function agySetupWebUrl(buffer, start = buffer.baseY || 0) {
+  return terminalLoginUrl(buffer, /^https:\/\/accounts\.google\.com\/o\/oauth2\/(?:v2\/)?auth\?/,
+    ['client_id', 'redirect_uri', 'response_type', 'state'], start);
 }
 
 // Recover completion even if the browser suspended the auth event stream.
@@ -6231,10 +6197,12 @@ function monitorDeviceLogin(session, finishExit) {
 async function openAuthPanel(harness, onSuccessRetry, opts = {}) {
   const model = opts.model || null;
   const provider = opts.provider || null;
+  const remote = opts.remote || null;
   const agyAuth = harness === 'antigravity';
   const mode = opts.mode || (agyAuth ? 'setup' : 'login');
   const agySetup = agyAuth && mode === 'setup';
-  const providerLabel = provider ? (_providerMetadata[provider]?.label || provider) : null;
+  const providerLabel = remote ? `@${remote.alias} · ${HARNESS_LABELS[harness]}`
+    : provider ? (_providerMetadata[provider]?.label || provider) : null;
   const isApiOperation = mode === 'pull' || mode === 'remove';
   // "unlock" (the macOS keychain-unlock remediation) reuses the plain login
   // panel — it's triggered from inside an in-progress cursor login and should
@@ -6406,12 +6374,9 @@ async function openAuthPanel(harness, onSuccessRetry, opts = {}) {
     const buffer = term.buffer.active;
     let prompt;
     if (agyLogin) {
-      prompt = terminalWebPrompt(buffer, [
-        'https://accounts.google.com/o/oauth2/auth',
-        'https://accounts.google.com/o/oauth2/v2/auth',
-      ]);
+      prompt = { url: agySetupWebUrl(buffer, 0) };
     } else if (cursorLogin) {
-      prompt = terminalWebPrompt(buffer, ['https://cursor.com/loginDeepControl']);
+      prompt = { url: cursorLoginUrl(buffer) };
     } else if (claudeLogin) {
       // Old URLs stay in scrollback. Only a newly printed URL should
       // replace a hyperlink from an earlier terminal update.
@@ -6526,7 +6491,7 @@ async function openAuthPanel(harness, onSuccessRetry, opts = {}) {
   window.addEventListener('resize', handleResize);
   window.visualViewport?.addEventListener('resize', handleResize);
 
-  _authSession = { id: null, harness, mode, model, provider, providerLabel, panel, panelTitle, panelTerm,
+  _authSession = { id: null, harness, mode, model, provider, remote, providerLabel, panel, panelTitle, panelTerm,
     panelRetryBtn, anchor, term, fitAddon, handleResize, onSuccessRetry, running: true };
 
   const pendingSession = _authSession;
@@ -6627,7 +6592,7 @@ async function openAuthPanel(harness, onSuccessRetry, opts = {}) {
   if (transportMode !== 'sse' && realtimeV1) {
     try {
       data = await realtimeV1.startAuth(
-        { harness, cols: term.cols, rows: term.rows, mode, model, ...(provider ? { provider } : {}) },
+        { harness, cols: term.cols, rows: term.rows, mode, model, ...(remote ? { remote } : provider ? { provider } : {}) },
         frame => {
           if (!_authSession || frame.payload?.session_id !== _authSession.id) return;
           if (frame.type === 'auth.output') {
@@ -6670,7 +6635,7 @@ async function openAuthPanel(harness, onSuccessRetry, opts = {}) {
       // The PTY execs its allowlisted argv directly, without a shell prompt to
       // echo it. Show the exact server-derived command before replay/live output.
       if (!isApiOperation) term.write(`$ ${data.command}\r\n\r\n`);
-      _authSession = { id: data.session_id, harness, mode, model, provider, providerLabel, panel, panelTitle, panelTerm,
+      _authSession = { id: data.session_id, harness, mode, model, provider, remote, providerLabel, panel, panelTitle, panelTerm,
         panelRetryBtn, anchor, term, fitAddon, handleResize, onSuccessRetry, running: true, transport: 'ws' };
       if (deviceLogin) monitorDeviceLogin(_authSession, finishExit);
       term.onData(input => {
@@ -6715,7 +6680,7 @@ async function openAuthPanel(harness, onSuccessRetry, opts = {}) {
   try {
     res = await fetch('/auth/session', {
       method: 'POST', headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ harness, cols: term.cols, rows: term.rows, mode, model, ...(provider ? { provider } : {}) }),
+      body: JSON.stringify({ harness, cols: term.cols, rows: term.rows, mode, model, ...(remote ? { remote } : provider ? { provider } : {}) }),
     });
     data = await res.json();
   } catch (err) {
@@ -6744,7 +6709,7 @@ async function openAuthPanel(harness, onSuccessRetry, opts = {}) {
   if (!isApiOperation) term.write(`$ ${data.command}\r\n\r\n`);
   clearAgyQuota();
   const es = new EventSource(`/auth/session/${data.id}/events`);
-  _authSession = { id: data.id, harness, mode, model, provider, providerLabel, panel, panelTitle, panelTerm,
+  _authSession = { id: data.id, harness, mode, model, provider, remote, providerLabel, panel, panelTitle, panelTerm,
     panelRetryBtn, anchor, es, term, fitAddon, handleResize, onSuccessRetry, running: true, transport: 'sse' };
 
   if (deviceLogin) monitorDeviceLogin(_authSession, finishExit);
@@ -6852,7 +6817,7 @@ function retryAuthSession() {
   const mode = _authSession?.mode;
   const model = _authSession?.model;
   const anchor = _authSession?.anchor;
-  if (harness) openAuthPanel(harness, retry, { mode, model, anchor, provider: _authSession?.provider });
+  if (harness) openAuthPanel(harness, retry, { mode, model, anchor, remote: _authSession?.remote, provider: _authSession?.provider });
 }
 authPanelRetryBtn.addEventListener('click', retryAuthSession);
 agentsAuthPanelRetryBtn.addEventListener('click', retryAuthSession);
@@ -7040,7 +7005,7 @@ async function sendMessage(text, opts = {}) {
   killBtn.className = 'thinking-kill-btn';
   killBtn.title = 'Stop this process';
   killBtn.textContent = '×';
-  killBtn.style.display = 'none';
+  killBtn.hidden = true;
   killBtn.addEventListener('click', async () => {
     killBtn.disabled = true;
     clearCancellationError(thinkingBubble);
@@ -7086,7 +7051,24 @@ async function sendMessage(text, opts = {}) {
       showCancellationError(thinkingBubble, error);
     }
   });
-  thinkingBubble.appendChild(killBtn);
+  thinkingHeader.appendChild(killBtn);
+  if (source === 'human' && !nativeShell && !broadcastAgents && !flowRoute && !route && !parsed.loopPasses) {
+    addPromptEdit(killBtn, () => ({
+      id: msgId, topic, agent: resolvedAgent || agent, adhoc, lookback,
+      prompt: thinkingPromptFullDiv.textContent, paths: _attachedFiles.map(file => file.path),
+      queued: detachedPolling ? null : queuePosition !== null && !remoteTurn,
+    }), () => {
+      userAborted = thinkingFrozen = true;
+      turnStatus = 'cancelled';
+      controller.abort();
+      stopStatusFallback();
+      void finalizeQuotaTracking();
+      for (const row of [userBubble, userTimeEl, bubble, statsEl, completionTimestampEl]) row?.remove();
+    }, prompt => {
+      if (userBubble) userBubble.firstElementChild.lastChild.textContent = prompt;
+      return [bubble];
+    });
+  }
   addThinkingHeightButton(thinkingBubble);
 
   let shellRunningTimer = null;
@@ -7162,7 +7144,7 @@ async function sendMessage(text, opts = {}) {
     if (thinkingFrozen) return;
     thinkingFrozen = true;
     clearShellRunningStatus();
-    killBtn.style.display = 'none';
+    killBtn.hidden = true;
     if (thinkingLoader.parentNode) thinkingLoader.remove();
     if (statusBuf.trim()) {
       const lines = statusBuf.split('\n').map(l => l.trim()).filter(Boolean);
@@ -7199,7 +7181,7 @@ async function sendMessage(text, opts = {}) {
   function removeThinking() {
     thinkingFrozen = true;
     clearShellRunningStatus();
-    killBtn.style.display = 'none';
+    killBtn.hidden = true;
     if (!removeUnbookmarkedLiveGroup()) thinkingBubble.remove();
   }
 
@@ -7246,6 +7228,7 @@ async function sendMessage(text, opts = {}) {
   let firstDataReceived = false;
 
   let remoteTurn = false;
+  let remoteDestination = _agentsCache?.find(a => a.name === agent)?.destination;
   let quotaBackend = nativeShell ? null : await resolveQuotaProvider(topic, agent);
   let dedicatedQuota = !!_providerMetadata[quotaBackend]?.dedicated_login;
   let quotaBeforeSnapshot = nativeShell || dedicatedQuota || ['antigravity', 'squid'].includes(gaugeTypeFor(quotaBackend))
@@ -7296,6 +7279,7 @@ async function sendMessage(text, opts = {}) {
   function applyResolvedQuotaProvider({ provider, dedicated_codex, remote, destination, harness }) {
     if (remote || destination || harness === 'squid') {
       remoteTurn = true;
+      if (destination) remoteDestination = liveCtxSpan.dataset.destination = destination;
       return;
     }
     if (!provider) return;
@@ -7420,7 +7404,7 @@ async function sendMessage(text, opts = {}) {
     liveCtxSpan.dataset.msgId = String(msgId);
     thinkingBubble.dataset.msgId = String(msgId);
     reconcilePendingBubble(msgId, thinkingBubble);
-    killBtn.style.display = '';
+    killBtn.hidden = false;
     return true;
   }
 
@@ -7510,7 +7494,7 @@ async function sendMessage(text, opts = {}) {
         mem: _includeTopicMemory,
         attachedFiles: _attachedFiles,
       },
-    }));
+    }), remoteTurn || remoteDestination ? { alias: resolvedAgent || agent, destination: remoteDestination } : null);
     scrollToBottom();
   }
 
@@ -7530,7 +7514,7 @@ async function sendMessage(text, opts = {}) {
     if (statusBuf.trim() && !terminated) return false;
     thinkingFrozen = true;
     clearShellRunningStatus();
-    killBtn.style.display = 'none';
+    killBtn.hidden = true;
     thinkingBubble.remove();
     return true;
   }
@@ -7573,7 +7557,7 @@ async function sendMessage(text, opts = {}) {
     updateThinkingPreview();
     thinkingFrozen = true;
     clearShellRunningStatus();
-    killBtn.style.display = 'none';
+    killBtn.hidden = true;
     if (thinkingLoader.parentNode) thinkingLoader.remove();
     thinkingBubble.style.display = '';
     thinkingBubble.classList.add('msg-thinking-done');
@@ -7584,7 +7568,7 @@ async function sendMessage(text, opts = {}) {
     thinkingFrozen = true;
     clearShellRunningStatus();
     if (removeUnbookmarkedLiveGroup()) return;
-    killBtn.style.display = 'none';
+    killBtn.hidden = true;
     if (thinkingLoader.parentNode) thinkingLoader.remove();
     thinkingContent.className = '';
     thinkingContent.innerHTML = `<span class="msg-error">${label}</span>`;
@@ -7866,6 +7850,7 @@ async function sendMessage(text, opts = {}) {
           controller.abort();
           finalizeQuotaTracking();
         } else if (data.status === 'pending') {
+          hideEditDuringPromotion(thinkingBubble, data.context);
           if (data.content && !thinkingFrozen) raw = data.content;
           // Recover status from DB once. Use length comparison so the richer source
           // wins: DB status_raw beats a bare "Connection interrupted" message, but
@@ -8237,7 +8222,7 @@ async function sendMessage(text, opts = {}) {
               queuePosition = info.position;
               if (msgId != null) liveQueuedTurnHandlers.set(msgId, markDequeued);
               shellWaitingQueued = true;
-              killBtn.style.display = '';
+              killBtn.hidden = false;
               setThinkingText(`#${info.topic} · queued — position ${info.position}`);
               refreshShellWaitingStatus();
             } catch {}
@@ -8302,6 +8287,7 @@ async function sendMessage(text, opts = {}) {
             try {
               const tool = JSON.parse(data);
               liveToolEvents.push(tool);
+              hideEditDuringPromotion(thinkingBubble, tool);
               const label = toolLabel(tool);
               statusBuf += label + '\n';
               updateThinkingPreview();
@@ -8602,7 +8588,12 @@ document.addEventListener('touchstart', e => {
 
 function toolLabel(tool) {
   if (tool.name === 'Remote WorktreeSync') return 'Remote sync · ' + (tool.input?.status || 'unknown');
-  if (tool.name === 'Remote GitDiff') return 'Remote changes · ' + (tool.input?.repo || 'View diff');
+  if (tool.name === 'Remote GitDiff') {
+    const input = tool.input || {};
+    if (input.worktree_blocker) return 'Remote changes · blocked by an earlier turn';
+    const count = input.file_count ?? input.files?.length;
+    return count ? `Remote changes · ${count} file${count === 1 ? '' : 's'}` : 'Remote changes';
+  }
   const name = tool.name || '';
   if (name === 'GitDiff') {
     const n = tool.file_count ?? (tool.files || []).length;
@@ -8623,7 +8614,12 @@ function toolLabel(tool) {
 function changeTools(tools) {
   tools = dedupeToolRecords(tools);
   const remote = tools.filter(t => t.name === 'Remote GitDiff' || t.name === 'Remote WorktreeSync');
-  if (remote.length) return remote;
+  if (remote.length) return remote.filter(tool => {
+    const input = tool.input || {};
+    if (tool.name === 'Remote WorktreeSync') return input.status !== 'synced';
+    return input.worktree_blocker || input.worktree_conflicts?.length ||
+      input.file_count > 0 || input.files?.length || (typeof input.diff === 'string' && input.diff.trim());
+  });
   const syncByWorktree = new Map();
   for (const tool of tools || []) {
     if (tool.name === 'WorktreeSync' && tool.worktree_repo && tool.status) {
@@ -10148,6 +10144,8 @@ function makeHistoryContextControl(item, nativeShell) {
   ctxSpan.dataset.flowRunId = item.flow_run_id || '';
   ctxSpan.dataset.cwd = item.stats?.cwd || '';
   ctxSpan.dataset.agent = item.agent || '';
+  // History must not inherit a destination from a subsequently reused alias.
+  ctxSpan.dataset.destination = item.destination || '';
   ctxSpan.dataset.topic = item.topic || '';
   ctxSpan.dataset.sessionTurnCount = String(sessionTurnCount);
   ctxSpan.dataset.pinnedIds = JSON.stringify(_pc.pins);
@@ -10176,7 +10174,7 @@ function appendHistoryItem(item, container) {
   const asstHeader = document.createElement('div');
   asstHeader.className = 'response-header';
   const asstLabel = item.agent || item.backend;
-  const asstTag = makeTopicTag(item.topic || 'default', asstLabel, { destination: item.destination, clickable: true, adhoc: !!item.adhoc, lookback: lb, backend: item.backend || null, loopPasses: item.loop_passes });
+  const asstTag = makeTopicTag(item.topic || 'default', asstLabel, { clickable: true, adhoc: !!item.adhoc, lookback: lb, backend: item.backend || null, loopPasses: item.loop_passes });
   const asstHeaderText = document.createElement('span');
   asstHeaderText.className = 'response-header-text';
   asstHeaderText.appendChild(asstTag);
@@ -10213,7 +10211,7 @@ function appendHistoryItem(item, container) {
           retryContext: historyPromptContext(item),
         })
         : null;
-      wireAuthLoginButtons(asstContent, retry);
+      wireAuthLoginButtons(asstContent, retry, item.destination ? { alias: item.agent, destination: item.destination } : null);
     }
   } else if (item.status === 'cancelled') {
     asstContent.innerHTML = `<span class="msg-error">${cancelledTurnLabel(item.content)}</span>`;
@@ -10303,6 +10301,7 @@ function insertCompletedHistoryItem(item, { reconcile = false, followBottom = is
   const wasAtBottom = followBottom;
   const previousHeight = messages.scrollHeight;
   const fragment = document.createDocumentFragment();
+  if (hiddenEditedTurn(item)) return null;
   const bubble = promptOnlyHistory ? appendPromptOnlyHistoryItem(item, fragment) : appendHistoryItem(item, fragment);
   if (!bubble) return null;
   const key = completedTurnKey(item);
@@ -10325,6 +10324,145 @@ function insertCompletedHistoryItem(item, { reconcile = false, followBottom = is
   return bubble;
 }
 
+const editedTurnsKey = 'squid_edited_cancelled_turns';
+function hiddenEditedTurn(item) {
+  return item.status === 'cancelled' && !searchActive && !bookmarkOnlyHistory
+    && readHistoryStorage(editedTurnsKey, []).includes(Number(item.id));
+}
+
+function editQueuedPrompt(parent, turn, saved) {
+  const editor = document.createElement('div');
+  editor.className = 'queued-editor';
+  editor.innerHTML = '<textarea rows="3" aria-label="Queued prompt"></textarea><button type="button" class="btn-ghost">Cancel</button><button type="button">Save</button>';
+  const field = editor.querySelector('textarea');
+  const [cancel, save] = editor.querySelectorAll('button');
+  field.value = turn.prompt;
+  cancel.onclick = () => editor.remove();
+  field.onkeydown = event => {
+    if (event.key === 'Escape') cancel.click();
+  };
+  save.onclick = async () => {
+    const prompt = field.value.trim();
+    if (!prompt) return;
+    save.disabled = cancel.disabled = field.disabled = true;
+    try {
+      const response = await fetch('/cmd', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ command: 'edit_queued', topic: turn.topic, msg_id: turn.id,
+          original_prompt: turn.prompt, prompt }),
+      });
+      const result = await response.json();
+      if (!response.ok || !result.ok) throw new Error(result.error || 'Unable to update queued prompt.');
+      saved(prompt);
+      editor.remove();
+      clearCancellationError(parent);
+      pollProcs();
+    } catch (error) {
+      save.disabled = cancel.disabled = field.disabled = false;
+      showCancellationError(parent, error);
+    }
+  };
+  parent.append(editor);
+  field.focus();
+}
+
+// The final GitDiff precedes promotion. WorktreeSync arrives after each
+// repository finishes, so keep Edit unavailable for the rest of the turn.
+function hideEditDuringPromotion(bubble, context) {
+  if (!context) return;
+  if (typeof context === 'string') {
+    try { context = JSON.parse(context); } catch { return; }
+  }
+  const tools = Array.isArray(context) ? context : [context];
+  if (tools.some(tool => tool?.name === 'WorktreeSync' || tool?.name === 'Remote WorktreeSync'
+      || (tool?.name === 'GitDiff' && tool.worktree_status === 'pending')
+      || (tool?.name === 'Remote GitDiff' && tool.input?.worktree_status === 'pending'))) {
+    bubble.querySelector('.thinking-edit-btn')?.remove();
+  }
+}
+
+function addPromptEdit(stop, getTurn, onCancelled, onSaved) {
+  const parent = stop.closest('.msg-thinking');
+  const edit = document.createElement('button');
+  edit.type = 'button';
+  edit.className = 'thinking-edit-btn';
+  edit.title = 'Edit prompt (stops a running response)';
+  edit.setAttribute('aria-label', 'Edit prompt');
+  // Google Material Symbols Outlined, edit (24px).
+  edit.innerHTML = '<svg aria-hidden="true" width="1em" height="1em" viewBox="0 -960 960 960" fill="currentColor"><path d="M200-200h57l391-391-57-57-391 391v57Zm-80 80v-170l528-527q12-11 26.5-17t30.5-6q16 0 31 6t26 18l55 56q12 11 17.5 26t5.5 30q0 16-5.5 30.5T817-647L290-120H120Zm640-584-56-56 56 56Zm-141 85-28-29 57 57-29-28Z"/></svg>';
+  stop.before(edit);
+  edit.onclick = async () => {
+    const existing = parent.querySelector('.queued-editor textarea');
+    if (existing) return existing.focus();
+    const turn = getTurn();
+    if (!turn.id || stop.disabled) return;
+    clearCancellationError(parent);
+    edit.disabled = stop.disabled = true;
+    try {
+      if (turn.queued == null) {
+        const response = await fetch('/queue');
+        if (!response.ok) throw new Error('Unable to check the queue.');
+        turn.queued = (await response.json()).some(row => Number(row.msg_id) === Number(turn.id));
+        if (!edit.isConnected) return;
+      }
+      if (turn.queued) {
+        editQueuedPrompt(parent, turn, prompt => {
+          for (const row of [parent, ...onSaved(prompt)]) {
+            row.querySelector('.history-prompt-full').textContent = prompt;
+            row.querySelector('.history-prompt-truncated').textContent = truncate(prompt, historyPromptTruncateLimit());
+          }
+          recordPrompt(formatPromptHistoryEntry(turn.topic, turn.agent, turn.adhoc, turn.lookback, prompt));
+        });
+        return;
+      }
+      const result = await cancelRealtimeMessage(turn.id, turn.topic, turn.agent, 'edit_prompt');
+      if (result.pending) showPendingCancellation(parent, turn.id);
+      const signal = AbortSignal.timeout(result.pending ? 30000 : 5000);
+      let status = await readTurnStatus(turn.id, { signal });
+      while (status?.status === 'pending' && !signal.aborted) {
+        await new Promise(resolve => setTimeout(resolve, 500));
+        status = await readTurnStatus(turn.id, { signal });
+      }
+      if (status?.status !== 'cancelled') throw new Error('Cancellation was not confirmed. Your draft is unchanged.');
+      if (input.value.trim()) {
+        const route = currentPromptHistoryRoute();
+        recordPrompt(route ? route + ' ' + input.value : input.value);
+      }
+      hideAutocomplete();
+      endPromptSwipeHistory();
+      routeTraversal = null;
+      applyRouteTarget({ ...turn, lookback: status.prompt_lookback ?? turn.lookback }, status.prompt ?? turn.prompt);
+      input.setSelectionRange(input.value.length, input.value.length);
+      const paths = status.prompt_context ? historyPromptContext(status).attachedPaths : turn.paths;
+      for (const path of paths) {
+        addAttachedFile(path, turn.topic);
+        setAttachedFileSelected(path, turn.topic, true);
+      }
+      refreshContextCartUi();
+      saveComposerDraft();
+      input.focus();
+      const ids = readHistoryStorage(editedTurnsKey, []);
+      localStorage.setItem(editedTurnsKey, JSON.stringify([Number(turn.id), ...ids].slice(0, 500)));
+      cancelPendingPoll(parent);
+      untrackQuotaForTurn(turn.id);
+      onCancelled();
+      parent.remove();
+      // A terminal event can replace the pending bubble during the status request.
+      const row = messages.querySelector(':scope > .assistant.history-item[data-msg-id="' + Number(turn.id) + '"]');
+      if (row) {
+        while (row.nextElementSibling?.matches('.stats, .msg-time, .tool-block-history')) row.nextElementSibling.remove();
+        row.remove();
+      }
+      refreshDateDividers();
+    } catch (error) {
+      if (parent.isConnected) showCancellationError(parent, error);
+      else reportComposerError(error.message);
+    } finally {
+      if (!parent.querySelector('.remote-cancel')) edit.disabled = stop.disabled = false;
+    }
+  };
+}
+
 function makeWipBubble(item) {
   const bubble = document.createElement('div');
   bubble.className = 'msg assistant msg-thinking history-item';
@@ -10344,7 +10482,7 @@ function makeWipBubble(item) {
   const content = document.createElement('div');
   content.className = 'thinking-live';
   const asstLabel = item.agent || item.backend || '';
-  headerText.appendChild(makeTopicTag(item.topic || 'default', asstLabel, { destination: item.destination,
+  headerText.appendChild(makeTopicTag(item.topic || 'default', asstLabel, {
     clickable: true,
     adhoc: !!item.adhoc,
     lookback: item.stats?.lookback ?? 0,
@@ -10377,7 +10515,18 @@ function makeWipBubble(item) {
       showCancellationError(bubble, error);
     }
   });
-  bubble.appendChild(killBtn);
+  header.appendChild(killBtn);
+  if (item.prompt && (item.prompt_source || item.source || 'human') === 'human' && !nativeShell && !item.flow_route && !item.loop_passes) {
+    addPromptEdit(killBtn, () => ({
+      id: item.id, topic: item.topic || 'default', agent: item.agent, adhoc: !!item.adhoc,
+      lookback: item.prompt_lookback ?? item.stats?.lookback ?? 0, prompt: promptFullDiv.textContent,
+      paths: historyPromptContext(item).attachedPaths,
+    }), () => {}, prompt => {
+      item.prompt = prompt;
+      return [];
+    });
+  }
+  hideEditDuringPromotion(bubble, item.context);
   if (item.remote_cancel) showPendingCancellation(bubble, item.id);
   addThinkingHeightButton(bubble);
   return bubble;
@@ -11038,7 +11187,7 @@ async function reconcileRenderedHistory({ retry = true } = {}) {
         // Recovery updates an existing presentation in place. Sorting it as a
         // newly completed turn can move it below a newer live prompt/WIP group.
         const replacement = document.createDocumentFragment();
-        if (item && itemMatchesFilter(item, historyFilter)) {
+        if (item && !hiddenEditedTurn(item) && itemMatchesFilter(item, historyFilter)) {
           if (row.classList.contains('prompt-only-history-item')) appendPromptOnlyHistoryItem(item, replacement);
           else appendHistoryItem(item, replacement);
         }
@@ -11309,6 +11458,7 @@ async function reconnectPendingItem(item, wipBubble, { forceSse = false, onStore
         if (res.ok) {
           const data = await res.json();
           if (stopped || finishing) return;
+          hideEditDuringPromotion(wipBubble, data.context);
           if (data.remote_cancel && data.status === "pending") showPendingCancellation(wipBubble, item.id);
           if (isChatStatusTerminal(data)) {
             finish();
@@ -11321,6 +11471,7 @@ async function reconnectPendingItem(item, wipBubble, { forceSse = false, onStore
     const stopWatch = realtimeV1.watch(item, {
       onSnapshot(message) {
         noteActivity();
+        hideEditDuringPromotion(wipBubble, message.context);
         raw = message.content || '';
         waitingForUpdates = !raw && !statusBuf;
         updatePreview();
@@ -11331,7 +11482,10 @@ async function reconnectPendingItem(item, wipBubble, { forceSse = false, onStore
         const text = frame.payload?.text || '';
         if (frame.type === 'chat.text') raw += text;
         else if (frame.type === 'chat.status') statusBuf += text;
-        else if (frame.type === 'chat.tool') statusBuf += (statusBuf && !statusBuf.endsWith('\n') ? '\n' : '') + toolLabel(frame.payload) + '\n';
+        else if (frame.type === 'chat.tool') {
+          hideEditDuringPromotion(wipBubble, frame.payload);
+          statusBuf += (statusBuf && !statusBuf.endsWith('\n') ? '\n' : '') + toolLabel(frame.payload) + '\n';
+        }
         else if (frame.type === 'chat.loading') statusBuf = (frame.payload.from
           ? `switching ${frame.payload.from} → ${frame.payload.to}…`
           : `loading ${frame.payload.to}…`) + '\n';
@@ -11450,7 +11604,9 @@ async function reconnectPendingItem(item, wipBubble, { forceSse = false, onStore
   es.addEventListener('tool', event => {
     noteActivity();
     try {
-      statusBuf += (statusBuf && !statusBuf.endsWith('\n') ? '\n' : '') + toolLabel(JSON.parse(event.data)) + '\n';
+      const tool = JSON.parse(event.data);
+      hideEditDuringPromotion(wipBubble, tool);
+      statusBuf += (statusBuf && !statusBuf.endsWith('\n') ? '\n' : '') + toolLabel(tool) + '\n';
       updatePreview();
     } catch {}
   });
@@ -11515,6 +11671,7 @@ async function pollPendingItem(item, wipBubble, onStored = null, onSettled = nul
       const res = await fetch(`/chat/${item.id}/status`);
       if (!res.ok) return;
       const data = await res.json();
+      hideEditDuringPromotion(wipBubble, data.context);
       if (data.remote_cancel && data.status === "pending") showPendingCancellation(wipBubble, item.id);
       if (isChatStatusTerminal(data)) {
         cancelPendingPoll(wipBubble);
@@ -17414,6 +17571,7 @@ async function saveConfigYaml() {
     if (!res.ok) throw new Error(data.error || 'Failed to save configuration');
     _configRevision = data.revision;
     configSavedContent = content;
+    if (data.app_name) applyAppName(data.app_name);
     setConfigStatus(data.restart_required ? 'saved ✓ · restart required' : 'saved ✓', 'ok');
   } catch (err) {
     setConfigStatus(`Error: ${err.message || 'save failed'}`, 'error');
@@ -17704,6 +17862,55 @@ function initAliases() {
   const afHomeMode = document.getElementById('af-home-mode');
   afHomeMode.addEventListener('change', () => _updateHomeModeIcon(afHomeMode));
   setupPeerSettings();
+  const label = document.getElementById('app-name-label');
+  const editor = document.getElementById('app-name-form');
+  const nameInput = document.getElementById('app-name');
+  const button = editor.querySelector('button');
+  function closeNameEditor() {
+    editor.hidden = true;
+    label.hidden = false;
+    label.focus({ preventScroll: true });
+  }
+  label.addEventListener('click', () => {
+    nameInput.value = label.textContent;
+    label.hidden = true;
+    editor.hidden = false;
+    nameInput.focus();
+    nameInput.select();
+  });
+  editor.addEventListener('keydown', event => {
+    if (event.key === 'Escape' && !event.isComposing && !button.disabled) {
+      event.stopPropagation();
+      closeNameEditor();
+    }
+  });
+  document.addEventListener('pointerdown', event => {
+    if (!editor.hidden && !button.disabled && !editor.contains(event.target)) closeNameEditor();
+  });
+  editor.addEventListener('submit', async event => {
+    event.preventDefault();
+    if (button.disabled) return;
+    if (configDraft.isDirty()) return showToast('Save or discard YAML edits before renaming');
+    nameInput.readOnly = true;
+    button.disabled = true;
+    try {
+      const response = await fetch('/config/app-name', {
+        method: 'PUT', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ name: nameInput.value.trim() }),
+      });
+      const data = await response.json();
+      if (!response.ok || !data.app_name) return showToast(data.error || 'Could not rename app');
+      applyAppName(data.app_name);
+      closeNameEditor();
+      if (currentView === 'settings') void loadConfigYaml();
+      showToast('App name saved');
+    } catch {
+      showToast('Could not rename app');
+    } finally {
+      nameInput.readOnly = false;
+      button.disabled = false;
+    }
+  });
   document.getElementById('config-editor-reload').addEventListener('click', () => {
     if (!deferForUnsavedChanges(configDraft, loadConfigYaml)) void loadConfigYaml();
   });
@@ -18216,7 +18423,7 @@ function setupPeerSettings() {
       const host = document.createElement('details');
       host.className = 'peer-host';
       host.dataset.prefix = item.prefix;
-      host.open = previous?.open ?? (hosts.length === 1 || onlyHost === item.prefix);
+      host.open = previous?.open ?? (onlyHost === item.prefix);
       const summary = document.createElement('summary');
       summary.innerHTML = `<strong></strong> <code></code>
         <span class="peer-counts"><span class="peer-providers"></span><span class="peer-agents"></span>
@@ -18385,6 +18592,7 @@ function _acRender(items, title = 'Suggestions', selectedIndex = 0, stashTab = n
   if (!items.length && !stashTab) { hideAutocomplete(); return; }
   acPreviewObserver?.disconnect();
   acPreviewObserver = null;
+  acEl.dataset.routes = String(title === 'Routes');
   acItems = items; acSel = selectedIndex;
   openStashQuery = stashQuery;
   const rows = items.map((item, i) => {
@@ -19637,6 +19845,13 @@ function showCtxPopup(spanEl) {
   if (msgId) {
     html += `<div class="ctx-popup-row ctx-popup-jump-row" data-jump-msg-id="${escapeHtml(msgId)}"><span class="ctx-popup-key">message</span><span class="ctx-popup-val ctx-popup-link" title="/jump ${escapeHtml(msgId)}">#${escapeHtml(msgId)}</span></div>`;
   }
+  const destination = spanEl.dataset.destination ?? _agentsCache?.find(a => a.name === agent)?.destination;
+  if (!shell && destination) {
+    html += `<div class="ctx-popup-row"><span class="ctx-popup-key">remote</span><span class="ctx-popup-inline">${escapeHtml(destination)}</span></div>`;
+  }
+  if (!shell && spanEl.dataset.adhoc !== 'true' && topic && (destination || topic.includes('.'))) {
+    html += '<div class="ctx-shared"></div>';
+  }
   if (flowRunId) {
     html += `<div class="ctx-popup-row ctx-popup-jump-row" data-jump-flow-run-id="${escapeHtml(flowRunId)}"><span class="ctx-popup-key">flow run</span><span class="ctx-popup-val ctx-popup-link" title="/jump flow:${escapeHtml(flowRunId)}">${escapeHtml(flowRunId)}</span></div>`;
     html += '<button type="button" class="proc-stop-btn ctx-flow-stop" hidden>Stop Flow</button>';
@@ -19723,6 +19938,8 @@ function showCtxPopup(spanEl) {
     });
   }
 
+  const shared = popup.querySelector('.ctx-shared');
+  if (shared) loadSharedStatus(popup, spanEl, shared, topic, agent, destination);
   if (msgId && !shell) loadCtxSources(popup, spanEl, msgId);
 
   const messageRow = popup.querySelector('.ctx-popup-jump-row[data-jump-msg-id]');
@@ -19886,6 +20103,25 @@ function showCtxPopup(spanEl) {
   _positionCtxPopupNearAnchor(popup, spanEl);
 }
 
+async function loadSharedStatus(popup, spanEl, row, topic, agent, destination) {
+  try {
+    const query = new URLSearchParams({ topic, agent });
+    if (destination) query.set('destination', destination);
+    const response = await fetch('/config/peers/conversation?' + query, { cache: 'no-store' });
+    if (!response.ok) throw new Error();
+    const data = await response.json();
+    if (!data.host || (destination && !destination.startsWith(data.host + '/'))) return;
+    const peer = data.peer ? ' with ' + data.peer : '';
+    row.textContent = 'Shared' + peer + ' · #' + data.topic + ' · ' + data.status;
+  } catch {
+    if (!destination) return;
+    row.textContent = 'Connection status unavailable';
+  }
+  if (!popup.contains(row) || !popup.classList.contains('open')) return;
+  row.classList.add('ctx-popup-inline');
+  _positionCtxPopupNearAnchor(popup, spanEl);
+}
+
 async function loadCtxSources(popup, spanEl, msgId) {
   const section = popup.querySelector('#ctx-sources-section');
   try {
@@ -20023,8 +20259,15 @@ function makeTraceToolBlock(tool) {
   scroll.className = 'diff-scroll';
   const pre = document.createElement('pre');
   pre.className = 'trace-tool-pre';
-  if (tool.name === 'Remote GitDiff' && typeof tool.input?.diff === 'string') {
-    pre.textContent = tool.input.diff;
+  if (tool.name === 'Remote GitDiff') {
+    const input = tool.input || {};
+    const patch = typeof input.diff === 'string' ? input.diff : '';
+    const files = Array.isArray(input.files) ? input.files.map(f => f?.path).filter(Boolean) : [];
+    const summary = input.stat || files.join('\n');
+    const notice = input.truncated ? 'Some remote changes are omitted.' :
+      !patch.trim() && !input.worktree_blocker ? 'Remote patch unavailable.' : '';
+    pre.textContent = [input.repo, notice, (!patch.trim() || input.truncated) && summary, patch]
+      .filter(Boolean).join('\n');
   } else {
     pre.textContent = tool.name === 'Bash' ? (tool.command || '') : JSON.stringify(tool, null, 2);
   }

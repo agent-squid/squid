@@ -388,6 +388,14 @@ session. The local host records the transcript. Closing the laptop leaves
 accepted work running. On reconnect or restart, local Squid retrieves the
 missing events or the saved answer. Files stay on the remote host.
 
+With a remote alias selected, use `/login claude` or `/login codex` to sign in
+on the execution host. Both hosts need remote login support. The same paired
+key that lets you prompt the agent can change its subscription login, which
+may also affect other agents using that account. The sign-in panel relays
+terminal output and input (including one-time codes) over WSS. The CLI stores
+credentials on the execution host. No login turn is added to chat history.
+If the peer connection drops, start sign-in again.
+
 **Stop** requests remote cancellation. If the host is offline, Squid
 keeps retrying and shows the pending request. **Abandon locally** ends
 tracking and stops cancellation retries. The remote agent may still run
