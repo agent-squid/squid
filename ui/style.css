@@ -2524,7 +2524,13 @@ body {
   flex: 1;
   min-width: 0;
 }
-.memory-item .memory-item-preview {
+.memory-item .pin-item-tag[title] {
+  max-width: 50%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.memory-item [data-memory-edit] {
   cursor: pointer;
 }
 .memory-item-status { font-size: var(--text-md); flex-shrink: 0; white-space: nowrap; }

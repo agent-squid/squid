@@ -229,6 +229,15 @@ async def test_remote_root_decision(tmp_path, monkeypatch):
     request["topic"] = "notes"
     assert await setup("skip") == {"missing": False}
     assert memory.topic_memory_squid_config("notes")["code_roots_skipped"]
+    request["topic"] = "empty.child"
+    assert (await setup("memory_read"))["content"] == ""
+    await setup("memory_write", content="first")
+    request["topic"] = "empty.other"
+    assert (await setup("memory_read"))["content"] == "first"
+    await setup("memory_write", content="")
+    assert memory.read_topic_memory("empty")["content"] == ""
     request["uid"] = "stale"
+    with pytest.raises(PermissionError):
+        await setup("memory_write", content="invalid")
     with pytest.raises(PermissionError):
         await setup("check")

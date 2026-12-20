@@ -5157,7 +5157,7 @@ form.addEventListener('submit', async (e) => {
       if (remote) {
         if (routeNotice?.key === noticeRouteKey(parsed)) dismissRouteNotice();
         const scope = activeHistoryFilterScope();
-        const result = await remoteCodeRoots(remote, topic, { action: 'check' });
+        const result = await remoteTopicRequest(remote, topic, { action: 'check' });
         if ((result.missing || result.offline) &&
             !await showCodeRootsSetup(topic, parsed, scope, submissionSearch, remote, result.offline)) return;
       } else if (!await prepareCodeRoots(rootTopics, parsed)) return;
@@ -7942,11 +7942,12 @@ async function sendMessage(text, opts = {}) {
     } catch {}
   }
   const availability = opts.retryContext ? null : await checkAttachedFiles(topic, stagedFiles);
-  const _topicMemoryForSend = await _topicMemoryStateForSend(
+  const remoteMemoryTarget = (await _acAgents())?.some(a => a.name === _effectiveAgent && a.destination);
+  const _topicMemoryForSend = remoteMemoryTarget ? {} : await _topicMemoryStateForSend(
     topic, _effectiveAgent, adhoc, !opts.retryContext && stagedFiles.some(file => file.selected !== false),
   );
-  const _includeTopicMemory = opts.retryContext?.mem ?? (_topicMemoryForSend.selected
-    && !hasPendingCartMemory({ topic, agent: _effectiveAgent, adhoc }, _topicMemoryForSend.revision));
+  const _includeTopicMemory = !remoteMemoryTarget && (opts.retryContext?.mem ?? (_topicMemoryForSend.selected
+    && !hasPendingCartMemory({ topic, agent: _effectiveAgent, adhoc }, _topicMemoryForSend.revision)));
   let _contextIds;
   let _attachedFiles;
   if (opts.retryContext) {
@@ -18115,7 +18116,7 @@ async function prepareCodeRoots(topics, parsed) {
   return true;
 }
 
-async function remoteCodeRoots(remote, topic, payload) {
+async function remoteTopicRequest(remote, topic, payload) {
   const query = new URLSearchParams({ alias: remote.name, destination: remote.destination });
   const response = await fetch(`/topics/${encodeURIComponent(topic)}/remote-code-roots?${query}`, {
     method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload),
@@ -18123,6 +18124,11 @@ async function remoteCodeRoots(remote, topic, payload) {
   const data = await response.json();
   if (response.status === 503 && payload.action === 'check') return { offline: true };
   if (!response.ok || data.error) throw new Error(data.error || 'Remote code root setup failed.');
+  if (payload.action.startsWith('memory_')) {
+    if (payload.action === 'memory_read' && data.unsupported) return data;
+    if (typeof data.content !== 'string' || data.unsupported) throw new Error('Remote memory unavailable.');
+    return data;
+  }
   if (payload.action !== 'suggest' && typeof data.missing !== 'boolean') {
     throw new Error('Unexpected remote code root response.');
   }
@@ -18145,7 +18151,7 @@ function suggestRemoteFolders(paths, remote, topic) {
     timer = setTimeout(async () => {
       if (!paths.isConnected || paths.disabled) return;
       try {
-        const data = await remoteCodeRoots(remote, topic, { action: 'suggest', prefix });
+        const data = await remoteTopicRequest(remote, topic, { action: 'suggest', prefix });
         if (paths.value !== value) return;
         const before = start ? value.slice(0, start) + ' ' : '';
         list.replaceChildren(...data.paths.map(path => new Option(before + path)));
@@ -18197,7 +18203,7 @@ function showCodeRootsSetup(topic, parsed, submissionScope, submissionSearch, re
       for (const control of setupForm.elements) control.disabled = true;
       try {
         if (remote) {
-          await remoteCodeRoots(remote, topic, { action: payload.code_roots ? 'save' : 'skip', ...payload });
+          await remoteTopicRequest(remote, topic, { action: payload.code_roots ? 'save' : 'skip', ...payload });
         } else {
           await saveCodeRootsDecision(topic, payload);
         }
@@ -18222,7 +18228,7 @@ function showCodeRootsSetup(topic, parsed, submissionScope, submissionSearch, re
       error.textContent = 'Waiting for the remote host. Retrying automatically…';
       const check = async () => {
         try {
-          const result = await remoteCodeRoots(remote, topic, { action: 'check' });
+          const result = await remoteTopicRequest(remote, topic, { action: 'check' });
           if (!setupForm.isConnected) return;
           if (result.offline) retry = setTimeout(check, 5000);
           else if (!result.missing) close(true);
@@ -20960,13 +20966,19 @@ const _memorySelectionOverrides = {};
 const pendingCartContextByRoute = new Map();
 const pendingAttachmentCounts = new Map();
 const pendingAttachmentsByRoute = new Map();
-let _editingMemoryTopic = null;
+let memoryEdit = null;
 
 function updateMemoryTokenCount() {
   const n = Math.ceil((memoryEditor.value || '').length / 4);
   memoryTokenCount.textContent = n > 0 ? ` · ~${fmtNum(n)} tokens` : '';
 }
-memoryEditor.addEventListener('input', updateMemoryTokenCount);
+memoryEditor.addEventListener('input', () => {
+  updateMemoryTokenCount();
+  if (memoryEdit && !memorySaveBtn.disabled) {
+    memorySaveBtn.textContent = 'Save';
+    memoryPath.textContent = memoryEdit.path;
+  }
+});
 
 function escapeHtml(s) {
   return String(s || '').replace(/[&<>"']/g, ch => ({
@@ -21449,7 +21461,9 @@ async function refreshRouteTurnCounts(route, opts = {}) {
 }
 
 function _topicMemoryState(target = null) {
-  const { topic, agent, adhoc } = target || _currentContextTarget();
+  const { topic, agent, adhoc, loopRoute } = target || _currentContextTarget();
+  const remote = _agentsCache?.find(a => a.name === agent && a.destination);
+  if (remote) return { topic, remote, unused: adhoc || !!loopRoute, selected: false, exists: false };
   const meta = _getMemoryMeta(topic);
   const session = _getSessionMeta(topic, agent);
   const exists = !!(meta.exists && (meta.content || '').trim());
@@ -21745,6 +21759,30 @@ function _attachedFileStatus(file, sessionPaths) {
   return { text: file.used ? 'Used' : file.otherTopic ? 'Other topic' : '', checked: file.selected !== false, disabled: false };
 }
 
+let remotePreview = null;
+
+function remoteMemoryRow({ remote, topic, unused }) {
+  const host = remote.destination.split('/')[0];
+  const key = JSON.stringify([remote.name, remote.destination, topic]);
+  if (!unused && remotePreview?.key !== key) {
+    const preview = remotePreview = { key, text: 'Loading…' };
+    remoteTopicRequest(remote, topic, { action: 'memory_read' }).then(data => {
+      preview.unused = data.unsupported;
+      preview.text = data.content?.trim().replace(/\s+/g, ' ').slice(0, 90) || 'No memory yet';
+    }).catch(err => {
+      preview.text = err.message;
+    }).finally(() => {
+      if (remotePreview === preview && pinPanel.classList.contains('open')) renderPinPanel();
+    });
+  }
+  const skipped = unused || remotePreview?.unused;
+  return `<div class="memory-item">
+    <span class="pin-item-tag" title="${escapeHtml(host)}" ${skipped ? '' : 'data-memory-edit="1"'}>Remote · ${escapeHtml(host)}</span>
+    <span class="memory-item-preview" ${skipped ? '' : 'data-memory-edit="1"'}>Topic memory · ${skipped ? 'Not used' : escapeHtml(remotePreview.text)}</span>
+    <label class="pin-item-checkbox-slot"><input class="pin-item-checkbox" type="checkbox" disabled aria-label="Local memory is not sent"></label>
+  </div>`;
+}
+
 function renderPinPanel() {
   const items = getPinnedItems();
   const listEl = document.getElementById('pin-panel-list');
@@ -21769,20 +21807,25 @@ function renderPinPanel() {
   if (clearBtn) clearBtn.disabled = mergedItems.length === 0 && !(adhoc && lookback > 0);
   let html = '';
   const memoryState = _topicMemoryState();
-  const memoryStatus = _memoryStatus(memoryState);
-  const preview = memoryState.exists
-    ? (memoryState.meta.content || '').trim().replace(/\s+/g, ' ').slice(0, 90)
-    : 'No memory yet';
-  const memoryLocked = memoryState.pending || (memoryState.injected && !memoryState.selected);
-  const memoryControl = memoryState.exists
-    ? `<label class="pin-item-checkbox-slot"><input class="pin-item-checkbox" data-memory-select type="checkbox" aria-label="Include topic memory in next send${memoryStatus.text ? ` · ${memoryStatus.text}` : ''}"${memoryState.selected || memoryLocked ? ' checked' : ''}${memoryLocked ? ' disabled' : ''}></label>`
-    : '<button class="pin-item-toggle" data-memory-add type="button">Add</button>';
-  html += `<div class="memory-item">
-    <span class="pin-item-tag">#${escapeHtml(memoryState.topic)}</span>
-    <span class="memory-item-preview" data-memory-edit="1">Topic memory · ${escapeHtml(preview)}</span>
-    <span class="memory-item-status ${memoryStatus.cls}"${memoryStatus.text ? '' : ' hidden'}>${memoryStatus.text}</span>
-    ${memoryControl}
-  </div>`;
+  if (memoryState.remote) {
+    html += remoteMemoryRow(memoryState);
+  } else {
+    remotePreview = null;
+    const memoryStatus = _memoryStatus(memoryState);
+    const preview = memoryState.exists
+      ? (memoryState.meta.content || '').trim().replace(/\s+/g, ' ').slice(0, 90)
+      : 'No memory yet';
+    const memoryLocked = memoryState.pending || (memoryState.injected && !memoryState.selected);
+    const memoryControl = memoryState.exists
+      ? `<label class="pin-item-checkbox-slot"><input class="pin-item-checkbox" data-memory-select type="checkbox" aria-label="Include topic memory in next send${memoryStatus.text ? ` · ${memoryStatus.text}` : ''}"${memoryState.selected || memoryLocked ? ' checked' : ''}${memoryLocked ? ' disabled' : ''}></label>`
+      : '<button class="pin-item-toggle" data-memory-add type="button">Add</button>';
+    html += `<div class="memory-item">
+      <span class="pin-item-tag">#${escapeHtml(memoryState.topic)}</span>
+      <span class="memory-item-preview" data-memory-edit="1">Topic memory · ${escapeHtml(preview)}</span>
+      <span class="memory-item-status ${memoryStatus.cls}"${memoryStatus.text ? '' : ' hidden'}>${memoryStatus.text}</span>
+      ${memoryControl}
+    </div>`;
+  }
 
   if (mergedItems.length) {
     html += `<div class="pin-section-label">Pinned</div>`;
@@ -21854,7 +21897,7 @@ function renderPinPanel() {
   listEl.querySelectorAll('[data-memory-edit]').forEach(el => {
     el.addEventListener('mousedown', e => {
       e.preventDefault();
-      openMemoryEditor(memoryState.topic);
+      openMemoryEditor(memoryState.topic, memoryState.remote);
     });
   });
   listEl.querySelector('[data-memory-add]')?.addEventListener('click', () => openMemoryEditor(memoryState.topic));
@@ -21911,22 +21954,32 @@ function renderPinPanel() {
   });
 }
 
-async function openMemoryEditor(topic) {
-  _editingMemoryTopic = topic;
+async function openMemoryEditor(topic, remote = null) {
+  const edit = memoryEdit = { topic, remote };
   closePinPanel();
-  memoryTitle.textContent = `Topic memory · #${topic}`;
+  memorySaveBtn.disabled = memoryEditor.disabled = true;
+  memorySaveBtn.textContent = 'Save';
+  memoryTitle.textContent = `Topic memory · #${_memoryRootTopic(topic)}` +
+    (remote ? ` · Remote · ${remote.destination.split('/')[0]}` : '');
   memoryEditor.value = 'Loading...';
-  memoryPath.textContent = `~/.squid/context/topics/${topic}/memory.md`;
+  memoryPath.textContent = `~/.squid/context/topics/${_memoryRootTopic(topic)}/memory.md`;
   memoryTokenCount.textContent = '';
   memoryModal.classList.add('open');
   try {
-    const data = await fetch(`/topics/${encodeURIComponent(topic)}/memory/squid/seed`, { method: 'POST' }).then(r => r.json());
-    _cacheMemoryMeta(topic, data);
+    const data = remote
+      ? await remoteTopicRequest(remote, topic, { action: 'memory_read' })
+      : await fetch(`/topics/${encodeURIComponent(topic)}/memory/squid/seed`, { method: 'POST' }).then(r => r.json());
+    if (memoryEdit !== edit) return;
+    if (data.unsupported || typeof data.content !== 'string') throw new Error('Memory unavailable');
+    if (!remote) _cacheMemoryMeta(topic, data);
+    memorySaveBtn.disabled = memoryEditor.disabled = false;
     memoryEditor.value = data.content || '';
-    memoryPath.textContent = data.path || `~/.squid/context/topics/${topic}/memory.md`;
+    edit.path = memoryPath.textContent = data.path || memoryPath.textContent;
     updateMemoryTokenCount();
     memoryEditor.focus();
-  } catch {
+  } catch (err) {
+    if (memoryEdit !== edit) return;
+    memoryPath.textContent = err.message;
     memoryEditor.value = '';
     updateMemoryTokenCount();
   }
@@ -21934,47 +21987,64 @@ async function openMemoryEditor(topic) {
 
 function closeMemoryEditor() {
   memoryModal.classList.remove('open');
-  _editingMemoryTopic = null;
+  memoryEdit = null;
 }
 
 async function saveMemoryEditor() {
-  if (!_editingMemoryTopic) return;
-  const topic = _editingMemoryTopic;
+  if (!memoryEdit || memorySaveBtn.disabled) return;
+  const edit = memoryEdit;
+  const { topic, remote } = edit;
   const oldRevision = _memoryRevision(_knownMemoryMeta(topic));
+  const content = memoryEditor.value;
   const idleLabel = 'Save';
   memorySaveBtn.disabled = true;
   memorySaveBtn.textContent = 'Saving...';
-  memoryPath.textContent = `~/.squid/context/topics/${topic}/memory.md`;
+  memoryPath.textContent = `~/.squid/context/topics/${_memoryRootTopic(topic)}/memory.md`;
   try {
-    const res = await fetch(`/topics/${encodeURIComponent(topic)}/memory`, {
-      method: 'PUT',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ content: memoryEditor.value }),
-    });
-    const data = await res.json().catch(() => ({}));
-    if (!res.ok) throw new Error(data.error || `Save failed (${res.status})`);
-    if (_memoryRevision(data) !== oldRevision) {
-      _clearMemorySelectionOverridesForTree(topic);
+    let data;
+    if (remote) {
+      data = await remoteTopicRequest(remote, topic, { action: 'memory_write', content });
+      remotePreview = null;
+      if (pinPanel.classList.contains('open')) renderPinPanel();
+      if (memoryEdit !== edit) return;
+    } else {
+      const res = await fetch(`/topics/${encodeURIComponent(topic)}/memory`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ content }),
+      });
+      data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.error || `Save failed (${res.status})`);
+      if (_memoryRevision(data) !== oldRevision) {
+        _clearMemorySelectionOverridesForTree(topic);
+      }
+      _cacheMemoryMeta(topic, data);
+      if (memoryEdit !== edit) return;
     }
-    _cacheMemoryMeta(topic, data);
-    memoryPath.textContent = `${data.path || `~/.squid/context/topics/${topic}/memory.md`} · saved`;
-    memorySaveBtn.textContent = 'Saved';
+    const unchanged = memoryEditor.value === content;
+    edit.path = data.path || edit.path || memoryPath.textContent;
+    memoryPath.textContent = unchanged ? `${edit.path} · saved` : edit.path;
+    memorySaveBtn.textContent = unchanged ? 'Saved' : idleLabel;
     updatePinCount();
-    if (pinPanel.classList.contains('open')) renderPinPanel();
+    if (!remote && pinPanel.classList.contains('open')) renderPinPanel();
   } catch (err) {
+    if (memoryEdit !== edit) return;
     memoryPath.textContent = err?.message || 'Save failed';
     memorySaveBtn.textContent = idleLabel;
   } finally {
+    if (memoryEdit !== edit) return;
     memorySaveBtn.disabled = false;
     if (memorySaveBtn.textContent === 'Saved') {
       setTimeout(() => {
-        if (!memorySaveBtn.disabled) memorySaveBtn.textContent = idleLabel;
+        if (memoryEdit === edit && !memorySaveBtn.disabled) memorySaveBtn.textContent = idleLabel;
       }, 1200);
     }
   }
 }
 
 function openPinPanel() {
+  remotePreview = null;
+  if (!_agentsCache) _acAgents().then(refreshContextCartUi);
   updateInContextMarkers();
   renderPinPanel();
   pinPanel.classList.add('open');

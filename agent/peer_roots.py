@@ -1,4 +1,4 @@
-"""First-use code root decisions for direct shared peer chats."""
+"""Topic memory and first-use code root decisions for direct shared peer chats."""
 import asyncio
 import json
 from pathlib import Path
@@ -7,6 +7,7 @@ import ssl
 from websockets.exceptions import ConnectionClosed
 
 from . import memory, remote_squid as peer, stats_db as db
+from . import topic_provider_policy as provider_policy
 from .topics import normalize_topic_slug
 
 
@@ -46,6 +47,20 @@ async def respond(request, recheck):
         raise PermissionError
     topic = normalize_topic_slug(request["topic"])
     action = request["action"]
+    if action in ("memory_read", "memory_write"):
+        recheck()
+        if action == "memory_write":
+            content = request["content"]
+            if not isinstance(content, str):
+                raise ValueError
+            try:
+                provider_policy.rule_from_memory(content)
+            except provider_policy.InvalidPolicy as exc:
+                return {"error": str(exc)}
+            data = memory.write_topic_memory(topic, content)
+        else:
+            data = memory.read_topic_memory(topic)
+        return {key: data[key] for key in ("topic", "content", "path")}
     if action == "suggest":
         try:
             paths = await asyncio.to_thread(suggestions, request["prefix"])
@@ -83,6 +98,8 @@ async def relay(topic, alias, destination, payload):
     provider = record.get("providers", {}).get(agent)
     with db._connection() as conn:
         if not peer.shared_chat(conn, record, endpoint, topic, uid, provider):
+            if payload["action"] == "memory_read":
+                return {"unsupported": True}
             if payload["action"] != "check":
                 raise PermissionError
             return {"missing": False}
@@ -111,6 +128,8 @@ async def relay(topic, alias, destination, payload):
         recheck()
         if hello.get("v") != 1 or hello.get("epoch") != record["epoch"]:
             raise PermissionError
+        if payload["action"] in ("memory_read", "memory_write") and hello.get("topic_memory") is not True:
+            return {"error": "Remote memory unavailable. Check host version and pairing."}
         if hello.get("root_setup") is not True:
             return {"error": "Update the remote Squid host to enable code root setup."}
         await ws.send(json.dumps({"root_setup": dict(payload, topic=topic, agent=agent, uid=uid, provider=provider)}))

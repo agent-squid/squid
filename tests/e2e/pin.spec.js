@@ -1235,6 +1235,9 @@ test('topic memory editor saves and refreshes preview', async ({ page }) => {
     json: { session_id: null, cwd: null },
   }));
 
+  await page.route('**/topics/squid/memory/squid/seed', r => r.fulfill({
+    json: { topic: 'squid', exists: true, content: '', path: '~/.squid/context/topics/squid/memory.md' },
+  }));
   let savedContent = '';
   await page.route('**/topics/squid/memory', async route => {
     if (route.request().method() === 'PUT') {
@@ -1307,7 +1310,7 @@ test('dotted subtopic memory save refreshes memory state across its topic tree',
       _memorySelectionOverrides[`${topic}@claude:session`] = false;
       _sessionLookupCache[`${topic}@claude`] = { session_id: 'sid-old', memory_revision: 'rev-old', loading: false };
     }
-    _editingMemoryTopic = 'squid.experiment';
+    memoryEdit = { topic: 'squid.experiment' };
     document.getElementById('memory-editor').value = 'Updated from sub-topic.';
 
     await saveMemoryEditor();

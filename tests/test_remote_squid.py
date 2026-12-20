@@ -214,6 +214,9 @@ uvicorn.main()
                 assert response.is_success, response.text
                 return response.json()
             assert setup("one.feature", "check") == {"missing": True}
+            assert setup("notes.child", "memory_write", content="Desktop only")["content"] == "Desktop only"
+            assert setup("notes", "memory_read")["content"] == "Desktop only"
+            assert client.get("/topics/notes/memory").json()["content"] == ""
             assert setup("one", "save", code_roots=[str(tmp_path)]) == {"missing": False}
             assert setup("one.feature", "check") == {"missing": False}
             for name in ("two", "sequence", "fail", "cancel"):

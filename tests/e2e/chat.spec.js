@@ -5706,3 +5706,80 @@ test('remote setup notice follows the composer route and preserves the draft', a
   await expect(notice).toBeHidden();
   await expect(page.locator('#input')).toHaveValue('Hello');
 });
+
+test('remote topic memory previews and saves on the selected desktop', async ({ page }) => {
+  await mockBackend(page);
+  await page.route('**/config/agents', r => r.fulfill({ json: [
+    { name: 'deskbot', harness: 'squid', destination: 'desktop:443/bot' },
+  ] }));
+  let content = '';
+  await page.route('**/topics/project.feature/remote-code-roots?*', r => {
+    const body = r.request().postDataJSON();
+    if (body.action === 'check') return r.fulfill({ json: { missing: false } });
+    if (body.action === 'memory_write') content = body.content;
+    return r.fulfill({ json: { content, topic: 'project', path: '~/project/memory.md' } });
+  });
+  const chat = holdChat(page);
+  await page.goto('/');
+  await page.evaluate(() => setTopicChip('project.feature', 'deskbot', false));
+  await page.click('#pin-btn');
+  const row = page.locator('#pin-panel-list .memory-item');
+  await expect(row).toContainText('Remote · desktop:443');
+  await expect(row).toContainText('No memory yet');
+  await expect(row.locator('input')).toBeDisabled();
+  await row.locator('.memory-item-preview').click();
+  await expect(page.locator('#memory-modal-title')).toContainText('Remote · desktop:443');
+  await page.fill('#memory-editor', 'Desktop only');
+  await page.click('#memory-save');
+  await expect(page.locator('#memory-save')).toHaveText('Saved');
+  expect(content).toBe('Desktop only');
+  await page.click('#memory-modal-close');
+  await page.click('#pin-btn');
+  await expect(row).toContainText('Desktop only');
+  await page.click('#pin-btn');
+  const sent = page.waitForRequest(r => r.url().endsWith('/chat'));
+  await sendMsg(page, 'Hello');
+  expect((await sent).postDataJSON().include_topic_memory).toBeUndefined();
+  await chat.fulfill(sse(META, DONE));
+});
+
+test('delayed remote saves keep newer drafts unsaved and refresh a reopened cart', async ({ page }) => {
+  await mockBackend(page);
+  await page.route('**/config/agents', r => r.fulfill({ json: [
+    { name: 'deskbot', harness: 'squid', destination: 'desktop:443/bot' },
+  ] }));
+  let content = 'Original';
+  let pending;
+  await page.route('**/topics/project/remote-code-roots?*', route => {
+    const body = route.request().postDataJSON();
+    if (body.action === 'memory_write') {
+      pending = () => {
+        content = body.content;
+        return route.fulfill({ json: { content } });
+      };
+      return;
+    }
+    return route.fulfill({ json: { content } });
+  });
+  await page.goto('/');
+  await page.evaluate(() => setTopicChip('project', 'deskbot', false));
+  await page.click('#pin-btn');
+  const preview = page.locator('#pin-panel-list .memory-item-preview');
+  await expect(preview).toContainText('Original');
+  await preview.click();
+  await page.fill('#memory-editor', 'First save');
+  await page.click('#memory-save');
+  await expect.poll(() => !!pending).toBe(true);
+  await page.fill('#memory-editor', 'Newer draft');
+  await pending();
+  pending = null;
+  await expect(page.locator('#memory-save')).toHaveText('Save');
+  await expect(page.locator('#memory-path')).not.toContainText('saved');
+  await page.click('#memory-save');
+  await expect.poll(() => !!pending).toBe(true);
+  await page.click('#memory-modal-close');
+  await page.click('#pin-btn');
+  await expect(preview).toContainText('First save');
+  await pending();
+  await expect(preview).toContainText('Newer draft');
+});

@@ -409,6 +409,13 @@ session. The local host records the transcript. Closing the laptop leaves
 accepted work running. On reconnect or restart, local Squid retrieves the
 missing events or the saved answer. Files stay on the remote host.
 
+For direct shared chats, open the context cart and click **Topic memory**
+to view or edit the selected host’s full `memory.md`, including its Squid
+settings. Both hosts need remote memory support. The existing full pairing
+allows edits. The last save wins across all agents and subtopics under that
+root on that host. Local memory stays separate. If the host is offline,
+retry when connected. Ad hoc and legacy remote chats skip topic memory.
+
 With a remote alias selected, use `/login claude` or `/login codex` to sign in
 on the execution host. Both hosts need remote login support. The same paired
 key that lets you prompt the agent can change its subscription login, which
