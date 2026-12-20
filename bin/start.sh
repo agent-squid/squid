@@ -56,10 +56,8 @@ LOG_FILE="$SQUID_HOME/logs/server.log"
 BOOT_LOG="$SQUID_HOME/logs/boot.log"
 
 print_pairing_link() {
-  echo "Browser pairing link (single use, expires in 5 minutes):"
-  (cd "$ROOT" && "$VENV/bin/python" -c 'from agent.instance_auth import pair_browser_cli; pair_browser_cli([])')
-  echo "If it expires, run the pairing command again on the Squid host:"
-  printf '  (cd %q && %q -m agent.server pair-browser)\n' "$ROOT" "$VENV/bin/python"
+  bash "$SCRIPT_DIR/pair-browser.sh"
+  printf 'If it expires, run %q on the Squid host.\n' "$SCRIPT_DIR/pair-browser.sh"
   echo "Use /remote in the paired browser to add a Tailscale device."
 }
 

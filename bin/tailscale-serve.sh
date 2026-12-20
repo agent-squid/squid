@@ -77,7 +77,7 @@ print('1' if ip_ready else '0')
   # port (the bug this --tcp switch fixes). `tailscale serve --tcp` on a
   # port already serving --http fails outright rather than replacing it, so
   # clear it first — best-effort, errors (no such rule) are expected here.
-  [[ "$IP_READY" == "1" ]] || tailscale serve "--http=${PORT}" off &>/dev/null
+  [[ "$IP_READY" == "1" ]] || tailscale serve "--http=${PORT}" off &>/dev/null || true
   if [[ "$IP_READY" == "1" ]] || tailscale serve --bg --tcp="${PORT}" "tcp://127.0.0.1:${PORT}" 2>/dev/null; then
     [[ -n "$TS_IP" ]] && echo "tailscale serve: http://${TS_IP}:${PORT}/"
   else

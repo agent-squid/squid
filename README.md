@@ -220,7 +220,8 @@ or a localhost URL through an SSH tunnel.
 
 1. Open the pairing link printed by Squid at startup in a browser on the host.
    Each link works once and expires after five minutes. To get a fresh link, run
-   `agentsquid pair-browser` as the same OS user who runs Squid. The resulting
+   `agentsquid pair-browser` as the same OS user who runs Squid. From a source
+   checkout, `./bin/pair-browser.sh` prints both the link and the key. The resulting
    browser session lasts up to 30 days.
 2. To pair a phone or tablet, connect it to your tailnet. In the paired
    browser, type `/remote`, select **Tailscale**, and click **Generate pairing
