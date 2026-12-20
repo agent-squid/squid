@@ -6124,15 +6124,19 @@ function terminalLoginUrl(buffer, endpoint, required, start = 0) {
     let url = lines[i].slice(offset).match(/^[^\s<>"│┃]+/)[0];
     let end = i;
     while (end + 1 < lines.length && url.length < 8192) {
-      if (!required.length && endpoint.test(url)) break;
+      if (Array.isArray(required) && !required.length && endpoint.test(url)) break;
       const next = lines[end + 1];
       if (!/^[A-Za-z0-9._~/?&=%+*-]+$/.test(next) || /^[-_]{3,}$/.test(next)) break;
       url += next;
       end++;
     }
     if (end === active || !endpoint.test(url)) continue;
-    const params = new URL(url).searchParams;
-    if (required.every(key => params.get(key))) return url;
+    if (typeof required === 'function') {
+      if (required(url)) return url;
+    } else {
+      const params = new URL(url).searchParams;
+      if (required.every(key => params.get(key))) return url;
+    }
   }
   return null;
 }
@@ -6140,8 +6144,18 @@ function terminalLoginUrl(buffer, endpoint, required, start = 0) {
 const claudeLoginEndpoint = /^https:\/\/(?:(?:claude\.ai|platform\.claude\.com|console\.anthropic\.com)\/|claude\.com\/cai\/)oauth\/authorize\/?\?/i;
 const claudeLoginParams = ['client_id', 'code_challenge', 'state'];
 
+function validClaudeLoginUrl(url) {
+  if (!claudeLoginEndpoint.test(url) || /[\s\x00-\x1f]/.test(url)) return false;
+  const { search, searchParams } = new URL(url);
+  // Keep partial multi-field OAuth output out of the compact token fallback.
+  if (claudeLoginParams.some(key => searchParams.has(key))) {
+    return claudeLoginParams.every(key => searchParams.get(key));
+  }
+  return /^\?(?:[\w.-]+=)?[\w~-]{16,}={0,2}$/.test(search);
+}
+
 function claudeWebPrompt(buffer) {
-  const url = terminalLoginUrl(buffer, claudeLoginEndpoint, claudeLoginParams);
+  const url = terminalLoginUrl(buffer, claudeLoginEndpoint, validClaudeLoginUrl);
   return { url, code: null, success: false };
 }
 
@@ -6363,10 +6377,7 @@ async function openAuthPanel(harness, onSuccessRetry, opts = {}) {
   let lastClaudeTextUrl = null;
   if (claudeLogin) term.parser.registerOscHandler(8, data => {
     const url = data.slice(data.indexOf(';') + 1);
-    if (data.includes(';') && claudeLoginEndpoint.test(url) && !/[\s\x00-\x1f]/.test(url)) {
-      const params = new URL(url).searchParams;
-      if (claudeLoginParams.every(key => params.get(key))) pendingClaudeLink = url;
-    }
+    if (data.includes(';') && validClaudeLoginUrl(url)) pendingClaudeLink = url;
     return false;
   });
   if (deviceLogin) term.onWriteParsed(() => {

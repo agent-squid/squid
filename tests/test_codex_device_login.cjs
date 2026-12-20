@@ -88,6 +88,21 @@ test('Claude links survive hard wraps and partial terminal updates', () => {
   assert.equal(read(url.replace('claude.com', 'claude.com@evil.test')), null);
 });
 
+test('compact Claude links are independent of prompt wording and token field name', () => {
+  const ctx = vm.createContext({ URL }); vm.runInContext(parser, ctx);
+  const base = 'https://claude.ai/oauth/authorize?';
+  for (const prefix of ['z-', 'z=', 'ticket=', '']) {
+    const url = base + prefix + 'abcDEF0123456789_-abcdefghijklmnop';
+    assert.ok(ctx.validClaudeLoginUrl(url));
+    const rows = [['→ ' + url.slice(0, 51)], [url.slice(51)], ['Enter response >']];
+    assert.equal(ctx.claudeWebPrompt(buffer(rows)).url, url);
+    assert.equal(ctx.claudeWebPrompt({...buffer(rows), baseY: 0, cursorY: 1}).url, null);
+  }
+  for (const query of ['', 'z=abc', 'state=abcdefghijklmnop', 'next=https://evil.test']) {
+    assert.equal(ctx.validClaudeLoginUrl(base + query), false);
+  }
+});
+
 test('Claude code submission preserves the full code, clears it after sending, and rejects terminal controls', async () => {
   const submitSource = source.slice(source.indexOf('  claudeCodeSubmit.onclick = '), source.indexOf('  claudeCodeInput.onkeydown = '));
   const term = {}; const session = {id:'claude-session',term,running:true};
