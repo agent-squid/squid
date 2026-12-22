@@ -25194,8 +25194,17 @@ function _addZoomControls(container, label, subject, expand) {
     return button;
   }
 
+  const fileImage = container.classList.contains('fv-image-preview');
+  let frame = null;
   function updateView() {
-    canvas.style.transform = `translate(${x}px, ${y}px) scale(${zoom / 100})`;
+    if (fileImage) {
+      if (frame === null) frame = requestAnimationFrame(() => {
+        frame = null;
+        canvas.style.transform = `translate3d(${x}px, ${y}px, 0) scale(${zoom / 100})`;
+      });
+    } else {
+      canvas.style.transform = `translate(${x}px, ${y}px) scale(${zoom / 100})`;
+    }
     zoomOut.disabled = zoom <= 50;
     zoomIn.disabled = zoom >= 400;
     if (expand) container.classList.toggle('has-adjusted-view', zoom !== 100 || x !== 0 || y !== 0);
@@ -25234,6 +25243,16 @@ function _addZoomControls(container, label, subject, expand) {
       .setAttribute('aria-haspopup', 'dialog');
   }
 
+  function finishPan() {
+    drag = null;
+    viewport.classList.remove('is-panning');
+  }
+  if (fileImage) {
+    // A pinch takes over from the first finger's drag until the next gesture.
+    container.addEventListener('touchstart', event => {
+      if (drag && event.touches.length > 1) finishPan();
+    }, { passive: true });
+  }
   viewport.addEventListener('pointerdown', event => {
     if (!panEnabled || drag || event.button !== 0) return;
     viewport.setPointerCapture(event.pointerId);
@@ -25247,9 +25266,7 @@ function _addZoomControls(container, label, subject, expand) {
     updateView();
   });
   viewport.addEventListener('lostpointercapture', event => {
-    if (event.pointerId !== drag?.id) return;
-    drag = null;
-    viewport.classList.remove('is-panning');
+    if (event.pointerId === drag?.id) finishPan();
   });
 
   const arrows = new Map([

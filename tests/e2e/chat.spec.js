@@ -2512,8 +2512,25 @@ Use $HOME/.config:$PATH. Prices $5 and $10.` + '\n\n`$x$`\n\n```tex\n$$z$$\n```'
     await viewer.getByRole('button', { name: 'Zoom in' }).click();
     const canvas = viewer.locator('.media-zoom-viewport > div');
     await expect(canvas).toHaveCSS('transform', 'matrix(1.25, 0, 0, 1.25, 0, 0)');
+    await canvas.evaluate(element => {
+      for (const key of ['ArrowRight', 'ArrowDown', 'ArrowRight']) {
+        element.parentElement.dispatchEvent(new KeyboardEvent('keydown', { key }));
+      }
+    });
+    await expect(canvas).toHaveCSS('transform', 'matrix(1.25, 0, 0, 1.25, 64, 32)');
     await viewer.getByRole('button', { name: 'Reset image view' }).click();
     await expect(canvas).toHaveCSS('transform', 'matrix(1, 0, 0, 1, 0, 0)');
+
+    await viewer.getByRole('button', { name: 'Pan image' }).click();
+    const cdp = await page.context().newCDPSession(page);
+    const box = await canvas.boundingBox();
+    const point = (id, dx) => ({ id, x: box.x + box.width / 2 + dx, y: box.y + box.height / 2 });
+    const touch = (type, ...touchPoints) => cdp.send('Input.dispatchTouchEvent', { type, touchPoints });
+    await touch('touchStart', point(1, -40));
+    await touch('touchStart', point(1, -40), point(2, 40));
+    await touch('touchMove', point(1, -80), point(2, 80));
+    await touch('touchEnd');
+    await expect(canvas).toHaveCSS('transform', 'matrix(2, 0, 0, 2, 0, 0)', { timeout: 2000 });
   });
 
   test('GitDiff file-open control is visible for mjs text diffs', async ({ page }) => {
