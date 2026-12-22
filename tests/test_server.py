@@ -3618,18 +3618,3 @@ def test_disabled_remote_alias_keeps_inventory_color(monkeypatch):
     alias = server._public_agent_map(inventory=True)["desk_worker"]
     assert alias["provider_color"] == "#123456"
     assert alias["enabled"] is False
-
-
-def test_edit_queued_command_checks_prompt_and_rejects_stale_saves():
-    def edit(prompt):
-        return asyncio.run(server.run_cmd(server.CmdRequest(
-            command="edit_queued", topic="squid", msg_id=42, original_prompt="old", prompt=prompt,
-        )))
-
-    with patch.object(server.dispatcher, "edit_queued", side_effect=[True, False]) as update:
-        for invalid in (" ", "!ls", "/clear"):
-            assert edit(invalid).status_code == 400
-        update.assert_not_called()
-        assert edit("new").status_code == 200
-        update.assert_called_once_with("squid", 42, "old", "new")
-        assert edit("stale").status_code == 409

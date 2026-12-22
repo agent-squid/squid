@@ -2137,37 +2137,6 @@ def insert_user_message(
         return cur.lastrowid
 
 
-def edit_pending_prompt(msg_id: int, original: str, prompt: str, runtime: str) -> Optional[str]:
-    with _connection() as conn:
-        row = conn.execute(
-            """SELECT u.id, u.topic, u.agent, u.context FROM chat_messages a
-               JOIN chat_messages u ON u.id=a.reply_to
-               WHERE a.id=? AND a.status='pending' AND a.role='assistant'
-               AND u.role='user' AND u.source='human' AND u.flow_run_id IS NULL AND u.content=?
-               AND NOT EXISTS (SELECT 1 FROM continuations c WHERE c.parent_id=a.id AND c.loop_passes>0)""",
-            (msg_id, original),
-        ).fetchone()
-        if not row:
-            return None
-        context = json.loads(row["context"] or "{}")
-        paths = context.get("attached_paths", []) if isinstance(context, dict) else []
-        suffix = "\n\nFiles:\n" + "\n".join(f"- {path}" for path in paths) if paths else ""
-        # Keep context blocks and file paths intact even if they contain the same text.
-        if not runtime.endswith(original + suffix):
-            return None
-        changed = conn.execute(
-            """UPDATE chat_messages SET content=? WHERE id=? AND content=?
-               AND EXISTS (SELECT 1 FROM chat_messages WHERE id=? AND status='pending')""",
-            (prompt, row["id"], original, msg_id),
-        )
-        if not changed.rowcount:
-            return None
-        _insert_realtime_event(conn, "message.changed", row["topic"], row["agent"], row["id"], None, {
-            "id": row["id"], "role": "user", "status": "done", "content": prompt,
-        })
-        return runtime.removesuffix(original + suffix) + prompt + suffix
-
-
 def insert_assistant_message(
     topic: str, agent: Optional[str],
     reply_to: int, adhoc: bool = False,

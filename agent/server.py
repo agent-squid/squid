@@ -878,12 +878,10 @@ def _codex_bearer_header(token: str) -> Optional[str]:
 
 
 class CmdRequest(BaseModel):
-    command: Literal["stop", "stopall", "deq", "list", "restart", "shutdown", "clear", "stop_msg", "edit_queued", "journal"]
+    command: Literal["stop", "stopall", "deq", "list", "restart", "shutdown", "clear", "stop_msg", "journal"]
     topic: str = "default"
     agent: Optional[str] = None
     adhoc: Optional[bool] = None
-    prompt: Optional[str] = None
-    original_prompt: Optional[str] = None
     pos: Optional[int] = None
     msg_id: Optional[int] = None
     upgrade: Optional[bool] = None
@@ -2125,14 +2123,6 @@ async def run_cmd(req: CmdRequest):
     topic = _normalize_topic_response(req.topic)
     if isinstance(topic, JSONResponse):
         return topic
-
-    if req.command == "edit_queued":
-        prompt = (req.prompt or "").strip()
-        if not req.msg_id or not req.original_prompt or not prompt or prompt.startswith(("!", "/")):
-            return JSONResponse({"error": "Enter a regular prompt."}, status_code=400)
-        if not dispatcher.edit_queued(topic, req.msg_id, req.original_prompt, prompt):
-            return JSONResponse({"error": "Prompt changed or is no longer editable."}, status_code=409)
-        return JSONResponse({"ok": True})
 
     if req.command == "stop_msg":
         drained = 0

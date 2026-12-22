@@ -4989,6 +4989,7 @@ input.addEventListener('input', () => {
 
 const composerImages = document.getElementById('composer-images');
 const composerSendButton = document.getElementById('send-btn');
+let startingPromptEdit = false;
 const pastedImages = new Set();
 const pasteImageTypes = new Set(['image/png', 'image/jpeg', 'image/gif', 'image/webp']);
 const pasteImageLimit = 10 * 1024 * 1024;
@@ -5058,7 +5059,7 @@ async function uploadPastedImages(images, topic, draftIsCurrent) {
 const pendingCodeRoots = new Set();
 form.addEventListener('submit', async (e) => {
   e.preventDefault();
-  if (uploadingPastedImages) return;
+  if (uploadingPastedImages || startingPromptEdit) return;
   endPromptSwipeHistory();
   reportComposerError('');
   // Resolve command availability before parseInput/parseCommand classify /pair.
@@ -7106,17 +7107,14 @@ async function sendMessage(text, opts = {}) {
     addPromptEdit(killBtn, () => ({
       id: msgId, topic, agent: resolvedAgent || agent, adhoc, lookback,
       prompt: thinkingPromptFullDiv.textContent, paths: _attachedFiles.map(file => file.path),
-      queued: detachedPolling ? null : queuePosition !== null && !remoteTurn,
     }), () => {
+      unregisterQueuedTurnHandler();
       userAborted = thinkingFrozen = true;
       turnStatus = 'cancelled';
       controller.abort();
       stopStatusFallback();
       void finalizeQuotaTracking();
       for (const row of [userBubble, userTimeEl, bubble, statsEl, completionTimestampEl]) row?.remove();
-    }, prompt => {
-      if (userBubble) userBubble.firstElementChild.lastChild.textContent = prompt;
-      return [bubble];
     });
   }
   addThinkingHeightButton(thinkingBubble);
@@ -10381,42 +10379,6 @@ function hiddenEditedTurn(item) {
     && readHistoryStorage(editedTurnsKey, []).includes(Number(item.id));
 }
 
-function editQueuedPrompt(parent, turn, saved) {
-  const editor = document.createElement('div');
-  editor.className = 'queued-editor';
-  editor.innerHTML = '<textarea rows="3" aria-label="Queued prompt"></textarea><button type="button" class="btn-ghost">Cancel</button><button type="button">Save</button>';
-  const field = editor.querySelector('textarea');
-  const [cancel, save] = editor.querySelectorAll('button');
-  field.value = turn.prompt;
-  cancel.onclick = () => editor.remove();
-  field.onkeydown = event => {
-    if (event.key === 'Escape') cancel.click();
-  };
-  save.onclick = async () => {
-    const prompt = field.value.trim();
-    if (!prompt) return;
-    save.disabled = cancel.disabled = field.disabled = true;
-    try {
-      const response = await fetch('/cmd', {
-        method: 'POST', headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ command: 'edit_queued', topic: turn.topic, msg_id: turn.id,
-          original_prompt: turn.prompt, prompt }),
-      });
-      const result = await response.json();
-      if (!response.ok || !result.ok) throw new Error(result.error || 'Unable to update queued prompt.');
-      saved(prompt);
-      editor.remove();
-      clearCancellationError(parent);
-      pollProcs();
-    } catch (error) {
-      save.disabled = cancel.disabled = field.disabled = false;
-      showCancellationError(parent, error);
-    }
-  };
-  parent.append(editor);
-  field.focus();
-}
-
 // The final GitDiff precedes promotion. WorktreeSync arrives after each
 // repository finishes, so keep Edit unavailable for the rest of the turn.
 function hideEditDuringPromotion(bubble, context) {
@@ -10432,41 +10394,24 @@ function hideEditDuringPromotion(bubble, context) {
   }
 }
 
-function addPromptEdit(stop, getTurn, onCancelled, onSaved) {
+function addPromptEdit(stop, getTurn, onCancelled) {
   const parent = stop.closest('.msg-thinking');
   const edit = document.createElement('button');
   edit.type = 'button';
   edit.className = 'thinking-edit-btn';
-  edit.title = 'Edit prompt (stops a running response)';
+  edit.title = 'Edit prompt (cancels this turn)';
   edit.setAttribute('aria-label', 'Edit prompt');
   // Google Material Symbols Outlined, edit (24px).
   edit.innerHTML = '<svg aria-hidden="true" width="1em" height="1em" viewBox="0 -960 960 960" fill="currentColor"><path d="M200-200h57l391-391-57-57-391 391v57Zm-80 80v-170l528-527q12-11 26.5-17t30.5-6q16 0 31 6t26 18l55 56q12 11 17.5 26t5.5 30q0 16-5.5 30.5T817-647L290-120H120Zm640-584-56-56 56 56Zm-141 85-28-29 57 57-29-28Z"/></svg>';
   stop.before(edit);
   edit.onclick = async () => {
-    const existing = parent.querySelector('.queued-editor textarea');
-    if (existing) return existing.focus();
     const turn = getTurn();
-    if (!turn.id || stop.disabled) return;
+    if (!turn.id || stop.disabled || startingPromptEdit || uploadingPastedImages) return;
+    startingPromptEdit = true;
     clearCancellationError(parent);
     edit.disabled = stop.disabled = true;
     try {
-      if (turn.queued == null) {
-        const response = await fetch('/queue');
-        if (!response.ok) throw new Error('Unable to check the queue.');
-        turn.queued = (await response.json()).some(row => Number(row.msg_id) === Number(turn.id));
-        if (!edit.isConnected) return;
-      }
-      if (turn.queued) {
-        editQueuedPrompt(parent, turn, prompt => {
-          for (const row of [parent, ...onSaved(prompt)]) {
-            row.querySelector('.history-prompt-full').textContent = prompt;
-            row.querySelector('.history-prompt-truncated').textContent = truncate(prompt, historyPromptTruncateLimit());
-          }
-          recordPrompt(formatPromptHistoryEntry(turn.topic, turn.agent, turn.adhoc, turn.lookback, prompt));
-        });
-        return;
-      }
-      const result = await cancelRealtimeMessage(turn.id, turn.topic, turn.agent, 'edit_prompt');
+      const result = await cancelRealtimeMessage(turn.id, turn.topic, turn.agent, 'edit_prompt', AbortSignal.timeout(10000));
       if (result.pending) showPendingCancellation(parent, turn.id);
       const signal = AbortSignal.timeout(result.pending ? 30000 : 5000);
       let status = await readTurnStatus(turn.id, { signal });
@@ -10506,9 +10451,11 @@ function addPromptEdit(stop, getTurn, onCancelled, onSaved) {
       }
       refreshDateDividers();
     } catch (error) {
+      if (error.name === 'TimeoutError') error = new Error('Edit timed out. Your draft is unchanged.');
       if (parent.isConnected) showCancellationError(parent, error);
       else reportComposerError(error.message);
     } finally {
+      startingPromptEdit = false;
       if (!parent.querySelector('.remote-cancel')) edit.disabled = stop.disabled = false;
     }
   };
@@ -10567,15 +10514,13 @@ function makeWipBubble(item) {
     }
   });
   header.appendChild(killBtn);
-  if (item.prompt && (item.prompt_source || item.source || 'human') === 'human' && !nativeShell && !item.flow_route && !item.loop_passes) {
+  if (item.prompt && (item.prompt_source || item.source || 'human') === 'human'
+      && !nativeShell && !item.flow_run_id && !item.flow_route && !item.loop_passes) {
     addPromptEdit(killBtn, () => ({
       id: item.id, topic: item.topic || 'default', agent: item.agent, adhoc: !!item.adhoc,
       lookback: item.prompt_lookback ?? item.stats?.lookback ?? 0, prompt: promptFullDiv.textContent,
       paths: historyPromptContext(item).attachedPaths,
-    }), () => {}, prompt => {
-      item.prompt = prompt;
-      return [];
-    });
+    }), () => {});
   }
   hideEditDuringPromotion(bubble, item.context);
   if (item.remote_cancel) showPendingCancellation(bubble, item.id);
@@ -11162,7 +11107,7 @@ function showPendingCancellation(bubble, id) {
   bubble.append(notice);
 }
 
-async function cancelRealtimeMessage(msgId, topic = 'default', agent = null, source = 'unspecified') {
+async function cancelRealtimeMessage(msgId, topic = 'default', agent = null, source = 'unspecified', signal) {
   const transportMode = await realtimeTransportMode;
   if (transportMode !== 'sse' && realtimeV1) {
     try {
@@ -11183,6 +11128,7 @@ async function cancelRealtimeMessage(msgId, topic = 'default', agent = null, sou
   const response = await fetch('/cmd', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
+    signal,
     body: JSON.stringify({ command: 'stop_msg', topic, msg_id: Number(msgId), source }),
   });
   if (!response.ok) throw new Error('Unable to cancel response.');

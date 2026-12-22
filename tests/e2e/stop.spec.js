@@ -449,6 +449,10 @@ async function startEditableTurn(page, queued = false) {
     const orig = window.fetch;
     window.fetch = async (url, opts) => {
       if (url !== '/chat') return orig(url, opts);
+      if (window.editStream) {
+        window.resubmitted = JSON.parse(opts.body);
+        return new Response('event: done\ndata: {}\n\n', { headers: { 'Content-Type': 'text/event-stream' } });
+      }
       const stream = new ReadableStream({
         start(controller) {
           window.editStream = controller;
@@ -478,19 +482,31 @@ test('edit running prompt waits for cancellation and keeps the current draft', a
   expect(await page.evaluate(() => getStashedPrompts().some(p => p.includes('another draft')))).toBe(true);
 });
 
-test('edit queued prompt saves in place without stopping the turn', async ({ page }) => {
+test('edit queued prompt cancels it and allows resubmission on a different route', async ({ page }) => {
   await startEditableTurn(page, true);
-  let body;
+  const commands = [];
   await page.route('**/cmd', route => {
-    body = route.request().postDataJSON();
-    return route.fulfill({ json: { ok: true } });
+    commands.push(route.request().postDataJSON());
+    return route.fulfill({ json: { ok: true, drained: 1 } });
   });
+  await page.route('**/chat/42/status', r => r.fulfill({ json: { status: 'cancelled' } }));
+  await page.fill('#input', 'another draft');
   await page.locator('.thinking-edit-btn').click();
-  await page.getByLabel('Queued prompt', { exact: true }).fill('updated');
-  await page.locator('.queued-editor').getByText('Save').click();
-  await expect(page.locator('.msg-thinking .history-prompt-full')).toHaveText('updated');
-  await expect(page.locator('.msg.user')).toContainText('updated');
-  expect(body).toMatchObject({ command: 'edit_queued', msg_id: 42, original_prompt: 'hello', prompt: 'updated' });
+  await expect(page.locator('#input')).toHaveValue('hello');
+  await expect(page.locator('#topic-chip')).toContainText('#squid@claude');
+  await expect(page.locator('.msg-thinking, .msg.user')).toHaveCount(0);
+  expect(commands).toEqual([expect.objectContaining({ command: 'stop_msg', msg_id: 42, topic: 'squid' })]);
+  expect(await page.evaluate(() => liveQueuedTurnHandlers.has(42))).toBe(false);
+  expect(await page.evaluate(() => getStashedPrompts().some(p => p.includes('another draft')))).toBe(true);
+
+  await page.locator('#input').evaluate(el => el.setSelectionRange(0, 0));
+  await page.keyboard.press('Backspace');
+  await expect(page.locator('#input')).toHaveValue('#squid@claude hello');
+  await page.fill('#input', '#other@claude revised');
+  await page.locator('#send-btn').click();
+  await expect.poll(() => page.evaluate(() => window.resubmitted)).toMatchObject({
+    topic: 'other', agent: 'claude', message: 'revised',
+  });
 });
 
 test('edit leaves the draft alone if completion wins the cancellation race', async ({ page }) => {
@@ -502,6 +518,31 @@ test('edit leaves the draft alone if completion wins the cancellation race', asy
   await expect(page.locator('.cancel-error')).toContainText('Cancellation was not confirmed');
   await expect(page.locator('#input')).toHaveValue('unsent');
   await expect(page.locator('.msg.user')).toContainText('hello');
+});
+
+test('edit cancellation timeout unlocks the composer and preserves the draft', async ({ page }) => {
+  await mockBackend(page);
+  const item = { id: 42, status: 'pending', topic: 'squid', agent: 'claude', prompt: 'check files',
+    timestamp: new Date().toISOString() };
+  await page.route('**/history**', r => r.fulfill({ json: { items: [item], has_more: false } }));
+  await page.route('**/chat/42/status', r => r.fulfill({ json: item }));
+  await page.goto('/');
+  await page.fill('#input', 'unsent');
+  await page.evaluate(() => {
+    const original = window.fetch;
+    window.fetch = (url, opts) => {
+      if (url !== '/cmd') return original(url, opts);
+      return new Promise((_, reject) => {
+        opts?.signal?.addEventListener('abort', () => reject(opts.signal.reason), { once: true });
+      });
+    };
+  });
+  await page.locator('.thinking-edit-btn').click();
+  await expect(page.locator('.cancel-error')).toContainText('Edit timed out', { timeout: 15000 });
+  await expect(page.locator('.thinking-edit-btn')).toBeEnabled();
+  await expect(page.locator('.thinking-kill-btn')).toBeEnabled();
+  await expect(page.locator('#input')).toHaveValue('unsent');
+  expect(await page.evaluate(() => startingPromptEdit)).toBe(false);
 });
 
 test('edit recovered prompt restores attachments and hides only that cancellation after reload', async ({ page }) => {
@@ -525,6 +566,19 @@ test('edit recovered prompt restores attachments and hides only that cancellatio
   await page.reload();
   await expect(page.locator('.assistant[data-msg-id="41"]')).toBeVisible();
   await expect(page.locator('.assistant[data-msg-id="42"]')).toHaveCount(0);
+});
+
+test('recovered continuations, loops and Flow turns keep Stop without Edit', async ({ page }) => {
+  await mockBackend(page);
+  const items = [{ prompt_source: 'continuation' }, { loop_passes: 3 }, { flow_run_id: 'flow' },
+    { prompt_source: 'workflow' }, { flow_route: '#squid@claude' }].map((fields, i) => ({
+    id: 42 + i, topic: 'squid', status: 'pending', prompt: 'check files',
+    timestamp: new Date().toISOString(), ...fields,
+  }));
+  await page.route('**/history**', r => r.fulfill({ json: { items, has_more: false } }));
+  await page.goto('/');
+  await expect(page.locator('.thinking-kill-btn')).toHaveCount(items.length);
+  await expect(page.locator('.thinking-edit-btn')).toHaveCount(0);
 });
 
 test('worktree promotion hides Edit only on the syncing turn and leaves Stop available', async ({ page }) => {

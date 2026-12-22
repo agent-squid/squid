@@ -131,7 +131,7 @@ Squid starts the work once the scheduled time has arrived and the requesting tur
 | `/s`, `/search` | Search history to the current topic/agent lane |
 | `/remote` | Show QR code for mobile/tablet access via Tailscale |
 
-Session turns are queued per `#topic@agent` for the tasks with order matters. Adhoc `!` turns are independent and run immediately.
+Session turns run in queue order within each `#topic@agent` lane. Adhoc `!` turns are independent and run immediately.
 
 This makes comparison easy. Ask the session with `#topic@agent`, then ask a limited-context version with `#topic@agent!3`, `#topic@agent!1`, or `#topic@agent!`. You can see whether the long session is helping, whether stale context is hurting, and how much token usage each path costs.
 
@@ -139,7 +139,13 @@ You can also ask the current agent to delegate one local task. For example, “R
 
 Tags are created dynamically. If you send `#release@claude ...`, Squid creates or updates the `release` topic and remembers `claude` as its sticky agent. Later, `#release ...` continues that lane without retyping the agent. Topic autocomplete lets you browse existing tags, and old topics can be hidden or deleted when they are no longer useful.
 
-While an agent is running, Squid shows progress in a thought bubble instead of leaving you staring at a frozen terminal. You can see queue position, status output, tool activity, and streamed partial content. If the job is going in the wrong direction, stop it from the bubble’s UI control or type `/stop`, `/stopall`, or `deq` just like you would use CLI control commands, but with clearer scope and feedback.
+### Edit or stop a prompt
+
+Tap the pencil on a queued or running turn to cancel it. Once Squid confirms cancellation, it restores the prompt and attachments in the regular composer and stashes any existing draft. You can change the route, text, or attachments before pressing **Send**.
+
+Sending creates a new turn on the selected route. The original queue position is lost, and later prompts can run while you edit. Nothing is resubmitted automatically.
+
+Use **×** to cancel without editing. Continuations, prompt loops, and Flow turns only offer Stop. Edit also disappears when Squid starts syncing changes.
 
 After completion, the response carries usage metadata. Instead of guessing what a turn cost, you can inspect tokens, cache reads/writes, reasoning tokens where available, duration, cost, and quota deltas. The analytics view rolls this up by time, topic, and agent so you can see which lanes are expensive and which models are doing the most work.
 

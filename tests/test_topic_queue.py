@@ -1676,25 +1676,3 @@ def test_remote_automation_rejects_runtime_change_while_queued(tmp_path, monkeyp
         assert item.out_q.get_nowait() is None
 
     asyncio.run(run())
-
-
-def test_edit_queued_preserves_position_and_runtime_context():
-    stats_db.init_db()
-    dispatcher = TopicDispatcher()
-    worker = TopicWorker("work")
-    dispatcher._workers["work"] = worker
-    user = stats_db.insert_user_message("work", "codex", "old", attached_paths=["/old"])
-    msg = stats_db.insert_assistant_message("work", "codex", user)
-    item = QueueItem(2, "work", "codex", "old context\n\nold\n\nFiles:\n- /old", [],
-                     msg_id=msg, display_prompt="old")
-    first = QueueItem(1, "work", "codex", "first", [])
-    worker.q.put_nowait(first)
-    worker.q.put_nowait(item)
-    assert dispatcher.edit_queued("work", msg, "old", "new")
-    assert item.prompt == "old context\n\nnew\n\nFiles:\n- /old"
-    assert stats_db.get_message(user)["content"] == "new"
-    assert not dispatcher.edit_queued("work", msg, "old", "stale")
-    assert worker.q.get_nowait() is first
-    assert worker.q.get_nowait() is item
-    assert not dispatcher.edit_queued("work", msg, "new", "late")
-    assert stats_db.get_message(user)["content"] == "new"

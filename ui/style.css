@@ -4189,22 +4189,6 @@ button.fv-favorite-star:hover:not(:disabled) { color: var(--accent); }
 .thinking-kill-btn[hidden],
 .thinking-edit-btn:has(+ .thinking-kill-btn:is([hidden], :disabled)),
 .msg-thinking:not([data-msg-id]) .thinking-edit-btn { display: none; }
-.queued-editor {
-  display: flex;
-  flex-wrap: wrap;
-  justify-content: flex-end;
-  gap: 0.5rem;
-  font-style: normal;
-}
-.queued-editor textarea {
-  width: 100%;
-  background: var(--bg);
-  border: 1px solid var(--border);
-  border-radius: var(--radius-sm);
-  color: var(--text);
-  font: inherit;
-  resize: vertical;
-}
 .thinking-kill-btn:hover { opacity: 1; color: var(--danger); }
 .thinking-kill-btn:disabled { opacity: 0.3; cursor: default; }
 .thinking-height-btn {

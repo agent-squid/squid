@@ -29,7 +29,7 @@
   <link rel="stylesheet" href="/vendor/atom-one-dark.min.css" />
   <link rel="stylesheet" href="/vendor/xterm.css" />
   <link rel="stylesheet" href="/vendor/katex.min.css" />
-  <link rel="stylesheet" href="style.css?v=20261220-568" />
+  <link rel="stylesheet" href="style.css?v=20261220-573" />
   <script src="/vendor/highlight.min.js"></script>
   <script src="/vendor/katex.min.js"></script>
   <script src="/vendor/marked.min.js"></script>
@@ -330,6 +330,11 @@
           <div class="help-row"><span class="material-symbols-outlined" style="font-size:14px;flex-shrink:0">cleaning_services</span><span>insert <code>/clear</code> — clears session for next message</span></div>
           <div class="help-row"><span class="material-symbols-outlined" style="font-size:14px;flex-shrink:0">archive</span><span>stash prompt for later — tap when empty to open Recent and Favorites</span></div>
           <div class="help-row"><svg width="14" height="14" viewBox="0 0 32 32" fill="currentColor" aria-hidden="true" style="flex-shrink:0"><path d="M25 21v1H8v-1l2-2L11 4L9 2V1h15v1l-2 2l1 15l2 2zM16 31h1l1-8h-3l1 8z"/></svg><span>pinned context — responses pinned here inject as context in adhoc turns</span></div>
+        </div>
+        <div class="help-section">
+          <div class="help-title">Edit or stop a prompt</div>
+          <div class="help-row"><code>Edit</code><span>The pencil cancels a queued or running turn and restores the prompt in the composer. Change the route or text, then Send as a new turn. The original queue position is lost.</span></div>
+          <div class="help-row"><code>×</code><span>Remove a queued prompt or stop a running turn. Continuations, prompt loops, and Flow turns only offer Stop.</span></div>
         </div>
         <div class="help-section">
           <div class="help-title">AgentSquid Commands — type <kbd>/</kbd> to browse</div>
@@ -1060,6 +1065,6 @@
   <div id="app-tooltip"></div>
   <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.4/dist/chart.umd.min.js"></script>
   <script src="flow-lang.js?v=20261212-387"></script>
-  <script src="app.js?v=20261220-568"></script>
+  <script src="app.js?v=20261220-573"></script>
 </body>
 </html>

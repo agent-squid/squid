@@ -1428,27 +1428,6 @@ class TopicDispatcher:
             for w in self._workers_for_topic(topic)
         )
 
-    def edit_queued(self, topic: str, msg_id: int, original: str, prompt: str) -> bool:
-        from .stats_db import edit_pending_prompt
-
-        # No await between the queue check and replacement. The worker cannot
-        # start the item while its stored and runtime prompts are being updated.
-        for worker in self._workers.values():
-            for item in worker.q._queue:
-                if item is None or item.msg_id != msg_id or item.topic != topic:
-                    continue
-                if (item.native_shell or item.watch_run_id or item.peer_runtime_fingerprint
-                        or item.display_prompt != original or original.lstrip().startswith(("!", "/"))):
-                    return False
-                updated = edit_pending_prompt(msg_id, original, prompt, item.prompt)
-                if updated is None:
-                    return False
-                item.prompt = updated
-                item.display_prompt = prompt
-                self._notify_queue_changed()
-                return True
-        return False
-
     def all_queued_items(self) -> list[dict]:
         """Return pending (not yet running) items across all topic workers."""
         result = []
