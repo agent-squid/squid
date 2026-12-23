@@ -1,3 +1,24 @@
+const topicColors = new Map();
+
+function applyTopicColor(span) {
+  let name = span.textContent.slice(1).toLowerCase();
+  const config = topicColors.get(_memoryRootTopic(name));
+  let color = config?.tag_color;
+  while (name.includes('.')) {
+    if (config?.tag_colors?.[name]) {
+      color = config.tag_colors[name];
+      break;
+    }
+    name = name.slice(0, name.lastIndexOf('.'));
+  }
+  if (color) span.style.setProperty('--topic-color', color);
+  else span.style.removeProperty('--topic-color');
+}
+
+function refreshTopicColors() {
+  document.querySelectorAll('.tag-topic, .chip-topic').forEach(applyTopicColor);
+}
+
 let shoreEnabled = false;
 let instanceAccessCheck = null;
 function checkInstanceAccess() {
@@ -1784,6 +1805,7 @@ function setTopicChip(topic, agent, adhoc = false, lookback = 0, opts = {}) {
     const tSpan = document.createElement('span');
     tSpan.className = 'chip-topic';
     tSpan.textContent = '#' + topic;
+    applyTopicColor(tSpan);
     topicChipEl.appendChild(tSpan);
   }
   if (broadcastAgents) {
@@ -1810,6 +1832,7 @@ function setTopicChip(topic, agent, adhoc = false, lookback = 0, opts = {}) {
         const tSpan2 = document.createElement('span');
         tSpan2.className = 'chip-topic';
         tSpan2.textContent = '#' + a.topic;
+        applyTopicColor(tSpan2);
         topicChipEl.appendChild(tSpan2);
         lastTopic = a.topic;
       }
@@ -1860,6 +1883,7 @@ function setTopicChip(topic, agent, adhoc = false, lookback = 0, opts = {}) {
         const targetTopicSpan = document.createElement('span');
         targetTopicSpan.className = 'chip-topic chip-chain-target-topic';
         targetTopicSpan.textContent = '#' + chainTargetTopic;
+        applyTopicColor(targetTopicSpan);
         topicChipEl.appendChild(targetTopicSpan);
       }
       const targetSpan = document.createElement('span');
@@ -2361,6 +2385,7 @@ function makeTopicTag(topic, agent, { clickable = false, adhoc = false, lookback
   const tSpan = document.createElement('span');
   tSpan.className = 'tag-topic';
   tSpan.textContent = '#' + topic;
+  applyTopicColor(tSpan);
   wrap.appendChild(tSpan);
 
   if (agent) {
@@ -2426,6 +2451,7 @@ function makeBroadcastRouteTag(broadcastAgents) {
       const tSpan = document.createElement('span');
       tSpan.className = 'tag-topic';
       tSpan.textContent = '#' + a.topic;
+      applyTopicColor(tSpan);
       wrap.appendChild(tSpan);
       lastTopic = a.topic;
     }
@@ -7451,6 +7477,7 @@ async function sendMessage(text, opts = {}) {
     bubble.dataset.msgId = String(msgId);
     liveCtxSpan.dataset.msgId = String(msgId);
     thinkingBubble.dataset.msgId = String(msgId);
+    renderQueuePosition(thinkingBubble);
     reconcilePendingBubble(msgId, thinkingBubble);
     killBtn.hidden = false;
     return true;
@@ -8279,6 +8306,7 @@ async function sendMessage(text, opts = {}) {
             eventName = null;
 
           } else if (eventName === 'processing') {
+            clearProcessingQueueEntry(msgId);
             try {
               const info = JSON.parse(data);
               unregisterQueuedTurnHandler();
@@ -9411,6 +9439,7 @@ function makeToolBlock(tool, msgId, timestamp, messageTopic = null) {
                 const resolveMsgId = parseInt(value || '', 10);
                 if (!Number.isFinite(resolveMsgId) || resolveMsgId <= 0) return;
                 thinkingBubble.dataset.msgId = String(resolveMsgId);
+                renderQueuePosition(thinkingBubble);
                 reconcilePendingBubble(resolveMsgId, thinkingBubble);
               };
               attachResolveMsgId(res.headers.get('X-Squid-Msg-Id'));
@@ -9454,6 +9483,7 @@ function makeToolBlock(tool, msgId, timestamp, messageTopic = null) {
                       statusBuf += (statusBuf ? '\n' : '') + label;
                       updatePreview();
                     } else if (eventName === 'processing') {
+                      clearProcessingQueueEntry(thinkingBubble.dataset.msgId);
                       try {
                         const info = JSON.parse(data);
                         statusBuf = `#${info.topic || messageTopic} · processing…`;
@@ -10086,7 +10116,7 @@ function updateMonitorBubble(bubble, w, fresh = true) {
     const job = document.createElement('button');
     job.type = 'button';
     job.className = 'proc-watch-job';
-    job.textContent = `Latest job · ${w.latest_run_state || 'open'}`;
+    job.textContent = `Latest job · ${queueLabel(w.latest_msg_id) || w.latest_run_state || 'open'}`;
     job.addEventListener('click', () => jumpToStatusMessage(Number(w.latest_msg_id)));
     body.appendChild(job);
   }
@@ -10522,6 +10552,8 @@ function makeWipBubble(item) {
       paths: historyPromptContext(item).attachedPaths,
     }), () => {});
   }
+  renderQueuePosition(bubble);
+  renderContinuationActions(bubble);
   hideEditDuringPromotion(bubble, item.context);
   if (item.remote_cancel) showPendingCancellation(bubble, item.id);
   addThinkingHeightButton(bubble);
@@ -11487,6 +11519,7 @@ async function reconnectPendingItem(item, wipBubble, { forceSse = false, onStore
           ? `switching ${frame.payload.from} → ${frame.payload.to}…`
           : `loading ${frame.payload.to}…`) + '\n';
         else if (frame.type === 'chat.processing') {
+          clearProcessingQueueEntry(item.id);
           statusBuf = `#${frame.payload.topic || item.topic} · processing…\n`;
           onProcessing?.();
         }
@@ -11620,6 +11653,7 @@ async function reconnectPendingItem(item, wipBubble, { forceSse = false, onStore
   });
   es.addEventListener('processing', event => {
     noteActivity();
+    clearProcessingQueueEntry(item.id);
     try {
       const info = JSON.parse(event.data);
       statusBuf = `#${info.topic || item.topic} · processing…\n`;
@@ -11822,6 +11856,7 @@ function makeRouteChainMarker(route, opts = {}) {
   const topicSpan = document.createElement('span');
   topicSpan.className = 'tag-topic';
   topicSpan.textContent = `#${topic}`;
+  applyTopicColor(topicSpan);
   div.appendChild(topicSpan);
 
   const originSpan = document.createElement('span');
@@ -11848,6 +11883,7 @@ function makeRouteChainMarker(route, opts = {}) {
     const targetTopicSpan = document.createElement('span');
     targetTopicSpan.className = 'tag-topic';
     targetTopicSpan.textContent = `#${targetTopic}`;
+    applyTopicColor(targetTopicSpan);
     div.appendChild(targetTopicSpan);
   }
 
@@ -11920,6 +11956,7 @@ function flowRouteLineEl(text, note, continuation) {
     if (m[1]) {
       span.className = 'tag-topic';
       span.textContent = m[1];
+      applyTopicColor(span);
     } else if (m[2]) {
       const fresh = m[2].endsWith('!');
       const agentName = m[2].replace(/^@/, '').replace(/!$/, '');
@@ -15559,7 +15596,7 @@ function renderProcActivity(processes, queued) {
         : w.status === 'paused' ? 'Paused' : !w.monitoring ? 'Offline'
         : w.error ? 'Error' : w.polling ? 'Polling' : `Next ${Math.max(0, Math.ceil(w.next_poll - Date.now() / 1000))}s`;
       const job = w.latest_msg_id
-        ? `<button class="proc-watch-job" data-msgid="${Number(w.latest_msg_id)}" title="Open latest job">${escapeHtml(w.latest_run_state || 'Open job')}</button>`
+        ? `<button class="proc-watch-job" data-msgid="${Number(w.latest_msg_id)}" title="Open latest job">${escapeHtml(queueLabel(w.latest_msg_id) || w.latest_run_state || 'Open job')}</button>`
         : escapeHtml(w.latest_run_state || '—');
       return `<tr class="${w.monitor_msg_id ? 'proc-row-jumpable' : ''}" data-jump-msgid="${w.monitor_msg_id || ''}">
         <td class="proc-route-cell">${procRoute(route, `watch-${w.id}`)}</td>
@@ -15578,6 +15615,60 @@ function renderProcActivity(processes, queued) {
 function stoppedStepText(item) {
   const label = { blocked: 'Blocked', failed: 'Failed', ambiguous: 'Outcome unknown' }[item.state];
   return label + ' · ' + (item.reason || 'Review the originating turn').replaceAll('_', ' ');
+}
+
+// Queue snapshots carry current positions, including changes since event replay.
+const queuePositions = new Map();
+
+function queueLabel(id) {
+  const position = queuePositions.get(Number(id));
+  return position ? `Queued · #${position}` : '';
+}
+
+function renderQueuePosition(bubble) {
+  const label = queueLabel(bubble.dataset.msgId);
+  let row = bubble.querySelector(':scope > .thinking-queue');
+  if (!label) {
+    row?.remove();
+    return;
+  }
+  if (!row) {
+    const live = bubble.querySelector(':scope > .thinking-live');
+    if (!live) return;
+    row = document.createElement('div');
+    row.className = 'thinking-queue';
+    live.before(row);
+  }
+  row.textContent = label;
+}
+
+// The turn stream can report processing before the next queue snapshot.
+function clearProcessingQueueEntry(id) {
+  if (!queuePositions.has(Number(id))) return;
+  procPollSeq++;
+  updateQueueRows(cachedQueueRows.filter(row => Number(row.msg_id) !== Number(id)));
+  updateProcStatusDot(cachedProcRows, cachedQueueRows);
+  if (procStatusPopup.classList.contains('open')) renderProcPopup(cachedProcRows, cachedQueueRows);
+}
+
+function updateQueueRows(rows) {
+  cachedQueueRows = rows;
+  const previous = new Map(queuePositions);
+  queuePositions.clear();
+  for (const row of rows) {
+    if (row.msg_id && Number.isInteger(row.position) && row.position > 0) {
+      queuePositions.set(Number(row.msg_id), row.position);
+    }
+  }
+  if (previous.size === queuePositions.size &&
+      [...previous].every(([id, pos]) => queuePositions.get(id) === pos)) return;
+  for (const bubble of messages.querySelectorAll('.msg-thinking[data-msg-id]')) renderQueuePosition(bubble);
+  for (const bubble of messages.querySelectorAll('.monitor-bubble')) {
+    const w = bubble._monitorSnapshot;
+    const job = bubble.querySelector('.proc-watch-job');
+    if (job && w) job.textContent = `Latest job · ${queueLabel(w.latest_msg_id) || w.latest_run_state || 'open'}`;
+  }
+  showContinuationStatus();
 }
 
 const continuationByParent = new Map();
@@ -15619,7 +15710,9 @@ function renderContinuationActions(bubble) {
   }
   note.disabled = stopped;
   note.classList.toggle('needs-attention', stopped);
+  const queued = item.state === 'running' && queueLabel(item.jump_msg_id || item.parent_id);
   const [shortState, state] = stopped ? [stoppedStepText(item), stoppedStepText(item) + ' · No automatic retry']
+    : queued ? [queued, queued]
     : item.state === 'waiting' ? ['Waiting', 'Waiting for completion and sync']
     : item.state === 'claimed' ? ['Starting', 'Starting']
     : item.state === 'running' ? ['Running', 'Running']
@@ -15650,15 +15743,19 @@ function renderProcFlows() {
     const rows = items.map(item => {
       const route = item.route || `#${item.topic}@${item.agent}`;
       const when = item.run_at == null ? null : new Date(item.run_at * 1000);
-      const status = item.state === 'running' ? 'Running'
+      const pending = item.pending_msg_ids ?? [item.jump_msg_id || item.parent_id];
+      const positions = item.state === 'running' ? pending.map(queueLabel).filter(Boolean) : [];
+      const mixed = positions.length > 0 && positions.length < pending.length;
+      const queued = positions.join(', ');
+      const status = mixed ? `Running · ${queued}` : queued || (item.state === 'running' ? 'Running'
         : item.state === 'waiting' ? 'Waiting for parent'
-        : item.state === 'eligible' && when > Date.now() ? 'Scheduled' : 'Waiting to start';
+        : item.state === 'eligible' && when > Date.now() ? 'Scheduled' : 'Waiting to start');
       const step = item.current_step ?? Math.min(item.total_steps,
         item.completed_steps + (item.state === 'running' ? 1 : 0));
       const progress = `${step}/${item.total_steps}`;
       const icon = status === 'Scheduled'
         ? '<span class="material-symbols-outlined proc-flow-clock">schedule</span>'
-        : `<span class="proc-dot${item.state === 'running' ? '' : ' proc-flow-waiting'}"></span>`;
+        : `<span class="proc-dot${mixed || status === 'Running' ? '' : ' proc-flow-waiting'}"></span>`;
       const preview = item.prompt_preview || '—';
       const stoppable = item.can_stop || item.stop_msg_id;
       const target = Number(item.jump_msg_id || item.parent_id);
@@ -15670,7 +15767,7 @@ function renderProcFlows() {
           : routeLabel}</td>
         <td class="proc-queue-preview" title="${escapeHtml(preview)}">${escapeHtml(preview)}
           ${when ? `<br><small>${escapeHtml(when.toLocaleString())}</small>` : ''}</td>
-        <td title="${status}">${escapeHtml(progress)}</td>
+        <td title="${status}">${escapeHtml(progress)}${queued ? `<br><small>${status}</small>` : ''}</td>
         <td>${flowStatusStale ? '' : stoppable
           ? `<button type="button" class="proc-stop-btn" data-flow-stop="${escapeHtml(flowKey)}">Stop</button>`
           : item.id && ['waiting','eligible'].includes(item.state)
@@ -15966,7 +16063,7 @@ function applyRealtimeProcessState(processes, queued) {
     const receivedAt = Date.now();
     cachedProcRows = processes.map(row => ({ ...row, _realtimeReceivedAtMs: receivedAt }));
   }
-  if (Array.isArray(queued)) cachedQueueRows = queued;
+  if (Array.isArray(queued)) updateQueueRows(queued);
   updateProcStatusDot(cachedProcRows, cachedQueueRows);
   if (procStatusPopup.classList.contains('open')) renderProcPopup(cachedProcRows, cachedQueueRows);
   const hasActive = cachedProcRows.some(r => !isIdleProc(r));
@@ -16074,7 +16171,7 @@ async function pollProcs() {
     const [running, queued] = await Promise.all([procRes.json(), queueRes.json()]);
     if (seq !== procPollSeq) return;
     cachedProcRows  = running;
-    cachedQueueRows = queued;
+    updateQueueRows(queued);
     updateProcStatusDot(cachedProcRows, cachedQueueRows);
     if (procStatusPopup.classList.contains('open')) renderProcPopup(cachedProcRows, cachedQueueRows);
     const hasActive = cachedProcRows.some(r => !isIdleProc(r));
@@ -18351,11 +18448,21 @@ function invalidateTopicsCache() { _topicsCache = null; }
 async function _acTopics() {
   if (_topicsCache) return _topicsCache;
   try {
+    const previousColors = new Map(topicColors);
     const response = await fetch('/topics');
     if (response.ok) {
       const topics = await response.json();
       if (Array.isArray(topics)) {
         _topicsCache = topics;
+        // Autocomplete omits hidden topics. Only update roots in this response,
+        // and preserve memory edits made while the request was in flight.
+        for (const row of topics) {
+          const root = _memoryRootTopic(row.name);
+          if (topicColors.get(root) !== previousColors.get(root)) continue;
+          if (row.tag_color || row.tag_colors) topicColors.set(root, row);
+          else topicColors.delete(root);
+        }
+        refreshTopicColors();
         return topics;
       }
     }
@@ -19131,6 +19238,7 @@ function appendColoredRouteTokens(parent, route, opts = {}) {
       const span = document.createElement('span');
       span.className = topicClass;
       span.textContent = token;
+      applyTopicColor(span);
       parent.appendChild(span);
     } else {
       const fresh = token.endsWith('!');
@@ -21277,6 +21385,10 @@ function _cacheMemoryMeta(topic, data) {
   if (!data || typeof data !== 'object' || Array.isArray(data)) return data;
   const meta = { ...data, loading: false };
   _memoryCache[_memoryRootTopic(topic)] = meta;
+  if (meta.squid) {
+    topicColors.set(_memoryRootTopic(topic), meta.squid);
+    refreshTopicColors();
+  }
   return meta;
 }
 
@@ -26196,6 +26308,7 @@ window.addEventListener('offline', () => {
   // Local servers and tunnels may still be reachable despite this browser hint.
   void checkConnectionHealth();
 });
+void _acTopics();
 restorePendingCartTurns();
 initialHistoryReady.then(() => checkConnectionHealth());
 

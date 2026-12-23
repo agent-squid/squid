@@ -199,6 +199,9 @@ def test_write_topic_memory_squid_code_roots_preserves_markdown_body(tmp_path, m
         "  # Keep repositories on a local SSD for faster turn startup.\n"
         "  # code_roots:\n"
         "  #   - ~/Work/my-repo\n"
+        "  # Sky #60a5fa · Mint #34d399 · Lavender #c4a7ff · Rose #fda4af · Peach #f5a060 · Gold #f5d078\n"
+        '  # tag_color: "#60a5fa"\n'
+        '  # tag_colors: {"project.docs": "#34d399"}\n'
         "  # allow_providers: [anthropic_pers, openai_pers]\n"
         "  # deny_providers: [anthropic, openai]\n"
         "  code_roots_skipped: true\n---\n"
@@ -216,3 +219,21 @@ def test_write_topic_memory_squid_code_roots_replaces_skip(tmp_path, monkeypatch
     assert data["squid"]["code_roots"] == ["/work/squid"]
     assert data["squid"]["code_roots_skipped"] is False
     assert "code_roots_skipped" not in data["content"]
+
+
+def test_topic_tag_colors(monkeypatch, tmp_path):
+    monkeypatch.setattr(memory, "TOPICS_CONTEXT_DIR", tmp_path)
+    write_topic_memory("project", """---
+squid:
+  tag_color: "#60a5fa"
+  tag_colors:
+    project.docs: "#34D399"
+    project.invalid: red
+    project.number: 123
+---
+""")
+    config = read_topic_memory("project.docs")["squid"]
+    assert config["tag_color"] == "#60a5fa"
+    assert config["tag_colors"] == {"project.docs": "#34D399"}
+    write_topic_memory("project", '---\nsquid:\n  tag_color: "invalid"\n---\n')
+    assert "tag_color" not in read_topic_memory("project")["squid"]

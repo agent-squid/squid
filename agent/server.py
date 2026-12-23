@@ -73,7 +73,7 @@ from .history import list_history, list_history_by_ids, list_history_around
 from .stats_db import get_usage_stats, is_squid_worktree_path
 from .topic_queue import TopicDispatcher
 from .context_sync import sync_now, maybe_sync
-from .topics import normalize_topic_slug
+from .topics import memory_root_slug, normalize_topic_slug
 from . import remote_squid, peer_settings, peer_conversations
 from .memory import (
     _split_frontmatter,
@@ -3001,6 +3001,21 @@ async def flow_run_steps(flow_run_id: str, after_id: int = 0):
     })
 
 
+def _add_topic_colors(topics):
+    configs = {}
+    for row in topics:
+        try:
+            root = memory_root_slug(row["name"])
+            if root not in configs:
+                configs[root] = read_topic_memory(root)["squid"]
+            config = configs[root]
+        except (OSError, ValueError):
+            continue
+        for key in ("tag_color", "tag_colors"):
+            if key in config:
+                row[key] = config[key]
+
+
 @app.get("/topics")
 async def topics_list(include_agent_history: bool = False):
     db_topics = get_topics_summary(include_agent_history=include_agent_history)
@@ -3009,6 +3024,7 @@ async def topics_list(include_agent_history: bool = False):
         info = queue_map.get(t["name"], {})
         t["queue_depth"] = info.get("queue_depth", 0)
         t["active"] = info.get("active", False)
+    await asyncio.to_thread(_add_topic_colors, db_topics)
     return JSONResponse(db_topics)
 
 

@@ -1365,6 +1365,7 @@ body {
   color: var(--text-dim);
   font-style: italic;
 }
+.thinking-queue + .thinking-live { display: none; }
 .thinking-live {
   max-height: 6em;
   overflow-y: auto;
@@ -6580,15 +6581,15 @@ button {
   padding-bottom: 0.15em;
 }
 .topic-tag > * { flex-shrink: 0; }
-.tag-topic { color: var(--accent-dim); }
+.tag-topic { color: var(--topic-color, var(--accent-dim)); }
 .tag-agent { color: var(--agent-color, var(--agent-color-default)); margin-left: 0.05em; }
 .tag-adhoc { color: var(--agent-color, var(--agent-color-default)); }
 .tag-broadcast-sep { color: var(--text-dim); font-weight: 700; }
 .topic-tag.clickable { cursor: pointer; }
-.topic-tag.clickable:hover .tag-topic { color: #e8a060; }
+.topic-tag.clickable:hover .tag-topic { color: var(--topic-color, #e8a060); }
 .topic-tag.clickable:hover .tag-agent { color: var(--agent-color, #a8aabb); filter: brightness(1.18); }
 /* Chip sub-spans */
-.chip-topic { color: var(--accent-dim); }
+.chip-topic { color: var(--topic-color, var(--accent-dim)); }
 .chip-agent { color: var(--agent-color, var(--agent-color-default)); margin-left: 0.05em; }
 .chip-adhoc { color: var(--agent-color, var(--agent-color-default)); margin-left: 0.05em; }
 .chip-turn-count { color: #4a4a6a; margin-left: 0.3em; font-weight: 400; }

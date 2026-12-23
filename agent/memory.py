@@ -1,5 +1,6 @@
 import hashlib
 import os
+import re
 import tempfile
 from pathlib import Path
 from typing import Optional
@@ -60,7 +61,12 @@ _CODE_ROOTS_HINT_LINES = [
     "  #   - ~/Work/my-repo",
 ]
 
-_PROVIDER_HINTS = {
+_SQUID_HINTS = {
+    "tag_color": (
+        "  # Sky #60a5fa · Mint #34d399 · Lavender #c4a7ff · Rose #fda4af · Peach #f5a060 · Gold #f5d078\n"
+        '  # tag_color: "#60a5fa"'
+    ),
+    "tag_colors": '  # tag_colors: {"project.docs": "#34d399"}',
     "allow_providers": "  # allow_providers: [anthropic_pers, openai_pers]",
     "deny_providers": "  # deny_providers: [anthropic, openai]",
 }
@@ -71,7 +77,7 @@ _PLACEHOLDER_MEMORY = (
     + "\n".join(_CODE_ROOTS_HINT_LINES)
     + "\n"
     "  # code_roots_skipped: true  # set if this topic has no local codebase\n"
-    + "\n".join(_PROVIDER_HINTS.values())
+    + "\n".join(_SQUID_HINTS.values())
     + "\n---\n"
 )
 
@@ -81,7 +87,7 @@ def _dump_memory(frontmatter: dict, body: str) -> str:
     squid = frontmatter.get("squid")
     if isinstance(squid, dict):
         hints = [] if squid.get("code_roots") else list(_CODE_ROOTS_HINT_LINES)
-        hints.extend(hint for field, hint in _PROVIDER_HINTS.items() if field not in squid)
+        hints.extend(hint for field, hint in _SQUID_HINTS.items() if field not in squid)
         yaml_text = "\n".join(
             "\n".join([line, *hints]) if line == "squid:" else line
             for line in yaml_text.splitlines()
@@ -236,7 +242,21 @@ def topic_memory_squid_config_from_content(content: str) -> dict:
         squid = {}
     code_roots = _normalize_code_roots(squid.get("code_roots"))
     skipped = bool(squid.get("code_roots_skipped"))
+    colors = {}
+    hex_color = re.compile(r"#[0-9a-fA-F]{6}")
+    color = squid.get("tag_color")
+    if isinstance(color, str) and hex_color.fullmatch(color):
+        colors["tag_color"] = color
+    overrides = squid.get("tag_colors")
+    if isinstance(overrides, dict):
+        valid = {
+            name.lower(): value for name, value in overrides.items()
+            if isinstance(name, str) and isinstance(value, str) and hex_color.fullmatch(value)
+        }
+        if valid:
+            colors["tag_colors"] = valid
     return {
+        **colors,
         "code_roots": code_roots,
         "code_roots_skipped": skipped and not code_roots,
         "code_roots_missing": not code_roots and not skipped,

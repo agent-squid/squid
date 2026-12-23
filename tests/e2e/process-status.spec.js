@@ -858,3 +858,55 @@ test('long Status and Flow routes scroll independently on mobile', async ({ page
     await expect(table.locator('td:nth-child(3)').first()).toHaveCSS('text-align', 'right');
   }
 });
+
+test('queue snapshots update restored loop, continuation, Flow and Watch progress', async ({ page }) => {
+  await mockBackend(page);
+  const step = { topic: 'squid', agent: 'codex', state: 'running', current_step: 1, total_steps: 3 };
+  await page.route('**/flow-status', r => r.fulfill({ json: {
+    continuations: [
+      { ...step, parent_id: 41, jump_msg_id: 41 },
+      { ...step, parent_id: 42, jump_msg_id: 43 },
+    ],
+    flows: [{ ...step, flow_run_id: 9, jump_msg_id: 43, pending_msg_ids: [40, 43] }],
+    routes: [], schedules: [],
+  }}));
+  await page.goto('/');
+  await page.evaluate(async () => {
+    await refreshFlowStatus();
+    applyRealtimeProcessState([], [{ msg_id: 41, position: 2 }, { msg_id: 43, position: 1 }]);
+    for (const id of [41, 42]) messages.append(makeWipBubble({ id, topic: 'squid', prompt: 'work' }));
+    cachedWatchRows = [{ id: 'watch', topic: 'squid', target: 'target', latest_msg_id: 43, latest_run_state: 'running' }];
+  });
+  const labels = await page.evaluate(() => {
+    const panel = document.createElement('div');
+    panel.innerHTML = renderProcFlows() + renderProcActivity([], []);
+    return [panel.querySelector('.proc-flow-table small').textContent, panel.querySelector('.proc-watch-job').textContent];
+  });
+  expect(labels).toEqual(['Running · Queued · #1', 'Queued · #1']);
+  const loop = page.locator('.msg-thinking[data-msg-id="41"]');
+  await expect(loop.locator('.thinking-queue')).toHaveText('Queued · #2');
+  await expect(loop.locator('.thinking-live')).toBeHidden();
+  await expect(loop.locator('.continuation-note')).toHaveText('1/3 · Queued · #2');
+  await expect(page.locator('[data-msg-id="42"] .continuation-note')).toHaveText('1/3 · Queued · #1');
+  await page.evaluate(() => applyRealtimeProcessState(null, [{ msg_id: 41, position: 1 }]));
+  await expect(loop.locator('.continuation-note')).toHaveText('1/3 · Queued · #1');
+  // Processing can arrive on the turn stream before the queue snapshot catches up.
+  await loop.evaluate(async bubble => {
+    const Original = window.EventSource;
+    let stream;
+    window.EventSource = class extends EventTarget {
+      constructor() { super(); stream = this; }
+      close() {}
+    };
+    try {
+      await reconnectPendingItem({ id: 41, topic: 'squid' }, bubble, { forceSse: true });
+      stream.dispatchEvent(new MessageEvent('processing', { data: '{"topic":"squid"}' }));
+    } finally {
+      window.EventSource = Original;
+    }
+  });
+  await expect(loop.locator('.thinking-live')).toBeVisible();
+  await expect(loop.locator('.thinking-live')).toContainText('processing');
+  await expect(loop.locator('.thinking-queue')).toHaveCount(0);
+  await expect(loop.locator('.continuation-note')).toHaveText('1/3 · Running');
+});

@@ -22,6 +22,9 @@ function setup(initial = {}, localStorage = makeStorage(initial)) {
     })) },
     _sessionIds: {},
     _memoryCache: {},
+    topicColors: new Map(),
+    refreshTopicColors() {},
+    _acAgents: async () => [],
     pendingCartContextByRoute: new Map(),
     pastedImages: new Set(),
     uploadingPastedImages: false,
@@ -264,7 +267,7 @@ test('successful sign-in retry consumes the original staged attachment', async (
   cart.trackAttachmentSend(target, stagedFiles)(false);
 
   const retryStart = source.indexOf('retryContext: {') + 'retryContext: '.length;
-  const retryEnd = source.indexOf('\n    }));', retryStart);
+  const retryEnd = source.indexOf('\n    }),', retryStart);
   const retryContext = vm.runInContext(
     '((_attachedFiles, _contextIds, serverLookbackExclusions, selectedLookbackItems, _includeTopicMemory) => ('
       + source.slice(retryStart, retryEnd).trim().replace(/,$/, '') + '))', cart,

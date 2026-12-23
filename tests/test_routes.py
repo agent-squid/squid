@@ -80,6 +80,7 @@ def test_route_gate_single_successor_and_idempotency(setup):
     assert db.active_flow_status()['routes'] == [expected | {'state': 'running'}]
     running = db.active_flow_status(browser=True)['routes'][0]
     assert running['jump_msg_id'] == child
+    assert running['pending_msg_ids'] == [child]
     assert running['flow_run_id'] == row['id']
     assert token
     assert flow.execution_allowed(child)

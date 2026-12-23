@@ -1186,7 +1186,7 @@ def active_flow_status(*, browser=False) -> dict[str, list[dict]]:
                 run_id = item["flow_run_id"]
                 # Follow nested routes and continuations. Prefer live work
                 # across parallel steps, then the newest surviving response.
-                target = conn.execute("""
+                target, pending = conn.execute("""
                     WITH RECURSIVE responses(id) AS (
                         SELECT assistant_msg_id FROM flow_steps WHERE flow_run_id=?
                         UNION
@@ -1198,9 +1198,11 @@ def active_flow_status(*, browser=False) -> dict[str, list[dict]]:
                         JOIN flow_steps s ON s.flow_run_id=q.id
                         WHERE s.assistant_msg_id IS NOT NULL
                     )
-                    SELECT COALESCE(MAX(CASE WHEN m.status='pending' THEN m.id END), MAX(m.id))
+                    SELECT COALESCE(MAX(CASE WHEN m.status='pending' THEN m.id END), MAX(m.id)),
+                           json_group_array(m.id) FILTER (WHERE m.status='pending')
                     FROM responses r JOIN chat_messages m ON m.id=r.id
-                """, (run_id,)).fetchone()[0]
+                """, (run_id,)).fetchone()
+                item["pending_msg_ids"] = json.loads(pending)
                 item["jump_msg_id"] = target or item["parent_id"]
                 preview = conn.execute("""
                     SELECT substr(CASE WHEN m.role='assistant' THEN p.content ELSE m.content END,1,200)
