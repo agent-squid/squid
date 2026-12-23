@@ -26,6 +26,108 @@ async function mockFavorites(page, roots) {
   });
 }
 
+test('mobile PDF shows painted pages without a browser Open prompt', async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 844 });
+  await mockApp(page);
+  const stream = '1 0 0 rg 0 0 100 100 re f';
+  const objects = [
+    '<< /Type /Catalog /Pages 2 0 R >>',
+    '<< /Type /Pages /Count 12 /Kids [' + Array.from({ length: 12 }, (_, i) => (i + 3) + ' 0 R').join(' ') + '] >>',
+    ...Array(12).fill('<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Resources << >> /Contents 15 0 R >>'),
+    `<< /Length ${stream.length} >>\nstream\n${stream}\nendstream`,
+  ];
+  let pdf = '%PDF-1.4\n';
+  const offsets = objects.map((obj, i) => {
+    const offset = pdf.length;
+    pdf += `${i + 1} 0 obj\n${obj}\nendobj\n`;
+    return String(offset).padStart(10, '0') + ' 00000 n \n';
+  });
+  pdf += `xref\n0 16\n0000000000 65535 f \n${offsets.join('')}trailer\n<< /Size 16 /Root 1 0 R >>\nstartxref\n${pdf.length}\n%%EOF`;
+  await page.route('**/localfile?*', r => r.fulfill({ contentType: 'application/pdf', body: pdf }));
+  await page.goto('/');
+  await page.evaluate(() => window.openFileViewer('/tmp/report.pdf'));
+  const canvas = page.locator('#file-modal-body [data-page="1"] canvas');
+  await expect(canvas).toBeVisible();
+  await expect.poll(() => canvas.evaluate(c => [...c.getContext('2d').getImageData(20, 20, 1, 1).data])).toEqual([255, 0, 0, 255]);
+  await expect(page.locator('#file-modal-body iframe')).toHaveCount(0);
+  const first = await canvas.elementHandle();
+  const last = page.locator('#file-modal-body [data-page="12"]');
+  await last.scrollIntoViewIfNeeded();
+  await expect(last.locator('canvas')).toBeVisible();
+  await expect(canvas).toHaveCount(0);
+  expect(await first.evaluate(c => c.width)).toBe(0);
+  await page.locator('#file-modal-body [data-page="1"]').scrollIntoViewIfNeeded();
+  await expect(canvas).toBeVisible();
+});
+
+test('mobile PDF keeps other pages readable after a page failure', async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 844 });
+  await mockApp(page);
+  await page.route('**/vendor/pdf.min.mjs', route => route.fulfill({
+    contentType: 'text/javascript',
+    body: `
+      export const GlobalWorkerOptions = {};
+      export function getDocument() {
+        return { destroy: async () => {}, promise: Promise.resolve({
+          numPages: 2,
+          async getPage(n) {
+            if (n === 1) throw new Error('Bad page');
+            return {
+              getViewport: () => ({ width: 100, height: 100 }),
+              render: () => ({ promise: Promise.resolve(), cancel() {} }),
+              cleanup() {},
+            };
+          },
+        }) };
+      }`,
+  }));
+  await page.route('**/localfile?*', r => r.fulfill({ contentType: 'application/pdf', body: '%PDF' }));
+  await page.goto('/');
+  await page.evaluate(() => window.openFileViewer('/tmp/report.pdf'));
+  const failedPage = page.getByRole('group', { name: 'Page 1 of 2' });
+  await expect(failedPage).toContainText('Could not preview page 1');
+  await expect(failedPage.getByRole('link', { name: 'Download' })).toHaveAttribute('download', 'report.pdf');
+  await expect(page.locator('.fv-pdf-page').last().locator('canvas')).toBeVisible();
+});
+
+test('oversized mobile PDF offers download before reading the body', async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 844 });
+  await mockApp(page);
+  await page.goto('/');
+  await page.evaluate(() => {
+    const original = window.fetch;
+    window.fetch = (url, options) => String(url).startsWith('/localfile?')
+      ? Promise.resolve(new Response(new ReadableStream({
+          cancel() { window.pdfCancelled = true; },
+        }), { headers: { 'content-type': 'application/pdf', 'content-length': '67108865' } }))
+      : original(url, options);
+    window.openFileViewer('/tmp/large.pdf');
+  });
+  await expect(page.locator('#file-modal-body')).toContainText('too large to preview');
+  await expect(page.getByRole('link', { name: 'Download', exact: true })).toBeVisible();
+  expect(await page.evaluate(() => window.pdfCancelled)).toBe(true);
+});
+
+test('PDF preview reuses the paired response and releases it on close', async ({ page }) => {
+  await mockApp(page);
+  await page.addInitScript(() => Object.defineProperty(navigator, 'pdfViewerEnabled', { value: true }));
+  const requests = [];
+  await page.route('**/localfile?*', route => {
+    requests.push(route.request().resourceType());
+    return route.fulfill({ contentType: 'application/pdf', body: '%PDF-1.4\n%%EOF' });
+  });
+  await page.goto('/');
+  await page.evaluate(() => window.openFileViewer('/tmp/report.pdf'));
+  const frame = page.locator('#file-modal-body iframe.fv-web-preview');
+  await expect(frame).toHaveAttribute('src', /^blob:/);
+  const url = await frame.getAttribute('src');
+  expect(await page.evaluate(async url => (await fetch(url)).text(), url)).toBe('%PDF-1.4\n%%EOF');
+  expect(requests).toEqual(['fetch']);
+  await page.keyboard.press('Escape');
+  await expect(frame).toHaveCount(0);
+  expect(await page.evaluate(url => fetch(url).then(() => true, () => false), url)).toBe(false);
+});
+
 test('long favorite paths scroll within a directory-height row', async ({ page }) => {
   await mockApp(page);
   await page.setViewportSize({ width: 390, height: 720 });

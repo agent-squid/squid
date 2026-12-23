@@ -437,13 +437,13 @@ body {
 #quota-display:hover { color: var(--text-mid); }
 #quota-display.loaded { color: var(--text-lo); }
 #quota-display:disabled { cursor: default; }
-#quota-display.auth-required .quota-7d-group,
-#quota-display.auth-required #quota-label { display: none; }
-#quota-display.auth-required #quota-pie > circle:first-child {
+#right-rail > .error { cursor: pointer; }
+#right-rail > .error .quota-7d-group { display: none; }
+#right-rail > .error svg > circle:first-child {
   stroke: var(--danger);
   stroke-width: 2;
 }
-#quota-display.auth-required #quota-5h-pct {
+#right-rail > .error .quota-pie-text {
   fill: var(--danger);
   font-size: var(--text-fixed-sm);
   font-weight: 700;
@@ -3187,6 +3187,8 @@ body {
   border: 0;
   background: #fff;
 }
+.fv-pdf-page + .fv-pdf-page { margin-top: var(--space-sm); }
+.fv-pdf-page canvas { display: block; width: 100%; }
 .fv-docx-toolbar {
   display: flex;
   gap: var(--space-md);

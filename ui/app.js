@@ -12428,7 +12428,6 @@ const QUOTA_CONFIG = {
     labelId: 'antigravity-quota-label',
     fiveHourPctId: 'antigravity-pct',
     pieC: 2 * Math.PI * 6,
-    errorTitle: 'Antigravity usage unavailable · check agy login',
   },
   claude: {
     endpoint:     '/quota/claude',
@@ -12441,7 +12440,6 @@ const QUOTA_CONFIG = {
     sevenDaySuffixId: 'quota-7d-suffix',
     pieC:         2 * Math.PI * 6,
     credsPopupId: 'quota-creds-popup',
-    errorTitle:   'Claude usage unavailable · click for credentials',
   },
   codex: {
     endpoint:     '/quota/codex',
@@ -12454,7 +12452,6 @@ const QUOTA_CONFIG = {
     sevenDaySuffixId: 'codex-7d-suffix',
     pieC:         2 * Math.PI * 6,
     credsPopupId: 'codex-creds-popup',
-    errorTitle:   'Codex usage unavailable · click for credentials',
   },
   cursor: {
     endpoint:     '/quota/cursor',
@@ -12464,7 +12461,6 @@ const QUOTA_CONFIG = {
     fiveHourPctId:   'cursor-5h-pct',
     pieC:         2 * Math.PI * 6,
     credsPopupId: 'cursor-creds-popup',
-    errorTitle:   'Cursor usage unavailable · click for info',
   },
   deepseek: {
     endpoint:     '/quota/deepseek',  // returns remaining pre-paid balance
@@ -12474,7 +12470,6 @@ const QUOTA_CONFIG = {
     labelId:      'deepseek-quota-label',
     pieC:         2 * Math.PI * 6,
     credsPopupId: 'balance-max-popup',
-    errorTitle:   'DeepSeek balance unavailable',
     formatLabel:  (state) => state.displayText || '—',
   },
   kimi: {
@@ -12484,7 +12479,6 @@ const QUOTA_CONFIG = {
     labelId:      'kimi-quota-label',
     pieC:         2 * Math.PI * 6,
     credsPopupId: 'balance-max-popup',
-    errorTitle:   'Kimi balance unavailable',
     formatLabel:  (state) => state.displayText || '—',
   },
   squid: {
@@ -12646,6 +12640,11 @@ function untrackQuotaForTurn(msgId) {
 
 function setQuotaSnapshot(backend, snapshot) {
   quotaSnapshots[backend] = { backend, ...snapshot };
+  const guide = document.getElementById('claude-meter-guide');
+  if (guide?.dataset.provider === backend && !guide.hidden &&
+      guide.closest('.open') && !document.getElementById('claude-meter-retry').disabled) {
+    openQuotaMeterGuide(backend, guide.dataset.afterUnlock === 'true');
+  }
   if (procStatusPopup?.classList.contains('open')) {
     renderProcPopup(cachedProcRows, cachedQueueRows);
   }
@@ -12664,6 +12663,12 @@ function quotaTimeText(resetAt) {
 
 function setVisibleQuotaBackend(backend) {
   const gaugeType = gaugeTypeFor(backend);
+  if (activeQuotaBackend && activeQuotaBackend !== backend) {
+    const guide = document.getElementById('claude-meter-guide');
+    if (!guide.hidden && guide.dataset.provider === activeQuotaBackend) {
+      document.getElementById('quota-creds-popup').classList.remove('open');
+    }
+  }
   activeQuotaBackend = QUOTA_CONFIG[gaugeType] ? backend : null;
   const displayIds = new Set(Object.values(QUOTA_CONFIG).map(cfg => cfg.displayId));
   for (const id of displayIds) document.getElementById(id)?.classList.add('quota-hidden');
@@ -12672,34 +12677,41 @@ function setVisibleQuotaBackend(backend) {
     const cfg = QUOTA_CONFIG[gaugeType];
     const displayEl = document.getElementById(cfg.displayId);
     displayEl?.classList.remove('quota-hidden', 'loaded', 'error');
+    const snapshot = quotaSnapshots[backend];
+    const meterIssue = snapshot?.status === 'error';
+    if (gaugeType === 'claude') {
+      quotaDisplay.disabled = !meterIssue && (backend.startsWith('@') || !!_providerMetadata[backend]?.dedicated_login);
+    }
+    if (displayEl.tagName !== 'BUTTON') {
+      if (meterIssue) {
+        displayEl.setAttribute('role', 'button');
+        displayEl.tabIndex = 0;
+      } else {
+        displayEl.removeAttribute('role');
+        displayEl.removeAttribute('tabindex');
+      }
+    }
+    displayEl.removeAttribute('aria-label');
     if (gaugeType === 'squid') {
       displayEl.style.setProperty('--quota-accent', quotaGaugeColor(backend));
       renderSquidUsage(quotaStateFor(backend).dailyUsage);
-      return;
-    }
-    const snapshot = quotaSnapshots[activeQuotaBackend];
-    const dedicatedClaude = gaugeType === 'claude' && _providerMetadata[backend]?.dedicated_login;
-    const meterIssue = dedicatedClaude && snapshot?.status === 'error';
-    if (gaugeType === 'claude') {
-      quotaDisplay.classList.toggle('auth-required', meterIssue);
-      quotaDisplay.disabled = backend.startsWith('@') || (dedicatedClaude && !meterIssue);
-      if (meterIssue) quotaDisplay.setAttribute('aria-label', `${backendDisplayName(backend)} usage settings`);
-      else quotaDisplay.removeAttribute('aria-label');
+      if (!meterIssue) return;
+      closeSquidUsageDetails();
     }
     if (snapshot?.status === 'loaded') {
       displayEl?.classList.add('loaded');
       if (displayEl) displayEl.title = snapshot.title ?? '';
       updateGaugeLabel(activeQuotaBackend);
       updateSevenDayGauge(activeQuotaBackend);
-    } else if (snapshot?.status === 'error') {
-      displayEl?.classList.add('error');
-      if (displayEl) displayEl.title = meterIssue ? snapshot.text : (cfg.errorTitle ?? '');
-      updateGaugeLabel(activeQuotaBackend);
-      updateSevenDayGauge(activeQuotaBackend);
+    } else if (meterIssue) {
+      displayEl.classList.add('error');
+      displayEl.title = snapshot.text;
+      updateSevenDayGauge(backend);
+      displayEl.setAttribute('aria-label', `${backendDisplayName(backend)} usage settings`);
       const label = document.getElementById(cfg.labelId);
-      if (label) label.textContent = meterIssue ? '' : snapshot.text;
+      if (label) label.textContent = cfg.fiveHourPctId ? '' : '!';
       const pct = document.getElementById(cfg.fiveHourPctId);
-      if (meterIssue && pct) pct.textContent = '!';
+      if (pct) pct.textContent = '!';
       const arc = document.getElementById(cfg.pieArcId);
       if (arc) arc.setAttribute('stroke-dasharray', `0 ${cfg.pieC}`);
     } else {
@@ -12936,14 +12948,17 @@ function showQuotaError(backend, text, options = {}) {
 
 function showTransientQuotaError(backend, text) {
   const state = quotaStateFor(backend);
-  if (quotaSnapshots[backend]?.errorCode === 'keychain_interaction_required') {
-    text = 'Claude usage is temporarily unavailable.';
+  // Keep good readings during transient failures, but retire stale recovery actions.
+  const showingError = quotaSnapshots[backend]?.status === 'error';
+  if (showingError) {
+    text = gaugeTypeFor(backend) === 'claude' ? 'Claude usage is temporarily unavailable.'
+      : `${backendDisplayName(backend)} usage is temporarily unavailable.`;
     showQuotaError(backend, text, { clearRetry: false });
   }
   if (state.retryTimer) return;
   const delay = QUOTA_ERROR_RETRY_DELAYS[state.retryAttempt++];
   if (delay == null) {
-    showQuotaError(backend, text, { clearRetry: false });
+    if (!showingError) showQuotaError(backend, text, { clearRetry: false });
     state.retryTimer = setTimeout(async () => {
       state.retryTimer = null;
       await fetchQuotaForBackend(backend);
@@ -12980,11 +12995,11 @@ async function fetchSquidUsage(provider, refresh) {
     state.usageFetchedAt = Date.now();
     const total = data.daily.reduce((sum, day) => sum + day.input_tokens + day.output_tokens, 0);
     setQuotaSnapshot(provider, { status: 'loaded', tokenTotal: total, displayText: fmtUsageTotal(total), title: 'tokens · 7d' });
-    if (provider === activeQuotaBackend) renderSquidUsage(state.dailyUsage);
+    if (provider === activeQuotaBackend) setVisibleQuotaBackend(provider);
   } catch {
     if (!state.dailyUsage) {
       setQuotaSnapshot(provider, { status: 'error', text: 'Squid usage unavailable' });
-      if (provider === activeQuotaBackend) renderSquidUsage(null);
+      if (provider === activeQuotaBackend) setVisibleQuotaBackend(provider);
     }
   } finally {
     state.inFlight = false;
@@ -13102,12 +13117,17 @@ async function fetchQuotaForBackend(backend, explicitRefresh = false, turnId = n
           const message = authRequired ? `Sign in to ${label}`
             : (usageRejected ? 'Claude usage unavailable' : data?.error || 'Claude usage unavailable');
           showRecoverableQuotaError(provider, message, { authRequired, errorCode: data?.code });
+        } else if (gaugeTypeFor(provider) === 'codex') {
+          const data = await res.json().catch(() => null);
+          const authRequired = ['Provider is signed out', 'Codex token expired', 'credentials not configured',
+            'Codex bearer token required'].includes(data?.error);
+          showRecoverableQuotaError(provider, data?.error || `Could not authenticate ${label} usage.`, { authRequired });
         } else {
-          showRecoverableQuotaError(provider, `${label} auth`);
+          showRecoverableQuotaError(provider, `Could not authenticate ${label} usage.`, { authRequired: true });
         }
       } else if (nativeQuota) showQuotaError(provider, `${label} usage unavailable`);
       else if (isAuthFailure && gaugeTypeFor(provider) === 'codex') {
-        showRecoverableQuotaError(provider, `${label} auth`);
+        showRecoverableQuotaError(provider, `Could not authenticate ${label} usage.`, { authRequired: true });
       } else if (isAuthFailure) showQuotaError(provider, `${label} auth`);
       else showTransientQuotaError(provider, `${label} error`);
       return null;
@@ -13190,17 +13210,22 @@ function showClaudeWebMeterSetup() {
   document.getElementById('claude-web-meter-setup').hidden = false;
 }
 
-function openClaudeMeterGuide(provider, afterUnlock = false) {
+function openQuotaMeterGuide(provider, afterUnlock = false) {
   const popup = document.getElementById('quota-creds-popup');
   const guide = document.getElementById('claude-meter-guide');
   const message = document.getElementById('claude-meter-message');
   const action = document.getElementById('claude-meter-action');
   const retry = document.getElementById('claude-meter-retry');
   const snapshot = quotaSnapshotForProvider(provider);
+  const gaugeType = gaugeTypeFor(provider);
+  const harness = _providerMetadata[provider]?.subscription_harness ||
+    (gaugeType === 'claude' ? 'claudecode' : gaugeType);
   const keychainIssue = snapshot?.errorCode === 'keychain_interaction_required';
 
   document.getElementById('claude-web-meter-setup').hidden = true;
   document.getElementById('claude-meter-title').textContent = `${backendDisplayName(provider)} usage`;
+  guide.dataset.provider = provider;
+  guide.dataset.afterUnlock = String(afterUnlock);
   guide.hidden = false;
   popup.classList.add('open');
   action.hidden = true;
@@ -13210,15 +13235,16 @@ function openClaudeMeterGuide(provider, afterUnlock = false) {
 
   async function refresh() {
     await quotaStateFor(provider).requestDone;
-    await fetchQuotaForBackend(provider);
+    await fetchQuotaForBackend(provider, true);
   }
 
   retry.onclick = async function retryMeter() {
     retry.disabled = true;
+    action.hidden = true;
     message.textContent = 'Checking usage…';
     await refresh();
     if (popup.classList.contains('open') && !guide.hidden && retry.onclick === retryMeter) {
-      openClaudeMeterGuide(provider, afterUnlock);
+      openQuotaMeterGuide(provider, afterUnlock);
     }
   };
 
@@ -13241,24 +13267,38 @@ function openClaudeMeterGuide(provider, afterUnlock = false) {
           popup.classList.remove('open');
           openAuthPanel('keychain', async () => {
             await refresh();
-            openClaudeMeterGuide(provider, true);
+            openQuotaMeterGuide(provider, true);
           }, { mode: 'unlock' });
         };
       }).catch(() => {});
     }
-  } else if (snapshot?.authRequired) {
-    message.textContent = 'Sign in to Claude Code for this provider to load usage.';
-    action.textContent = 'Sign in to Claude Code';
+  } else if (snapshot?.authRequired && _providerMetadata[provider]?.dedicated_login && HARNESS_LABELS[harness] && !provider.startsWith('@')) {
+    const name = HARNESS_LABELS[harness];
+    message.textContent = `Sign in to ${name} for this provider to load usage.`;
+    action.textContent = `Sign in to ${name}`;
     action.hidden = false;
     action.onclick = () => {
       popup.classList.remove('open');
-      openAuthPanel('claudecode', async () => {
+      openAuthPanel(harness, async () => {
         await refresh();
-        openClaudeMeterGuide(provider);
+        openQuotaMeterGuide(provider);
       }, { provider });
     };
   } else {
-    message.textContent = snapshot?.text || 'Claude Code usage is unavailable. Retry the meter.';
+    message.textContent = snapshot?.text || 'Usage is unavailable. Retry the meter.';
+    const setupId = quotaConfigFor(provider)?.credsPopupId;
+    if (setupId && !_providerMetadata[provider]?.dedicated_login && !provider.startsWith('@')) {
+      action.textContent = isBalanceGauge(provider) ? 'Budget settings' : 'Usage settings';
+      action.hidden = false;
+      action.onclick = event => {
+        if (setupId === popup.id) return showClaudeWebMeterSetup();
+        event.stopPropagation();
+        popup.classList.remove('open');
+        const setup = document.getElementById(setupId);
+        if (isBalanceGauge(provider)) setup.dataset.gauge = gaugeType;
+        setup.classList.add('open');
+      };
+    }
   }
 }
 
@@ -13289,16 +13329,32 @@ function initQuota() {
     </span>`;
 
   const credsPopup = document.getElementById(cfg.credsPopupId);
-  quotaDisplay.addEventListener('click', () => {
-    if (gaugeTypeFor(activeQuotaBackend) !== 'claude') return;
-    if (_providerMetadata[activeQuotaBackend]?.dedicated_login) {
-      if (credsPopup.classList.contains('open') && !document.getElementById('claude-meter-guide').hidden) {
+  // Handle errors before each gauge’s normal click action (credentials, budget or refresh).
+  for (const { displayId } of Object.values(QUOTA_CONFIG)) {
+    const display = document.getElementById(displayId);
+    display.addEventListener('keydown', event => {
+      if (display.tagName === 'BUTTON' || !display.classList.contains('error')) return;
+      if (event.key === 'Enter' || event.key === ' ') {
+        event.preventDefault();
+        display.click();
+      }
+    });
+    display.addEventListener('click', event => {
+      if (!display.classList.contains('error')) return;
+      event.stopImmediatePropagation();
+      procStatusPopup.classList.remove('open');
+      document.querySelectorAll('#codex-creds-popup, #cursor-creds-popup, #balance-max-popup')
+        .forEach(popup => popup.classList.remove('open'));
+      const guide = document.getElementById('claude-meter-guide');
+      if (credsPopup.classList.contains('open') && !guide.hidden && guide.dataset.provider === activeQuotaBackend) {
         credsPopup.classList.remove('open');
       } else {
-        openClaudeMeterGuide(activeQuotaBackend);
+        openQuotaMeterGuide(activeQuotaBackend);
       }
-      return;
-    }
+    }, true);
+  }
+  quotaDisplay.addEventListener('click', () => {
+    if (gaugeTypeFor(activeQuotaBackend) !== 'claude') return;
     if (!document.getElementById('claude-meter-guide').hidden) {
       showClaudeWebMeterSetup();
       credsPopup.classList.add('open');
@@ -15706,7 +15762,7 @@ function renderProcPopup(processes, queued) {
       const provider = btn.dataset.provider;
       if (btn.dataset.recovery === 'true') {
         procStatusPopup.classList.remove('open');
-        openClaudeMeterGuide(provider);
+        openQuotaMeterGuide(provider);
         return;
       }
       const account = procClaudeAccounts.get(provider);
@@ -22962,7 +23018,7 @@ const _TEXT_EXTS = new Set(['txt','md','py','js','mjs','cjs','ts','jsx','tsx','j
   'h','hpp','cs','php','swift','kt','kts','lua','r','sql','html','css','xml','svg',
   'log','env','gitignore','dockerfile','makefile','lock','csv','tsv']);
 
-const _WEB_PREVIEW_EXTS = new Set(['html','htm','svg','pdf','png','jpg','jpeg','gif','webp','avif','md','markdown']);
+const _WEB_PREVIEW_EXTS = new Set(['html','htm','svg','png','jpg','jpeg','gif','webp','avif','md','markdown']);
 
 const _GENERIC_SUFFIXES = new Set(['example', 'sample', 'dist', 'template', 'orig', 'bak']);
 
@@ -23063,6 +23119,7 @@ function openFilesTabView() {
 }
 
 const FV_MAX_PREVIEW_BYTES = 2 * 1024 * 1024;
+const FV_MAX_PDF_PREVIEW_BYTES = 64 * 1024 * 1024;
 const FV_MAX_DOCX_PREVIEW_BYTES = 16 * 1024 * 1024;
 const fileViewerLoads = new WeakMap();
 const fileDrafts = new WeakMap();
@@ -23342,7 +23399,7 @@ function openFileViewer(initialPath, initialLine, initialEndLine, inlineContaine
   closeBtn.title = 'Close';
   closeBtn.setAttribute('aria-label', 'Close');
   closeBtn.innerHTML = FV_ICON_CLOSE;
-  actions.append(folderStar, sortBtn, sortMenu, newFolderBtn, newFileBtn, uploadBtn, previewBtn, historyBtn, editBtn, saveBtn, renameBtn, cancelBtn, deleteBtn, copyBtn, closeBtn);
+  actions.append(folderStar, sortBtn, sortMenu, newFolderBtn, newFileBtn, uploadBtn, previewBtn, historyBtn, editBtn, renameBtn, deleteBtn, cancelBtn, saveBtn, copyBtn, closeBtn);
 
   // edit toolbar (shown only in edit mode, directly below the file viewer header)
   const editToolbar = document.createElement('div');
@@ -24117,6 +24174,7 @@ function openFileViewer(initialPath, initialLine, initialEndLine, inlineContaine
     editBtn.hidden = true;
     historyBtn.hidden = true;
     renameBtn.hidden = true;
+    deleteBtn.hidden = true;
     cancelBtn.hidden = false;
     saveBtn.hidden = false;
     editStatus.textContent = 'No changes';
@@ -24501,9 +24559,10 @@ function openFileViewer(initialPath, initialLine, initialEndLine, inlineContaine
       const isImage = ct.startsWith('image/');
       pathIsImage = isImage;
       const isVideo = ct.startsWith('video/');
+      const isPdf = ct.split(';', 1)[0] === 'application/pdf';
       const isDocx = /\.docx$/i.test(path) && !ct.includes('application/json');
-      if (isImage || isVideo || isDocx || (!ct.includes('text/') && !ct.includes('application/json') && !_isTextPath(path))) {
-        if (!isDocx || isImage || isVideo) void res.body?.cancel().catch(() => {});
+      if (isImage || isVideo || isPdf || isDocx || (!ct.includes('text/') && !ct.includes('application/json') && !_isTextPath(path))) {
+        if (!isPdf && (!isDocx || isImage || isVideo)) void res.body?.cancel().catch(() => {});
         pathKind = 'file';
         pathIsText = false;
         fileText = '';
@@ -24514,7 +24573,18 @@ function openFileViewer(initialPath, initialLine, initialEndLine, inlineContaine
           src: '/localfile?' + new URLSearchParams({ path, _t: Date.now() }),
           alt: path.split('/').pop() || path,
         });
-        else if (documentViewer && webPreview) _renderWebFilePreview(body, path, true, fragment);
+        else if (isPdf) {
+          if (isMobileViewport() || navigator.maxTouchPoints > 0 || !navigator.pdfViewerEnabled) {
+            await _renderPdfPages(body, path, res, signal, fragment);
+            return;
+          }
+          // A browser PDF handler may open the URL outside the paired session.
+          const pdf = await res.blob();
+          if (signal.aborted) return;
+          const url = URL.createObjectURL(pdf);
+          signal.addEventListener('abort', () => URL.revokeObjectURL(url), { once: true });
+          _renderWebFilePreview(body, path, documentViewer, fragment, url);
+        } else if (documentViewer && webPreview) _renderWebFilePreview(body, path, documentViewer, fragment);
         else if (isVideo) _renderVideoFilePreview(body, path);
         else if (isDocx) void _renderDocxFilePreview(body, path, res, signal);
         else _renderFilePreviewFallback(body, path);
@@ -25419,7 +25489,11 @@ async function _extractDocxText(arrayBuffer, signal) {
   }
 }
 
-async function _readDocxPreviewBytes(response) {
+async function _readPreviewBytes(response, limit) {
+  if (Number(response.headers.get('content-length')) > limit) {
+    void response.body?.cancel().catch(() => {});
+    return null;
+  }
   if (!response.body) return new ArrayBuffer(0);
   const reader = response.body.getReader();
   const chunks = [];
@@ -25427,7 +25501,7 @@ async function _readDocxPreviewBytes(response) {
   try {
     for (let chunk = await reader.read(); !chunk.done; chunk = await reader.read()) {
       size += chunk.value.byteLength;
-      if (size > FV_MAX_DOCX_PREVIEW_BYTES) {
+      if (size > limit) {
         void reader.cancel().catch(() => {});
         return null;
       }
@@ -25441,12 +25515,6 @@ async function _readDocxPreviewBytes(response) {
 
 async function _renderDocxFilePreview(container, path, response, signal) {
   const tooLarge = 'This document is too large to preview.';
-  if (Number(response.headers.get('content-length')) > FV_MAX_DOCX_PREVIEW_BYTES) {
-    void response.body?.cancel().catch(() => {});
-    _renderFilePreviewFallback(container, path, null, tooLarge);
-    return;
-  }
-
   const preview = document.createElement('div');
   const toolbar = document.createElement('div');
   toolbar.className = 'fv-docx-toolbar';
@@ -25460,7 +25528,7 @@ async function _renderDocxFilePreview(container, path, response, signal) {
   container.replaceChildren(preview);
 
   try {
-    const arrayBuffer = await _readDocxPreviewBytes(response);
+    const arrayBuffer = await _readPreviewBytes(response, FV_MAX_DOCX_PREVIEW_BYTES);
     if (signal.aborted || !preview.isConnected) return;
     if (!arrayBuffer) {
       _renderFilePreviewFallback(container, path, null, tooLarge);
@@ -25520,7 +25588,100 @@ function _renderVideoFilePreview(container, path) {
   video.src = '/localfile?' + new URLSearchParams({ path, _t: Date.now() });
 }
 
-function _renderWebFilePreview(container, path, documentViewer = false, fragment = '') {
+async function _renderPdfPages(container, path, response, signal, fragment) {
+  // PDF.js 6.5.438, served locally. Only keep nearby pages rasterized.
+  let loading, observer;
+  const renders = new Map();
+  function release(slot) {
+    const entry = renders.get(slot);
+    if (!entry) return;
+    renders.delete(slot);
+    entry.task?.cancel();
+    // Release the backing store immediately, including on memory-limited WebKit.
+    if (entry.canvas) entry.canvas.width = 0;
+    slot.replaceChildren();
+  }
+  function dispose() {
+    signal.removeEventListener('abort', dispose);
+    observer?.disconnect();
+    for (const slot of renders.keys()) release(slot);
+    loading?.destroy().catch(() => {});
+  }
+  signal.addEventListener('abort', dispose, { once: true });
+  function failed() {
+    if (signal.aborted) return;
+    dispose();
+    _renderFilePreviewFallback(container, path, null, 'Could not preview this PDF.');
+  }
+  try {
+    const data = await _readPreviewBytes(response, FV_MAX_PDF_PREVIEW_BYTES);
+    if (signal.aborted) return;
+    if (!data) {
+      dispose();
+      _renderFilePreviewFallback(container, path, null, 'This PDF is too large to preview.');
+      return;
+    }
+    const pdfjs = await import('/vendor/pdf.min.mjs');
+    if (signal.aborted) return;
+    pdfjs.GlobalWorkerOptions.workerSrc = '/vendor/pdf.worker.min.mjs';
+    loading = pdfjs.getDocument({ data, useSystemFonts: true });
+    const pdf = await loading.promise;
+    // A damaged first page should not block the rest of the document.
+    const first = await pdf.getPage(1).then(page => page.getViewport({ scale: 1 })).catch(() => null);
+    if (signal.aborted) return;
+    container.replaceChildren();
+    container.classList.remove('fv-web-preview-body');
+    async function draw(slot, entry) {
+      const page = await pdf.getPage(Number(slot.dataset.page));
+      if (renders.get(slot) !== entry) return;
+      const size = page.getViewport({ scale: 1 });
+      const scale = Math.min(slot.clientWidth * devicePixelRatio / size.width,
+        Math.sqrt(4000000 / (size.width * size.height)));
+      const viewport = page.getViewport({ scale });
+      const canvas = document.createElement('canvas');
+      entry.canvas = canvas;
+      canvas.width = Math.ceil(viewport.width);
+      canvas.height = Math.ceil(viewport.height);
+      slot.style.aspectRatio = viewport.width + ' / ' + viewport.height;
+      slot.setAttribute('role', 'img');
+      slot.replaceChildren(canvas);
+      entry.task = page.render({ canvas, viewport });
+      try { await entry.task.promise; }
+      catch (err) { if (err.name !== 'RenderingCancelledException') throw err; }
+      finally { page.cleanup(); }
+    }
+    observer = new IntersectionObserver(entries => {
+      for (const { target, isIntersecting } of entries) {
+        if (!isIntersecting) {
+          release(target);
+        } else if (!signal.aborted && !renders.has(target)) {
+          const entry = {};
+          renders.set(target, entry);
+          draw(target, entry).catch(() => {
+            if (renders.get(target) !== entry) return;
+            release(target);
+            target.setAttribute('role', 'group');
+            target.replaceChildren(`Could not preview page ${target.dataset.page}. `, _filePreviewDownloadLink(path));
+          });
+        }
+      }
+    }, { root: container, rootMargin: '75% 0px' });
+    for (let n = 1; n <= pdf.numPages; n++) {
+      const slot = document.createElement('div');
+      slot.className = 'fv-pdf-page';
+      slot.dataset.page = n;
+      slot.setAttribute('role', 'img');
+      slot.setAttribute('aria-label', `Page ${n} of ${pdf.numPages}`);
+      slot.style.aspectRatio = first ? first.width + ' / ' + first.height : '1';
+      container.append(slot);
+      observer.observe(slot);
+    }
+    const start = Number(new URLSearchParams(fragment.slice(1)).get('page')) || 1;
+    container.children[start - 1]?.scrollIntoView({ block: 'start' });
+  } catch { failed(); }
+}
+
+function _renderWebFilePreview(container, path, documentViewer = false, fragment = '', pdfUrl = null) {
   container.classList.add('fv-web-preview-body');
   container.innerHTML = '';
   const frame = document.createElement('iframe');
@@ -25531,7 +25692,7 @@ function _renderWebFilePreview(container, path, documentViewer = false, fragment
     frame.setAttribute('sandbox', documentViewer ? 'allow-scripts allow-popups' : 'allow-scripts');
     if (documentViewer) params.set('document_preview', 'true');
   }
-  frame.src = '/localfile?' + params + fragment;
+  frame.src = (pdfUrl || '/localfile?' + params) + fragment;
   container.appendChild(frame);
 }
 

@@ -39,12 +39,77 @@ test('topbar quota gauge keeps its neutral original treatment', async ({ page })
   await expect(page.locator('#quota-creds-popup')).toHaveClass(/open/);
 });
 
+test('mobile Codex errors share the compact meter and retry guide', async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 844 });
+  await mockShell(page);
+  let error = 'Provider sign-in is in progress';
+  await page.route('**/quota/provider/openai_pers', route => route.fulfill({ status: 401, json: { error } }));
+  let unavailable = true;
+  await page.route('**/quota/provider/openai_pers?fresh=1', route => unavailable
+    ? route.fulfill({ status: 502, json: {} })
+    : route.fulfill({ json: { status: 'ok', raw: 18, used_percent: 18 } }));
+  await page.goto('/');
+  await page.evaluate(async () => {
+    await bootBannerSettled;
+    _providerMetadata.openai_pers = {
+      label: 'OpenAI Personal', gauge: { type: 'codex' }, dedicated_login: true,
+    };
+    setVisibleQuotaBackend('openai_pers');
+    await fetchQuotaForBackend('openai_pers');
+  });
+  const meter = page.getByRole('button', { name: 'OpenAI Personal usage settings' });
+  await expect(meter.locator('#codex-5h-pct')).toHaveText('!');
+  await expect(meter.locator('#codex-quota-label')).toBeEmpty();
+  await expect(meter.locator('.quota-7d-group')).toBeHidden();
+  await meter.click();
+  await expect(page.locator('#codex-creds-popup')).toBeHidden();
+  await expect(page.locator('#quota-creds-popup')).toContainText('OpenAI Personal usage');
+  await expect(page.locator('#claude-meter-message')).toHaveText(error);
+  await expect(page.locator('#claude-meter-action')).toBeHidden();
+  error = 'Provider is signed out';
+  await page.evaluate(() => fetchQuotaForBackend('openai_pers'));
+  await expect(page.getByRole('button', { name: 'Sign in to Codex', exact: true })).toBeVisible();
+  await page.getByRole('button', { name: 'Retry meter' }).click();
+  await expect(page.locator('#claude-meter-message')).toContainText('temporarily unavailable');
+  await expect(page.locator('#claude-meter-action')).toBeHidden();
+  await page.evaluate(() => setVisibleQuotaBackend('anthropic'));
+  await expect(page.locator('#quota-creds-popup')).toBeHidden();
+  await page.evaluate(() => setVisibleQuotaBackend('openai_pers'));
+  await meter.click();
+  unavailable = false;
+  await page.getByRole('button', { name: 'Retry meter' }).click();
+  await expect(page.locator('#codex-5h-pct')).toHaveText('18');
+  await expect(page.locator('#codex-quota-display .quota-7d-group')).toBeVisible();
+  await expect(meter).toHaveCount(0);
+});
+
+test('host Codex meter keeps setup available and clears stale recovery actions', async ({ page }) => {
+  await mockShell(page);
+  await page.goto('/');
+  await page.evaluate(async () => {
+    await bootBannerSettled;
+    _providerMetadata.host = { label: 'Host', gauge: { type: 'codex' } };
+    setVisibleQuotaBackend('host');
+    showQuotaError('host', 'Credentials expired', { authRequired: true });
+  });
+  const meter = page.locator('#codex-quota-display');
+  await meter.press('Enter');
+  await page.getByRole('button', { name: 'Usage settings', exact: true }).click();
+  await expect(page.locator('#codex-creds-popup')).toBeVisible();
+  await meter.click();
+  await expect(page.locator('#codex-creds-popup')).toBeHidden();
+  await page.evaluate(() => renderQuotaLoaded('host', { pct: 25 }));
+  await expect(page.locator('#claude-meter-message')).toHaveText('Usage is connected.');
+  await expect(page.locator('#claude-meter-action')).toBeHidden();
+  await expect(page.locator('#claude-meter-retry')).toBeHidden();
+});
+
 test('dedicated Claude meter guides Keychain recovery and retries without starting login', async ({ page }) => {
   await page.setViewportSize({ width: 390, height: 844 });
   await mockShell(page);
   await page.route('**/config/realtime', route => route.fulfill({ json: { transport: 'sse' } }));
   let usageError = 'Provider is signed out';
-  await page.route('**/quota/provider/anthropic_pers', route => usageError
+  await page.route('**/quota/provider/anthropic_pers*', route => usageError
     ? route.fulfill({ status: usageError === 'Temporary outage' ? 502 : 401, json: { error: usageError, code: usageError === 'Provider credentials unavailable' ? 'keychain_interaction_required' : undefined } })
     : route.fulfill({ json: { status: 'ok', raw: 42, used_percent: 42 } }));
   let finishAccountLookup;
@@ -350,7 +415,7 @@ test('quota transient errors retry before showing failure', async ({ page }) => 
   expect(result.delays).toEqual([3000, 10000, 30000, 60000]);
   expect(result.quotaCalls).toBe(4);
   expect(result.afterFirst).toEqual({ text: '', isError: false });
-  expect(result.finalText).toBe('Claude error');
+  expect(result.finalText).toBe('');
   expect(result.finalIsError).toBe(true);
 });
 
@@ -585,7 +650,7 @@ test('codex quota auth error keeps retrying without page refresh', async ({ page
   });
 
   expect(result).toEqual({
-    afterError: { errored: true, text: 'GPT auth', hasRetry: true },
+    afterError: { errored: true, text: '', hasRetry: true },
     recovered: true,
     text: '18',
   });
