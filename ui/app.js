@@ -1251,7 +1251,8 @@ async function openConnectModal(preferredTab) {
     urlEl.textContent = displayUrl.length > 48 ? `${displayUrl.slice(0, 48)}…` : displayUrl;
     const copyBtn = document.createElement('button');
     copyBtn.type = 'button';
-    copyBtn.className = 'btn-ghost connect-copy-btn';
+    copyBtn.className = 'connect-copy-btn';
+    copyBtn.dataset.btn = 'secondary';
     copyBtn.textContent = 'Copy link';
     copyBtn.addEventListener('click', async () => {
       try { await navigator.clipboard.writeText(url); copyBtn.textContent = 'Copied'; }
@@ -1284,7 +1285,7 @@ async function openConnectModal(preferredTab) {
     status.setAttribute('role', 'status');
     const generate = document.createElement('button');
     generate.type = 'button';
-    generate.className = 'btn-ghost';
+    generate.dataset.btn = 'primary';
     generate.textContent = 'Generate pairing QR';
     let expiresAt = null;
     generate.addEventListener('click', async () => {
@@ -1330,7 +1331,8 @@ async function openConnectModal(preferredTab) {
     const refreshBtn = document.createElement('button');
     refreshBtn.id = 'shore-pair-refresh';
     refreshBtn.type = 'button';
-    refreshBtn.className = 'btn-ghost shore-pair-refresh';
+    refreshBtn.className = 'shore-pair-refresh';
+    refreshBtn.dataset.btn = 'secondary';
     refreshBtn.textContent = 'Generate new code';
     refreshBtn.addEventListener('click', () => {
       agentsquidStarted = false;
@@ -1472,7 +1474,8 @@ async function openConnectModal(preferredTab) {
       pendingRequests.replaceChildren();
       for (const request of requests) {
         const review = document.createElement('button');
-        review.type = 'button'; review.className = 'btn-ghost';
+        review.type = 'button';
+        review.dataset.btn = 'secondary';
         review.textContent = `Review browser ${request.device_id.slice(0, 8)}… pairing request`;
         review.addEventListener('click', () => { close(); openPairingPrompt(request); });
         pendingRequests.appendChild(review);
@@ -1514,7 +1517,8 @@ function _shoreRenderDeviceList(container) {
       if (paired) label.title = paired.toLocaleString();
       const revokeBtn = document.createElement('button');
       revokeBtn.type = 'button';
-      revokeBtn.className = 'btn-ghost shore-device-revoke';
+      revokeBtn.className = 'shore-device-revoke';
+      revokeBtn.dataset.btn = 'danger';
       revokeBtn.textContent = 'Revoke';
       revokeBtn.addEventListener('click', () => {
         if (revokeBtn.dataset.confirming !== '1') {
@@ -4905,6 +4909,7 @@ function confirmRestartWithRunningPrompts(rows, {
   title = 'Running prompts will be stopped',
   copy = 'Restarting now will stop these active prompts before the server restarts.',
   confirmLabel = 'Restart',
+  confirmStyle = 'danger',
   confirmResult = true,
   secondaryLabel = null,
   secondaryResult = false,
@@ -4923,6 +4928,7 @@ function confirmRestartWithRunningPrompts(rows, {
     document.getElementById('restart-modal-title').textContent = title;
     document.getElementById('restart-modal-copy').textContent = copy;
     confirmBtn.textContent = confirmLabel;
+    confirmBtn.dataset.btn = confirmStyle;
     if (secondaryLabel) {
       secondaryBtn.textContent = secondaryLabel;
       secondaryBtn.hidden = false;
@@ -6121,11 +6127,11 @@ function parseAuthRequiredError(text) {
 
 function authActionButtonHtml(harness, errorText = '', provider = null) {
   if (harness === 'cursor' && /keychain is locked/i.test(errorText)) {
-    return '<button type="button" class="auth-login-btn" data-auth-mode="unlock">Unlock keychain</button> ';
+    return '<button type="button" class="auth-login-btn" data-btn="secondary" data-auth-mode="unlock">Unlock keychain</button> ';
   }
   const label = provider ? (_providerMetadata[provider]?.label || provider) : HARNESS_LABELS[harness] || harness;
   const target = provider ? ` data-provider="${escapeHtml(provider)}"` : '';
-  return `<button type="button" class="auth-login-btn" data-harness="${escapeHtml(harness)}"${target}>Log in to ${escapeHtml(label)}</button> `;
+  return `<button type="button" class="auth-login-btn" data-btn="secondary" data-harness="${escapeHtml(harness)}"${target}>Log in to ${escapeHtml(label)}</button> `;
 }
 
 function openPeerLogin(harness, alias, destination, retry = null) {
@@ -8068,7 +8074,7 @@ async function sendMessage(text, opts = {}) {
       header: 'Provider approval',
       title: 'Allow this provider for one turn?',
       copy: result.detail,
-      confirmLabel: 'Allow once',
+      confirmLabel: 'Allow once', confirmStyle: 'primary',
     });
     if (!approved || controller.signal.aborted) return false;
     chatPayload.provider_approval = result.approval_token;
@@ -9115,7 +9121,7 @@ function makeDeferredDiff(endpoint, toggle, container, expandedClass) {
   status.setAttribute('role', 'status');
   const more = document.createElement('button');
   more.type = 'button';
-  more.className = 'btn-ghost';
+  more.dataset.btn = 'neutral';
   more.hidden = true;
   scroll.append(lines, status, more);
 
@@ -12113,6 +12119,7 @@ function initFlowView() {
     const btn = document.createElement('button');
     btn.type = 'button';
     btn.className = 'flow-example-btn';
+    btn.dataset.btn = 'secondary';
     btn.textContent = ex;
     btn.addEventListener('click', () => {
       input.value = ex;
@@ -15588,7 +15595,7 @@ function renderQuotaStatus() {
 }
 
 function procStopButton(row) {
-  return `<button class="proc-stop-btn" data-msgid="${row.msg_id || ''}" data-topic="${row.topic || ''}" data-agent="${row.agent || ''}">Stop</button>`;
+  return `<button class="proc-stop-btn" data-btn="danger" data-msgid="${row.msg_id || ''}" data-topic="${row.topic || ''}" data-agent="${row.agent || ''}">Stop</button>`;
 }
 
 function procRoute(route, key, icon = '') {
@@ -15619,7 +15626,7 @@ function renderProcActivity(processes, queued) {
         <tr>
           <td class="proc-route-cell">${procRoute(`#${r.topic || '—'}@${r.agent || '—'}`, r.msg_id ?? r.position, '')}</td>
           <td class="proc-queue-preview">${r.prompt_preview || '—'}</td>
-          <td><button class="proc-deq-btn" data-topic="${r.topic || ''}" data-pos="${r.position}" data-msgid="${r.msg_id || ''}">✕</button></td>
+          <td><button class="proc-deq-btn" data-btn="neutral" data-topic="${r.topic || ''}" data-pos="${r.position}" data-msgid="${r.msg_id || ''}">✕</button></td>
         </tr>`).join('');
       body += `<div class="proc-section-label">Queued</div>
         <table class="proc-turn-table"><thead><tr><th>Route</th><th>Prompt</th><th></th></tr></thead>
@@ -15653,8 +15660,8 @@ function renderProcActivity(processes, queued) {
         <td class="proc-queue-preview" title="${escapeHtml(w.target)}">${escapeHtml(w.target)}${w.instructions ? `<br><small>${escapeHtml(w.instructions)}</small>` : ''}</td>
         <td title="${escapeHtml(w.pause_reason || '')}">${status}</td>
         <td>${job}</td>
-        <td>${w.status === 'active' ? `<button class="proc-watch-control proc-deq-btn" data-action="pause" data-watch-id="${escapeHtml(w.id)}" data-version="${w.version}" aria-label="Pause watch">Pause</button>` : ''}
-        <button class="proc-watch-control proc-watch-stop proc-deq-btn" data-action="cancel" data-watch-id="${escapeHtml(w.id)}" data-version="${w.version}" title="Cancel watch" aria-label="Cancel watch">✕</button></td>
+        <td>${w.status === 'active' ? `<button class="proc-watch-control proc-deq-btn" data-btn="secondary" data-action="pause" data-watch-id="${escapeHtml(w.id)}" data-version="${w.version}" aria-label="Pause watch">Pause</button>` : ''}
+        <button class="proc-watch-control proc-watch-stop proc-deq-btn" data-btn="danger" data-action="cancel" data-watch-id="${escapeHtml(w.id)}" data-version="${w.version}" title="Cancel watch" aria-label="Cancel watch">✕</button></td>
       </tr>`;
     }).join('');
     body += `<div class="proc-section-label">Monitoring (${cachedWatchRows.length})</div><table><thead><tr><th>Route</th><th>Target / prompt</th><th>Status</th><th>Last job</th><th></th></tr></thead><tbody>${rows}</tbody></table>`;
@@ -15819,9 +15826,9 @@ function renderProcFlows() {
           ${when ? `<br><small>${escapeHtml(when.toLocaleString())}</small>` : ''}</td>
         <td title="${status}">${escapeHtml(progress)}${queued ? `<br><small>${status}</small>` : ''}</td>
         <td>${flowStatusStale ? '' : stoppable
-          ? `<button type="button" class="proc-stop-btn" data-flow-stop="${escapeHtml(flowKey)}">Stop</button>`
+          ? `<button type="button" class="proc-stop-btn" data-btn="danger" data-flow-stop="${escapeHtml(flowKey)}">Stop</button>`
           : item.id && ['waiting','eligible'].includes(item.state)
-            ? `<button type="button" class="proc-deq-btn" data-step="${escapeHtml(item.id)}">Cancel</button>` : ''}</td></tr>`;
+            ? `<button type="button" class="proc-deq-btn" data-btn="neutral" data-step="${escapeHtml(item.id)}">Cancel</button>` : ''}</td></tr>`;
     }).join('');
     return `<div class="proc-section-label">${label}</div>
       <table class="proc-turn-table proc-flow-table"><thead><tr><th>Route</th><th>Prompt</th><th>Steps</th><th></th></tr></thead>
@@ -16920,7 +16927,7 @@ function _renderTopicAgents(topic) {
           <div class="topic-meta">
             <span class="topic-badge">adhoc</span>
             ${adhocLaneTime}
-            <button class="topic-btn" data-topic-open="${escapeHtml(topic.name)}" data-agent-open="${escapeHtml(lane.agent)}" data-adhoc-open="1" type="button">Open</button>
+            <button class="topic-btn" data-btn="secondary" data-topic-open="${escapeHtml(topic.name)}" data-agent-open="${escapeHtml(lane.agent)}" data-adhoc-open="1" type="button">Open</button>
           </div>
         </div>`;
       }
@@ -16939,8 +16946,8 @@ function _renderTopicAgents(topic) {
         <div class="topic-prompt">${sessionPrompt}</div>
         <div class="topic-meta">
           ${sessionLaneTime}
-          <button class="topic-btn" data-topic-open="${escapeHtml(topic.name)}" data-agent-open="${escapeHtml(lane.agent)}" data-adhoc-open="0" type="button">Open</button>
-          ${lane.last_prompt ? `<button class="topic-btn danger" data-agent-del-topic="${escapeHtml(topic.name)}" data-agent-del-agent="${escapeHtml(lane.agent)}" data-agent-del-adhoc="0" type="button">Delete</button>` : ''}
+          <button class="topic-btn" data-btn="secondary" data-topic-open="${escapeHtml(topic.name)}" data-agent-open="${escapeHtml(lane.agent)}" data-adhoc-open="0" type="button">Open</button>
+          ${lane.last_prompt ? `<button class="topic-btn danger" data-btn="danger" data-agent-del-topic="${escapeHtml(topic.name)}" data-agent-del-agent="${escapeHtml(lane.agent)}" data-agent-del-adhoc="0" type="button">Delete</button>` : ''}
         </div>
       </div>`;
     if (lane.last_adhoc_prompt) {
@@ -16954,8 +16961,8 @@ function _renderTopicAgents(topic) {
           <div class="topic-meta">
             <span class="topic-badge">adhoc</span>
             ${adhocLaneTime}
-            <button class="topic-btn" data-topic-open="${escapeHtml(topic.name)}" data-agent-open="${escapeHtml(lane.agent)}" data-adhoc-open="1" type="button">Open</button>
-            ${!isDefaultTopic ? `<button class="topic-btn danger" data-agent-del-topic="${escapeHtml(topic.name)}" data-agent-del-agent="${escapeHtml(lane.agent)}" data-agent-del-adhoc="1" type="button">Delete</button>` : ''}
+            <button class="topic-btn" data-btn="secondary" data-topic-open="${escapeHtml(topic.name)}" data-agent-open="${escapeHtml(lane.agent)}" data-adhoc-open="1" type="button">Open</button>
+            ${!isDefaultTopic ? `<button class="topic-btn danger" data-btn="danger" data-agent-del-topic="${escapeHtml(topic.name)}" data-agent-del-agent="${escapeHtml(lane.agent)}" data-agent-del-adhoc="1" type="button">Delete</button>` : ''}
           </div>
         </div>`;
     }
@@ -17023,10 +17030,10 @@ function _renderTopicRows(topic, opts = {}) {
       <div class="topic-prompt">${prompt}</div>
       <div class="topic-meta">
         ${_topicStatusBadges(topic)}
-        <button class="topic-btn" data-topic-open="${escapeHtml(topic.name)}" type="button">Open</button>
-        ${subtopic ? '' : `<button class="topic-btn" data-topic-memory="${escapeHtml(topic.name)}" type="button">${memoryLabel}</button>`}
-        ${topic.name !== 'default' ? `<button class="topic-btn" data-topic-hide="${escapeHtml(topic.name)}" data-hidden="${topic.hidden ? '1' : '0'}" type="button">${hideLabel}</button>` : ''}
-        <button class="topic-btn danger" data-topic-delete="${escapeHtml(topic.name)}" type="button">${topic.name === 'default' ? 'Clear' : 'Delete'}</button>
+        <button class="topic-btn" data-btn="secondary" data-topic-open="${escapeHtml(topic.name)}" type="button">Open</button>
+        ${subtopic ? '' : `<button class="topic-btn" data-btn="secondary" data-topic-memory="${escapeHtml(topic.name)}" type="button">${memoryLabel}</button>`}
+        ${topic.name !== 'default' ? `<button class="topic-btn" data-btn="secondary" data-topic-hide="${escapeHtml(topic.name)}" data-hidden="${topic.hidden ? '1' : '0'}" type="button">${hideLabel}</button>` : ''}
+        <button class="topic-btn danger" data-btn="danger" data-topic-delete="${escapeHtml(topic.name)}" type="button">${topic.name === 'default' ? 'Clear' : 'Delete'}</button>
       </div>
     </div>
     <div class="topic-agents${subtopic ? ' subtopic' : ''}"${expanded ? '' : ' hidden'}>${_renderTopicAgents(topic)}</div>`;
@@ -17372,8 +17379,8 @@ function renderHarnessesCatalog(health) {
       codingHtml = `<span class="bcat-status-miss">✗ CLI not found</span>` +
         (installCmd ? `<div class="bcat-install">
           <code class="bcat-cmd">${escapeHtml(installCmd)}</code>
-          <button class="bcat-copy" data-cmd="${escapeHtml(installCmd)}">copy</button>
-          <button class="bcat-install-btn" data-target="${escapeHtml(id)}">install</button>
+          <button class="bcat-copy" data-btn="secondary" data-cmd="${escapeHtml(installCmd)}">copy</button>
+          <button class="bcat-install-btn" data-btn="primary" data-target="${escapeHtml(id)}">install</button>
         </div>` : '');
     }
 
@@ -17443,8 +17450,8 @@ function renderProvidersCatalog() {
     if (isBinaryBacked && !info.installed) {
       localHtml = `<div class="bcat-install">
         <code class="bcat-cmd">${escapeHtml(info.install_cmd)}</code>
-        <button class="bcat-copy" data-cmd="${escapeHtml(info.install_cmd)}">copy</button>
-        <button class="bcat-install-btn" data-target="${escapeHtml(id)}">install</button>
+        <button class="bcat-copy" data-btn="secondary" data-cmd="${escapeHtml(info.install_cmd)}">copy</button>
+        <button class="bcat-install-btn" data-btn="primary" data-target="${escapeHtml(id)}">install</button>
       </div>`;
     } else if (isBinaryBacked && info.installed) {
       // pulled_models is absent when the backend couldn't ask ollama (CLI
@@ -17458,14 +17465,14 @@ function renderProvidersCatalog() {
         return `
         <div class="bcat-model-row">
           <code class="bcat-cmd">${escapeHtml(m)}</code>
-          <button class="bcat-pull-btn" data-provider="${escapeHtml(id)}" data-model="${escapeHtml(m)}" ${pullDisabled}>pull</button>
-          <button class="bcat-rm-btn" data-provider="${escapeHtml(id)}" data-model="${escapeHtml(m)}" ${rmDisabled}>remove</button>
+          <button class="bcat-pull-btn" data-btn="primary" data-provider="${escapeHtml(id)}" data-model="${escapeHtml(m)}" ${pullDisabled}>pull</button>
+          <button class="bcat-rm-btn" data-btn="danger" data-provider="${escapeHtml(id)}" data-model="${escapeHtml(m)}" ${rmDisabled}>remove</button>
         </div>`;
       }).join('');
       localHtml = `<div class="bcat-models">${configuredModels}
         <div class="bcat-model-row bcat-custom-model">
           <input class="bcat-model-input" type="text" maxlength="200" placeholder="e.g. llama3.2:3b" aria-label="Ollama model name">
-          <button class="bcat-pull-btn" data-provider="${escapeHtml(id)}" disabled>pull</button>
+          <button class="bcat-pull-btn" data-btn="primary" data-provider="${escapeHtml(id)}" disabled>pull</button>
         </div>
       </div>`;
     }
@@ -17478,7 +17485,7 @@ function renderProvidersCatalog() {
       : info.codex_signed_in ? 'Signed in' : 'Signed out';
     const subscriptionLogin = agyProfile
       ? `<span class="bcat-hint">Separate AGY login</span>
-        <button type="button" class="bcat-agy-setup" data-provider="${escapeHtml(id)}">Open AGY setup</button>`
+        <button type="button" class="bcat-agy-setup" data-btn="secondary" data-provider="${escapeHtml(id)}">Open AGY setup</button>`
       : info.dedicated_login
       ? `<span class="bcat-hint">Separate ${subscriptionName} login</span>
         <span class="bcat-hint">${info.codex_home_unavailable || !info.codex_home
@@ -17733,7 +17740,7 @@ function showLoadError(container, resource, retry, detail = 'Check your connecti
   copy.append(title, advice);
   const button = document.createElement('button');
   button.type = 'button';
-  button.className = 'btn-ghost';
+  button.dataset.btn = 'secondary';
   button.textContent = 'Retry';
   button.onclick = () => { clearLoadError(resource); retry(); };
   panel.append(copy, button);
@@ -18436,8 +18443,8 @@ function showAgentCreatePrompt(agentName, onSaved) {
       <input id="acp-cwd" placeholder="cwd (default: ${_squidHome})" />
     </div>
     <div class="acp-actions">
-      <button id="acp-save">Create &amp; send</button>
-      <button id="acp-cancel">Cancel</button>
+      <button id="acp-save" data-btn="primary">Create &amp; send</button>
+      <button id="acp-cancel" data-btn="neutral">Cancel</button>
     </div>`;
 
   messages.appendChild(prompt);
@@ -18568,10 +18575,11 @@ function setupPeerSettings() {
       panel.removeAttribute('aria-busy');
     }
   }
-  function button(label, handler) {
+  function button(label, handler, style = 'secondary') {
     const el = document.createElement('button');
     el.type = 'button';
     el.textContent = label;
+    el.dataset.btn = style;
     el.onclick = () => run(handler);
     return el;
   }
@@ -18686,12 +18694,12 @@ function setupPeerSettings() {
       controls.append(select);
       return select;
     });
-    const cancel = button('Cancel', () => editProviders(content, item));
+    const cancel = button('Cancel', () => editProviders(content, item), 'neutral');
     const save = button('Save', async () => {
       await saveHost(content.parentElement, '/hosts', { prefix, refresh: true, cached: !preview, review, imports,
         allProviders: all.checked, targets: targets.map((select, i) =>
           !select || select.disabled || (groups[i].mixed && select.selectedIndex === 0) ? null : select.value) });
-    });
+    }, 'primary');
     const summary = content.closest('.peer-host').querySelector('summary');
     function updateCounts() {
       const selected = groups.filter((group, i) => group.agents.length && imports[i].enabled);
@@ -18743,7 +18751,7 @@ function setupPeerSettings() {
         await request(key ? '/keys/' + item.id : '/hosts/' + item.prefix, undefined, 'DELETE');
         if (key && secret.querySelector('input').value.startsWith('sqd_' + item.id + '_')) hideKey();
         await load(!key);
-      }));
+      }, 'danger'));
       if (key) {
         keyList.append(row);
         continue;
@@ -20145,7 +20153,7 @@ async function showBootBanner() {
             <div class="no-agent-row">
               <span class="no-agent-name">${a.name}</span>
               <code class="no-agent-cmd">${a.cmd}</code>
-              <button class="no-agent-copy" data-cmd="${a.cmd}">copy</button>
+              <button class="no-agent-copy" data-btn="secondary" data-cmd="${a.cmd}">copy</button>
             </div>`).join('')}
         </div>
         <div class="no-agent-restart">Then restart squid.</div>`;
@@ -20211,7 +20219,7 @@ function showCtxPopup(spanEl) {
   }
   if (flowRunId) {
     html += `<div class="ctx-popup-row ctx-popup-jump-row" data-jump-flow-run-id="${escapeHtml(flowRunId)}"><span class="ctx-popup-key">flow run</span><span class="ctx-popup-val ctx-popup-link" title="/jump flow:${escapeHtml(flowRunId)}">${escapeHtml(flowRunId)}</span></div>`;
-    html += '<button type="button" class="proc-stop-btn ctx-flow-stop" hidden>Stop Flow</button>';
+    html += '<button type="button" class="proc-stop-btn ctx-flow-stop" data-btn="danger" hidden>Stop Flow</button>';
   }
   if (shell) {
     const shellCwd = spanEl.dataset.shellCwd || '';
@@ -23517,14 +23525,14 @@ function openFileViewer(initialPath, initialLine, initialEndLine, inlineContaine
   uploadInput.multiple = true;
   uploadInput.hidden = true;
   const saveBtn = document.createElement('button');
-  saveBtn.className = 'fv-action-btn fv-edit-action-btn fv-save-btn';
+  saveBtn.className = 'fv-action-btn fv-save-btn';
   saveBtn.type = 'button';
   saveBtn.title = 'Save';
   saveBtn.setAttribute('aria-label', 'Save');
   saveBtn.innerHTML = FV_ICON_SAVE;
   saveBtn.hidden = true;
   const cancelBtn = document.createElement('button');
-  cancelBtn.className = 'fv-action-btn fv-edit-action-btn fv-cancel-btn';
+  cancelBtn.className = 'fv-action-btn fv-cancel-btn';
   cancelBtn.type = 'button';
   cancelBtn.title = 'Discard changes';
   cancelBtn.setAttribute('aria-label', 'Discard changes');
@@ -23631,6 +23639,7 @@ function openFileViewer(initialPath, initialLine, initialEndLine, inlineContaine
   pathModalFooter.className = 'fv-path-modal-footer';
   const pathModalCancel = document.createElement('button');
   pathModalCancel.type = 'button';
+  pathModalCancel.dataset.btn = 'neutral';
   pathModalCancel.textContent = 'Cancel';
   const pathModalConfirm = document.createElement('button');
   pathModalConfirm.type = 'submit';
@@ -23862,7 +23871,7 @@ function openFileViewer(initialPath, initialLine, initialEndLine, inlineContaine
     pathModalInput.value = isInput ? (value || '') : '';
     pathModalCancel.hidden = mode === 'alert';
     pathModalConfirm.textContent = confirmLabel || (mode === 'alert' ? 'OK' : mode === 'confirm' ? 'Confirm' : 'Save');
-    pathModalConfirm.classList.toggle('fv-path-modal-confirm-danger', !!danger);
+    pathModalConfirm.dataset.btn = danger ? 'danger' : 'primary';
     pathModalHint.textContent = hint || (isInput ? 'Edit the filename or destination path.' : '');
     pathModalError.textContent = '';
     pathModal.hidden = false;

@@ -29,7 +29,7 @@
   <link rel="stylesheet" href="/vendor/atom-one-dark.min.css" />
   <link rel="stylesheet" href="/vendor/xterm.css" />
   <link rel="stylesheet" href="/vendor/katex.min.css" />
-  <link rel="stylesheet" href="style.css?v=20261224-594" />
+  <link rel="stylesheet" href="style.css?v=20261224-596" />
   <script src="/vendor/highlight.min.js"></script>
   <script src="/vendor/katex.min.js"></script>
   <script src="/vendor/marked.min.js"></script>
@@ -212,8 +212,8 @@
         <div class="creds-inputs">
           <span class="creds-help-hint">Set your typical top-up amount to show the usage chart</span>
           <input id="balance-max-input" type="number" min="1" step="1" placeholder="e.g. 20" />
-          <button id="balance-max-save" type="button" class="btn-ghost">Set</button>
-          <button id="balance-max-clear" type="button" class="btn-ghost">Clear</button>
+          <button id="balance-max-save" type="button" data-btn="primary">Set</button>
+          <button id="balance-max-clear" type="button" data-btn="neutral">Clear</button>
           <span id="balance-max-status"></span>
         </div>
       </div>
@@ -236,7 +236,7 @@
         <div class="creds-inputs">
           <input id="codex-creds-account" type="text" placeholder="Workspace/account ID (optional)" aria-label="ChatGPT workspace/account ID" spellcheck="false" />
           <input id="codex-creds-token" type="password" placeholder="Bearer eyJ…" />
-          <button id="codex-creds-save" type="button" class="btn-ghost">Save</button>
+          <button id="codex-creds-save" type="button" data-btn="primary">Save</button>
           <span id="codex-creds-status"></span>
         </div>
       </div>
@@ -245,8 +245,8 @@
         <div id="claude-meter-guide" class="creds-guide" hidden>
           <strong id="claude-meter-title"></strong>
           <p id="claude-meter-message" role="status"></p>
-          <button id="claude-meter-action" type="button" class="btn-ghost" hidden></button>
-          <button id="claude-meter-retry" type="button" class="btn-ghost">Retry meter</button>
+          <button id="claude-meter-action" type="button" hidden data-btn="secondary"></button>
+          <button id="claude-meter-retry" type="button" data-btn="secondary">Retry meter</button>
         </div>
         <div id="claude-web-meter-setup">
           <div class="creds-auto-row">
@@ -257,7 +257,7 @@
                 <option value="">Choose a browser profile</option>
               </select>
             </div>
-            <button id="creds-auto" type="button" class="creds-auto-btn" disabled>Review</button>
+            <button id="creds-auto" type="button" class="creds-auto-btn" disabled data-btn="secondary">Review</button>
           </div>
           <span id="creds-auto-status" class="creds-auto-status"></span>
           <details class="creds-guide" id="claude-remote-guide">
@@ -277,13 +277,13 @@
               <input id="creds-key" type="password" placeholder="Session key" />
               <span class="creds-key-hint">DevTools → Application → Cookies → claude.ai → <code>sessionKey</code></span>
             </div>
-            <button id="creds-save" type="button" class="btn-ghost">Review</button>
+            <button id="creds-save" type="button" data-btn="primary">Review</button>
             <span id="creds-status" role="status"></span>
           </div>
           <div id="creds-review" hidden>
             <p id="creds-identity"></p>
             <p id="creds-account-change" role="status"></p>
-            <button id="creds-confirm" type="button" class="btn-ghost">Save this account</button>
+            <button id="creds-confirm" type="button" data-btn="primary">Save this account</button>
           </div>
         </div>
       </div>
@@ -297,9 +297,9 @@
       <div id="connection-banner" role="status" aria-live="polite" hidden>
         <span id="connection-status">Connecting to Squid…</span>
         <div id="connection-actions">
-        <button id="connection-latest" type="button" hidden>Jump to latest</button>
-        <button id="connection-retry" type="button" hidden>Retry</button>
-        <button id="connection-help" class="btn-ghost" type="button" aria-haspopup="dialog" aria-controls="connection-guide" aria-expanded="false">Connection help</button>
+        <button id="connection-latest" type="button" data-btn="primary" hidden>Jump to latest</button>
+        <button id="connection-retry" type="button" hidden data-btn="secondary">Retry</button>
+        <button id="connection-help" type="button" aria-haspopup="dialog" aria-controls="connection-guide" aria-expanded="false" data-btn="secondary">Connection help</button>
         </div>
       </div>
       <div id="connection-snackbar" role="status" aria-live="polite" hidden></div>
@@ -421,9 +421,9 @@
           <div id="restart-modal-processes"></div>
         </div>
         <div id="restart-modal-footer">
-          <button id="restart-modal-cancel" type="button">Cancel</button>
-          <button id="restart-modal-secondary" type="button" hidden></button>
-          <button id="restart-modal-confirm" type="button">Restart</button>
+          <button id="restart-modal-cancel" type="button" data-btn="neutral">Cancel</button>
+          <button id="restart-modal-secondary" type="button" hidden data-btn="danger"></button>
+          <button id="restart-modal-confirm" type="button" data-btn="danger">Restart</button>
         </div>
       </div>
     </div>
@@ -456,15 +456,15 @@
         <div id="pin-panel-header">
           <span class="settings-label">Pinned context</span>
           <div id="pin-panel-actions">
-            <button id="pin-panel-clear" type="button" class="btn-ghost" title="Clear pins">
+            <button id="pin-panel-clear" type="button" title="Clear pins" data-btn="neutral">
               <span class="material-symbols-outlined clear-icon-mobile" aria-hidden="true">keep_off</span>
               <span class="clear-label-desktop">Clear pins</span>
             </button>
-            <button id="pin-panel-clear-files" type="button" class="btn-ghost" title="Remove all attached files">
+            <button id="pin-panel-clear-files" type="button" title="Remove all attached files" data-btn="neutral">
               <span class="clear-files-label-desktop">Unattach</span>
               <span class="material-symbols-outlined clear-files-icon-mobile" aria-hidden="true">attach_file_off</span>
             </button>
-            <button id="pin-panel-upload" type="button" class="btn-ghost" title="Attach a file">
+            <button id="pin-panel-upload" type="button" title="Attach a file" data-btn="secondary">
               <span class="upload-label-desktop">Attach</span>
               <span class="material-symbols-outlined upload-icon-mobile" aria-hidden="true">attach_file</span>
             </button>
@@ -523,9 +523,9 @@
       <div id="auth-panel">
         <div id="auth-panel-header">
           <span id="auth-panel-title">Log in</span>
-          <button id="auth-panel-agy-setup-btn" type="button" hidden>Open AGY setup</button>
-          <button id="auth-panel-unlock-btn" type="button" hidden>Unlock keychain &amp; retry</button>
-          <button id="auth-panel-retry-btn" type="button" hidden>Retry</button>
+          <button id="auth-panel-agy-setup-btn" type="button" hidden data-btn="secondary">Open AGY setup</button>
+          <button id="auth-panel-unlock-btn" type="button" hidden data-btn="secondary">Unlock keychain &amp; retry</button>
+          <button id="auth-panel-retry-btn" type="button" hidden data-btn="secondary">Retry</button>
           <button id="auth-panel-cancel-btn" type="button" aria-label="Close login panel"><span class="close-desktop">Esc</span><span class="close-mobile">×</span></button>
         </div>
         <p id="auth-panel-agy-keychain-hint" hidden>If macOS shows “Keychain Not Found,” click <strong>Cancel</strong>. Resetting default keychains can delete saved passwords.</p>
@@ -534,14 +534,14 @@
           <a id="codex-device-link" target="_blank" rel="noopener noreferrer" hidden>Open activation page ↗</a>
           <div id="codex-device-code-row" hidden>
             <code id="codex-device-code"></code>
-            <button id="codex-device-copy" type="button">Copy code</button>
+            <button id="codex-device-copy" type="button" data-btn="secondary">Copy code</button>
           </div>
           <div id="claude-login-code-row" hidden>
             <label for="claude-login-code">Authorization code from Claude</label>
             <input id="claude-login-code" type="password" autocomplete="off" autocapitalize="none" spellcheck="false" placeholder="Paste the full code" />
-            <button id="claude-login-submit" type="button">Submit code</button>
+            <button id="claude-login-submit" type="button" data-btn="primary">Submit code</button>
           </div>
-          <button id="codex-device-details" type="button" aria-expanded="false">Show terminal details</button>
+          <button id="codex-device-details" data-btn="secondary" type="button" aria-expanded="false">Show terminal details</button>
         </div>
         <div id="auth-panel-term"></div>
         <div id="auth-panel-keypad" aria-label="Terminal navigation">
@@ -588,7 +588,7 @@
           </svg>
           <span id="pin-count"></span>
         </button>
-        <button id="send-btn" type="submit" aria-label="Send message">
+        <button id="send-btn" type="submit" aria-label="Send message" data-btn="primary">
           <span class="send-label">Send</span>
           <svg class="send-icon" width="18" height="18" viewBox="0 0 18 18" fill="none" aria-hidden="true">
             <path d="M3 9h11M10 5l4 4-4 4" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
@@ -619,7 +619,7 @@
         <textarea id="memory-editor" spellcheck="false"></textarea>
         <div id="memory-modal-footer">
           <div id="memory-path-group"><span id="memory-path"></span><span id="memory-token-count"></span><span id="memory-token-help" class="help-icon" data-tooltip="Tokens are chunks of text a model reads — roughly 1 token ≈ 4 characters or ¾ of a word. Code and punctuation tokenize differently from prose, so this is an estimate."><svg width="12" height="12" viewBox="0 0 15 15" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" aria-hidden="true"><circle cx="7.5" cy="7.5" r="6.5"/><path d="M5.8 5.8a1.7 1.7 0 0 1 3.4 0c0 1.1-1.7 1.7-1.7 2.9"/><circle cx="7.5" cy="11" r="0.6" fill="currentColor" stroke="none"/></svg></span></div>
-          <button id="memory-save" type="button">Save</button>
+          <button id="memory-save" type="button" data-btn="primary">Save</button>
         </div>
       </div>
     </div>
@@ -635,8 +635,8 @@
           <div id="topic-delete-modal-copy"></div>
         </div>
         <div id="topic-delete-modal-footer">
-          <button id="topic-delete-cancel" type="button">Cancel</button>
-          <button id="topic-delete-confirm" type="button">Delete</button>
+          <button id="topic-delete-cancel" type="button" data-btn="neutral">Cancel</button>
+          <button id="topic-delete-confirm" type="button" data-btn="danger">Delete</button>
         </div>
       </div>
     </div>
@@ -655,8 +655,8 @@
           <div id="pairing-request-error" role="alert"></div>
         </div>
         <div id="pairing-request-footer">
-          <button id="pairing-request-later" type="button">Later</button>
-          <button id="pairing-request-reject" type="button">Reject</button>
+          <button id="pairing-request-later" type="button" data-btn="neutral">Later</button>
+          <button id="pairing-request-reject" type="button" data-btn="danger">Reject</button>
         </div>
       </div>
     </div>
@@ -672,8 +672,8 @@
           <div id="agent-session-modal-topics"></div>
         </div>
         <div id="agent-session-modal-footer">
-          <button id="agent-session-cancel" type="button">Cancel</button>
-          <button id="agent-session-confirm" type="button">Save and Clear</button>
+          <button id="agent-session-cancel" type="button" data-btn="neutral">Cancel</button>
+          <button id="agent-session-confirm" type="button" data-btn="primary">Save and Clear</button>
         </div>
       </div>
     </div>
@@ -689,9 +689,9 @@
           <div id="preset-name-modal-error"></div>
         </div>
         <div id="preset-name-modal-footer">
-          <button id="preset-name-overwrite" type="button" hidden>Overwrite</button>
-          <button id="preset-name-cancel" type="button">Cancel</button>
-          <button id="preset-name-confirm" type="button">Save</button>
+          <button id="preset-name-overwrite" type="button" hidden data-btn="danger">Overwrite</button>
+          <button id="preset-name-cancel" type="button" data-btn="neutral">Cancel</button>
+          <button id="preset-name-confirm" type="button" data-btn="primary">Save</button>
         </div>
       </div>
     </div>
@@ -711,9 +711,9 @@
         <p class="code-roots-description">To change these paths later, open Pinned context, click Topic memory, and edit <code>squid.code_roots</code>.</p>
         <div class="code-roots-error" role="alert"></div>
         <div class="acp-actions">
-          <button type="button" data-cancel>Cancel</button>
-          <button type="button" data-skip>Not a code project</button>
-          <button type="submit">Save and send</button>
+          <button type="button" data-cancel data-btn="neutral">Cancel</button>
+          <button type="button" data-skip data-btn="neutral">Not a code project</button>
+          <button type="submit" data-btn="primary">Save and send</button>
         </div>
       </form>
     </template>
@@ -788,8 +788,8 @@
                   <input type="text" id="sf-anchor-input" inputmode="numeric" placeholder="YYYY-MM-DD HH:mm:ss">
                 </label>
                 <div class="sf-anchor-actions">
-                  <button type="button" id="sf-anchor-apply" class="sf-chip">Apply</button>
-                  <button type="button" id="sf-anchor-clear" class="sf-chip">Reset to Now</button>
+                  <button type="button" id="sf-anchor-apply" data-btn="primary">Apply</button>
+                  <button type="button" id="sf-anchor-clear" data-btn="neutral">Reset to Now</button>
                 </div>
               </div>
             </div>
@@ -907,7 +907,7 @@
             <label for="af-name">Local alias</label>
             <span id="af-destination"></span>
             <label><input type="checkbox" id="af-enabled"> Enabled</label>
-            <button type="button" id="af-cancel">Cancel</button>
+            <button type="button" id="af-cancel" data-btn="neutral">Cancel</button>
           </div>
           <div class="agent-form-row">
             <input id="af-name"    type="text" placeholder="name" spellcheck="false" required title="Agent name. Mention it as @name in chat to send a prompt to this agent. Saving an existing name updates that agent." />
@@ -928,7 +928,7 @@
               </span>
               <input id="af-cwd" type="text" placeholder="/tmp/<user>/squid/…" spellcheck="false" aria-label="Working directory" title="Working directory where the agent runs. Leave blank to use Squid’s default directory; topic or task settings may override it." />
             </fieldset>
-            <button type="submit" class="agent-save-btn" aria-label="Save agent" title="Save agent">
+            <button type="submit" class="agent-save-btn" aria-label="Save agent" title="Save agent" data-btn="primary">
               <span class="agent-save-label">Save</span>
               <svg class="agent-save-icon" viewBox="0 0 24 24" aria-hidden="true">
                 <path d="M5 3h12l2 2v16H5z"></path>
@@ -947,8 +947,8 @@
         <div id="agents-auth-panel">
           <div id="agents-auth-panel-header">
             <span id="agents-auth-panel-title">Operation</span>
-            <button id="agents-auth-panel-restart-btn" type="button" hidden>Restart Squid</button>
-            <button id="agents-auth-panel-retry-btn" type="button" hidden>Retry</button>
+            <button id="agents-auth-panel-restart-btn" type="button" hidden data-btn="danger">Restart Squid</button>
+            <button id="agents-auth-panel-retry-btn" type="button" hidden data-btn="secondary">Retry</button>
             <button id="agents-auth-panel-cancel-btn" type="button" aria-label="Close operation panel"><span class="close-desktop">Esc</span><span class="close-mobile">×</span></button>
           </div>
           <div id="agents-auth-panel-term"></div>
@@ -962,13 +962,13 @@
           <p>Generate a key here and give it to a trusted host so it can use this Squid’s agents.</p>
           <form id="peer-key-form">
             <label>Key name<input name="keyName" placeholder="e.g. Laptop" required maxlength="80"></label>
-            <button>Generate API key</button>
+            <button data-btn="primary">Generate API key</button>
           </form>
           <p class="peer-warning">Each key grants access to all current and future local agents. They can run commands, edit files and incur charges.</p>
           <div id="peer-secret" hidden>
             <span>Copy this key now. It won’t be shown again.</span>
             <input readonly aria-label="New API key" autocomplete="off">
-            <button type="button">Copy</button><button type="button">Done</button>
+            <button type="button" data-btn="secondary">Copy</button><button type="button" data-btn="neutral">Done</button>
           </div>
           <div id="peer-keys"></div>
         </section>
@@ -981,7 +981,7 @@
             <label>Host address<input name="host" placeholder="desk.example:443" required autocapitalize="none"></label>
             <label>Remote API key<input name="token" placeholder="Paste key from host" type="password" autocomplete="off" required></label>
             <label>Providers (optional)<input name="importProviders" placeholder="All, or work, personal" autocapitalize="none" spellcheck="false"></label>
-            <button>Add host</button>
+            <button data-btn="primary">Add host</button>
           </form>
           <div id="peer-list"></div>
         </section>
@@ -999,20 +999,20 @@
       <div id="config-editor-header">
         <div id="settings-version-row">
           <span id="settings-version-info" aria-live="polite"></span>
-          <button id="settings-update-check" type="button" aria-label="Check Updates" title="Check Updates">
+          <button id="settings-update-check" type="button" aria-label="Check Updates" title="Check Updates" data-btn="secondary">
             <span class="material-symbols-outlined" aria-hidden="true">deployed_code_update</span>
             <span class="settings-update-check-label">Check Updates</span>
           </button>
         </div>
         <div id="config-editor-actions">
-          <button id="config-editor-reload" type="button">Reload</button>
-          <button id="config-editor-save" type="button">Save YAML</button>
+          <button id="config-editor-reload" type="button" data-btn="secondary">Reload</button>
+          <button id="config-editor-save" type="button" data-btn="primary">Save YAML</button>
         </div>
       </div>
       <div id="settings-update-notice" class="settings-update-notice" hidden>
         <span id="settings-update-text"></span>
         <code id="settings-update-cmd" class="no-agent-cmd"></code>
-        <button id="settings-update-copy" class="no-agent-copy" type="button">copy</button>
+        <button id="settings-update-copy" class="no-agent-copy" type="button" data-btn="secondary">copy</button>
         <button id="settings-update-dismiss" type="button" aria-label="Dismiss update notice" title="Dismiss">×</button>
       </div>
       <div id="configuration-panel">
@@ -1067,6 +1067,6 @@
   <div id="app-tooltip"></div>
   <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.4/dist/chart.umd.min.js"></script>
   <script src="flow-lang.js?v=20261212-387"></script>
-  <script src="app.js?v=20261224-594"></script>
+  <script src="app.js?v=20261224-596"></script>
 </body>
 </html>
