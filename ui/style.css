@@ -1892,6 +1892,7 @@ body {
 .bcat-link:hover { color: var(--accent); text-decoration: underline; }
 .bcat-install {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 0.4rem;
 }
@@ -1900,7 +1901,8 @@ body {
   background: #14141e;
   padding: 0.15rem 0.4rem;
   border-radius: var(--radius-xs);
-  white-space: nowrap;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
 }
 .bcat-copy {
   background: none;

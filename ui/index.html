@@ -29,7 +29,7 @@
   <link rel="stylesheet" href="/vendor/atom-one-dark.min.css" />
   <link rel="stylesheet" href="/vendor/xterm.css" />
   <link rel="stylesheet" href="/vendor/katex.min.css" />
-  <link rel="stylesheet" href="style.css?v=20261223-593" />
+  <link rel="stylesheet" href="style.css?v=20261224-594" />
   <script src="/vendor/highlight.min.js"></script>
   <script src="/vendor/katex.min.js"></script>
   <script src="/vendor/marked.min.js"></script>
@@ -896,7 +896,7 @@
     <div id="view-agents" class="view">
       <div id="agents-tabs" role="tablist" aria-label="Agent management">
         <button type="button" role="tab" id="agents-tab" aria-controls="settings-agents" aria-selected="true">Agents</button>
-        <button type="button" role="tab" id="harnesses-tab" aria-controls="harnesses-catalog" aria-selected="false" tabindex="-1">Harnesses</button>
+        <button type="button" role="tab" id="harnesses-tab" aria-controls="harnesses-panel" aria-selected="false" tabindex="-1">Harnesses</button>
         <button type="button" role="tab" id="providers-tab" aria-controls="providers-panel" aria-selected="false" tabindex="-1">Providers</button>
         <button type="button" role="tab" id="remote-hosts-tab" aria-controls="peer-settings" aria-selected="false" tabindex="-1">Remotes</button>
       </div>
@@ -940,7 +940,9 @@
           </div>
         </form>
       </div>
-      <div id="harnesses-catalog" role="tabpanel" aria-labelledby="harnesses-tab" hidden></div>
+      <div id="harnesses-panel" role="tabpanel" aria-labelledby="harnesses-tab" hidden>
+        <div id="harnesses-catalog"></div>
+      </div>
       <div id="providers-panel" role="tabpanel" aria-labelledby="providers-tab" hidden>
         <div id="agents-auth-panel">
           <div id="agents-auth-panel-header">
@@ -1065,6 +1067,6 @@
   <div id="app-tooltip"></div>
   <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.4/dist/chart.umd.min.js"></script>
   <script src="flow-lang.js?v=20261212-387"></script>
-  <script src="app.js?v=20261223-593"></script>
+  <script src="app.js?v=20261224-594"></script>
 </body>
 </html>
