@@ -198,3 +198,42 @@ test('topics page refetches route times after sending an adhoc prompt', async ({
   await expect(page.locator('.topic-agent-row.adhoc')).toContainText('new adhoc prompt');
   await expect(page.locator('.topic-agent-row.adhoc .topic-badge.time')).toContainText('Jun 13');
 });
+
+test('light mobile navigation follows the active view scroll and nested topics use the light surface', async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 780 });
+  await page.addInitScript(() => localStorage.setItem('squid.theme', 'light'));
+  await mockBackend(page, [TOPICS[0], ...Array.from({ length: 24 }, (_, i) => ({
+    ...TOPICS[0], name: 'squid.' + i, agents: [],
+  }))]);
+  await page.goto('/');
+  await page.evaluate(() => switchView('topics'));
+  const bar = page.locator('#topbar');
+  const list = page.locator('#topics-list');
+  const child = list.locator('.subtopic.topic-row').first();
+  await expect(child).toBeVisible();
+  await expect(child).toHaveCSS('background-color', 'rgb(241, 238, 231)');
+  await expect(bar).toHaveCSS('box-shadow', 'none');
+  await list.evaluate(el => el.scrollTop = 100);
+  await expect(bar).not.toHaveCSS('box-shadow', 'none');
+  await page.evaluate(() => switchView('agents'));
+  await expect(bar).toHaveCSS('box-shadow', 'none');
+  await page.evaluate(() => switchView('topics'));
+  await list.evaluate(el => el.scrollTop = 0);
+  await expect(bar).toHaveCSS('box-shadow', 'none');
+});
+
+test('mobile topic memory uses the active theme text color while editing', async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 780 });
+  await page.addInitScript(() => localStorage.setItem('squid.theme', 'light'));
+  await mockBackend(page);
+  await page.goto('/');
+  await page.evaluate(() => switchView('topics'));
+  await page.locator('[data-topic-memory="squid"]').click();
+  const editor = page.locator('#memory-editor');
+  await expect(editor).toHaveValue('Remember topic state.');
+  await editor.focus();
+  await expect(editor).toHaveCSS('background-color', 'rgb(249, 247, 242)');
+  await expect(editor).toHaveCSS('color', 'rgb(41, 39, 35)');
+  await page.evaluate(() => squidTheme.set('dark'));
+  await expect(editor).toHaveCSS('color', 'rgb(232, 228, 220)');
+});

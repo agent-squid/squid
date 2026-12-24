@@ -1897,6 +1897,12 @@ Use $HOME/.config:$PATH. Prices $5 and $10.` + '\n\n`$x$`\n\n```tex\n$$z$$\n```'
     expect(m.minCell).toBeGreaterThanOrEqual(90);         // columns keep a readable width
     expect(m.timeHeaderHeight).toBeLessThan(m.bodyHeight * 2.5);  // "Exegesis" is not split per letter
 
+    await expect(wrap).toHaveCSS('background-image', /rgba\(0, 0, 0, 0\.667\)/);
+    await page.evaluate(() => squidTheme.set('light'));
+    await expect(wrap).toHaveCSS('background-image', /rgba\(40, 35, 25, 0\.12\)/);
+    await expect(wrap).toHaveCSS('background-size', /, 10px 100%$/);
+    await expect(wrap).toHaveCSS('background-attachment', 'local, scroll');
+
     const firstCell = wrap.locator('td').first();
     const before = (await firstCell.boundingBox()).x;
     await wrap.evaluate(el => { el.scrollLeft = el.scrollWidth; });

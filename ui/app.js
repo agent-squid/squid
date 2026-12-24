@@ -783,6 +783,7 @@ function switchView(name) {
   const mobileTitle = document.getElementById('mobile-view-title');
   if (mobileTitle) mobileTitle.textContent = VIEW_LABELS[name] || name;
   currentView = name;
+  requestAnimationFrame(syncTopbarShadow);
   updateLoadErrorVisibility();
   if (name === 'chat') resizeComposer();
   document.getElementById('right-rail')?.classList.toggle('quota-chat-hidden', name !== 'chat');
@@ -965,6 +966,30 @@ async function doRefresh() {
 }
 
 function initSettings() {
+  document.querySelectorAll('#appearance-row input').forEach(radio => {
+    radio.checked = radio.value === squidTheme.value;
+    radio.addEventListener('change', () => squidTheme.set(radio.value));
+  });
+  const themeColor = document.querySelector('meta[name="theme-color"]');
+  const community = document.getElementById('community-iframe');
+  const communityUrl = new URL(community.dataset.src);
+  communityUrl.searchParams.set('theme', document.documentElement.dataset.theme);
+  function syncCommunityTheme() {
+    community.contentWindow.postMessage({
+      type: 'squid-theme', theme: document.documentElement.dataset.theme,
+    }, communityUrl.origin);
+  }
+  community.addEventListener('load', syncCommunityTheme);
+  community.src = communityUrl.href;
+  function syncThemeColor() {
+    themeColor.content = getComputedStyle(document.documentElement).getPropertyValue('--bg').trim();
+  }
+  syncThemeColor();
+  new MutationObserver(() => {
+    syncThemeColor();
+    syncCommunityTheme();
+  }).observe(document.documentElement, { attributeFilter: ['data-theme'] });
+
   document.querySelectorAll('.nav-tab').forEach(btn =>
     btn.addEventListener('click', () => {
       hamburgerMenu.classList.remove('open');
@@ -12521,7 +12546,6 @@ const QUOTA_CONFIG = {
     pieArcId: 'antigravity-pie-arc',
     labelId: 'antigravity-quota-label',
     fiveHourPctId: 'antigravity-pct',
-    pieC: 2 * Math.PI * 6,
   },
   claude: {
     endpoint:     '/quota/claude',
@@ -12532,7 +12556,6 @@ const QUOTA_CONFIG = {
     sevenDayArcId:   'quota-7d-arc',
     sevenDayLabelId: 'quota-7d-label',
     sevenDaySuffixId: 'quota-7d-suffix',
-    pieC:         2 * Math.PI * 6,
     credsPopupId: 'quota-creds-popup',
   },
   codex: {
@@ -12544,7 +12567,6 @@ const QUOTA_CONFIG = {
     sevenDayArcId:   'codex-7d-arc',
     sevenDayLabelId: 'codex-7d-label',
     sevenDaySuffixId: 'codex-7d-suffix',
-    pieC:         2 * Math.PI * 6,
     credsPopupId: 'codex-creds-popup',
   },
   cursor: {
@@ -12553,7 +12575,6 @@ const QUOTA_CONFIG = {
     pieArcId:     'cursor-pie-arc',
     labelId:      'cursor-quota-label',
     fiveHourPctId:   'cursor-5h-pct',
-    pieC:         2 * Math.PI * 6,
     credsPopupId: 'cursor-creds-popup',
   },
   deepseek: {
@@ -12562,7 +12583,6 @@ const QUOTA_CONFIG = {
     pieArcId:     'deepseek-pie-arc',
     fiveHourPctId:   'deepseek-pct',
     labelId:      'deepseek-quota-label',
-    pieC:         2 * Math.PI * 6,
     credsPopupId: 'balance-max-popup',
     formatLabel:  (state) => state.displayText || '—',
   },
@@ -12571,7 +12591,6 @@ const QUOTA_CONFIG = {
     pieArcId:     'kimi-pie-arc',
     fiveHourPctId:   'kimi-pct',
     labelId:      'kimi-quota-label',
-    pieC:         2 * Math.PI * 6,
     credsPopupId: 'balance-max-popup',
     formatLabel:  (state) => state.displayText || '—',
   },
@@ -12583,7 +12602,6 @@ const QUOTA_CONFIG = {
     displayId:    'static-quota-display',
     pieArcId:     'static-pie-arc',
     labelId:      'static-quota-label',
-    pieC:         2 * Math.PI * 6,
   },
 };
 
@@ -12805,9 +12823,9 @@ function setVisibleQuotaBackend(backend) {
       const label = document.getElementById(cfg.labelId);
       if (label) label.textContent = cfg.fiveHourPctId ? '' : '!';
       const pct = document.getElementById(cfg.fiveHourPctId);
-      if (pct) pct.textContent = '!';
+      if (pct) setQuotaNumber(pct, '!');
       const arc = document.getElementById(cfg.pieArcId);
-      if (arc) arc.setAttribute('stroke-dasharray', `0 ${cfg.pieC}`);
+      setQuotaArc(arc, backend, null);
     } else {
       if (displayEl) displayEl.title = '';
       updateGaugeLabel(activeQuotaBackend);
@@ -12923,6 +12941,18 @@ function scheduleGaugeTick(backend) {
   }, 10000);
 }
 
+function setQuotaNumber(label, value) {
+  label.textContent = value;
+  label.classList.toggle('three-digits', value >= 100);
+}
+
+function setQuotaArc(arc, backend, pct) {
+  if (!arc) return;
+  // SVG pathLength normalizes the circumference to percentage units.
+  arc.setAttribute('stroke-dasharray', `${pct ?? 0} 100`);
+  if (pct != null) arc.setAttribute('stroke', quotaGaugeColor(backend));
+}
+
 function updateGaugeLabel(backend) {
   if (backend !== activeQuotaBackend) return;
   const cfg = quotaConfigFor(backend);
@@ -12935,7 +12965,7 @@ function updateGaugeLabel(backend) {
   // (codex/claude always; deepseek only when max budget is set — pct is null otherwise)
   if (cfg.fiveHourPctId) {
     const pctEl = document.getElementById(cfg.fiveHourPctId);
-    if (pctEl) pctEl.textContent = state.pct != null ? `${state.pct}` : '';
+    if (pctEl) setQuotaNumber(pctEl, state.pct ?? '');
   }
 
   if (state.displayText != null) {
@@ -12956,13 +12986,7 @@ function updateGaugeLabel(backend) {
     }
   }
   const arc = document.getElementById(cfg.pieArcId);
-  if (arc && state.pct != null) {
-    const filled = (state.pct / 100) * cfg.pieC;
-    arc.setAttribute('stroke-dasharray', `${filled} ${cfg.pieC}`);
-    arc.setAttribute('stroke', quotaGaugeColor(backend, state.pct));
-  } else if (arc) {
-    arc.setAttribute('stroke-dasharray', `0 ${cfg.pieC}`);
-  }
+  setQuotaArc(arc, backend, state.pct);
 }
 
 function updateSevenDayGauge(backend) {
@@ -12972,16 +12996,8 @@ function updateSevenDayGauge(backend) {
   if (!cfg?.sevenDayArcId) return;
   const arc = document.getElementById(cfg.sevenDayArcId);
   const label = document.getElementById(cfg.sevenDayLabelId);
-  if (arc && state.sevenDay?.pct != null) {
-    const filled = (state.sevenDay.pct / 100) * cfg.pieC;
-    arc.setAttribute('stroke-dasharray', `${filled} ${cfg.pieC}`);
-    arc.setAttribute('stroke', quotaGaugeColor(backend, state.sevenDay.pct));
-  } else if (arc) {
-    arc.setAttribute('stroke-dasharray', `0 ${cfg.pieC}`);
-  }
-  if (label) {
-    label.textContent = state.sevenDay?.pct != null ? `${state.sevenDay.pct}` : '—';
-  }
+  setQuotaArc(arc, backend, state.sevenDay?.pct);
+  if (label) setQuotaNumber(label, state.sevenDay?.pct ?? '—');
   // Update 7D suffix with days remaining
   const suffix = document.getElementById(cfg.sevenDaySuffixId);
   if (suffix) {
@@ -13396,31 +13412,31 @@ function openQuotaMeterGuide(provider, afterUnlock = false) {
   }
 }
 
+function quotaGaugeMarkup(cfg, prefix, balance = false) {
+  function pie(id, arcId, valueId, initial) {
+    return `<svg id="${id}" class="quota-pie" width="18" height="18" viewBox="0 0 18 18">
+      <circle class="quota-track" cx="9" cy="9" r="6"/>
+      <circle id="${arcId}" class="quota-arc" stroke="var(--quota-accent)" cx="9" cy="9" r="6" pathLength="100" stroke-dasharray="0 100"/>
+      <text id="${valueId}" class="quota-pie-text" x="9" y="9" text-anchor="middle" dominant-baseline="central" font-size="9">${initial}</text>
+    </svg>`;
+  }
+  const weekly = cfg.sevenDayArcId ? `
+    <span class="quota-7d-group">
+      ${pie(prefix + '-7d-pie', cfg.sevenDayArcId, cfg.sevenDayLabelId, '—')}
+      <span id="${cfg.sevenDaySuffixId}" class="quota-7d-suffix">7D</span>
+    </span>` : '';
+  return `${weekly}
+    <span class="quota-meter">
+      ${pie(prefix + '-pie', cfg.pieArcId, cfg.fiveHourPctId, balance ? '' : '—')}
+      <span id="${cfg.labelId}">${balance ? '—' : ''}</span>
+    </span>`;
+}
+
 function initQuota() {
   const cfg = QUOTA_CONFIG.claude;
   quotaDisplay.style.setProperty('--quota-accent', agentThemeColor('anthropic'));
   setVisibleQuotaBackend('anthropic');
-  quotaDisplay.innerHTML = `
-    <span class="quota-7d-group">
-      <svg id="quota-7d-pie" width="18" height="18" viewBox="0 0 18 18" style="flex-shrink:0">
-        <circle cx="9" cy="9" r="6" fill="none" stroke="#2a2a3c" stroke-width="4"/>
-        <circle id="${cfg.sevenDayArcId}" cx="9" cy="9" r="6" fill="none" stroke="${agentThemeColor('anthropic')}"
-                stroke-width="4" stroke-dasharray="0 ${cfg.pieC}" stroke-linecap="round"
-                transform="rotate(-90 9 9)"/>
-        <text id="${cfg.sevenDayLabelId}" class="quota-pie-text" x="9" y="9" text-anchor="middle" dominant-baseline="central" font-size="9" fill="#fff">—</text>
-      </svg>
-      <span id="${cfg.sevenDaySuffixId}" class="quota-7d-suffix">7D</span>
-    </span>
-    <span style="display:inline-flex;align-items:center;gap:0.1rem">
-      <svg id="quota-pie" width="18" height="18" viewBox="0 0 18 18" style="flex-shrink:0">
-        <circle cx="9" cy="9" r="6" fill="none" stroke="#2a2a3c" stroke-width="4"/>
-        <circle id="${cfg.pieArcId}" cx="9" cy="9" r="6" fill="none" stroke="${agentThemeColor('anthropic')}"
-                stroke-width="4" stroke-dasharray="0 ${cfg.pieC}" stroke-linecap="round"
-                transform="rotate(-90 9 9)"/>
-        <text id="${cfg.fiveHourPctId}" class="quota-pie-text" x="9" y="9" text-anchor="middle" dominant-baseline="central" font-size="9" fill="#fff">—</text>
-      </svg>
-      <span id="${cfg.labelId}"></span>
-    </span>`;
+  quotaDisplay.innerHTML = quotaGaugeMarkup(cfg, 'quota');
 
   const credsPopup = document.getElementById(cfg.credsPopupId);
   // Handle errors before each gauge’s normal click action (credentials, budget or refresh).
@@ -13489,27 +13505,7 @@ function parseCursorQuota(data) {
 function initCodexQuota() {
   const cfg = QUOTA_CONFIG.codex;
   codexQuotaDisplay.style.setProperty('--quota-accent', agentThemeColor('codex'));
-  codexQuotaDisplay.innerHTML = `
-    <span class="quota-7d-group">
-      <svg id="codex-7d-pie" width="18" height="18" viewBox="0 0 18 18" style="flex-shrink:0">
-        <circle cx="9" cy="9" r="6" fill="none" stroke="#2a2a3c" stroke-width="4"/>
-        <circle id="${cfg.sevenDayArcId}" cx="9" cy="9" r="6" fill="none" stroke="${agentThemeColor('codex')}"
-                stroke-width="4" stroke-dasharray="0 ${cfg.pieC}" stroke-linecap="round"
-                transform="rotate(-90 9 9)"/>
-        <text id="${cfg.sevenDayLabelId}" class="quota-pie-text" x="9" y="9" text-anchor="middle" dominant-baseline="central" font-size="9" fill="#fff">—</text>
-      </svg>
-      <span id="${cfg.sevenDaySuffixId}" class="quota-7d-suffix">7D</span>
-    </span>
-    <span style="display:inline-flex;align-items:center;gap:0.1rem">
-      <svg id="codex-pie" width="18" height="18" viewBox="0 0 18 18" style="flex-shrink:0">
-        <circle cx="9" cy="9" r="6" fill="none" stroke="#2a2a3c" stroke-width="4"/>
-        <circle id="${cfg.pieArcId}" cx="9" cy="9" r="6" fill="none" stroke="${agentThemeColor('codex')}"
-                stroke-width="4" stroke-dasharray="0 ${cfg.pieC}" stroke-linecap="round"
-                transform="rotate(-90 9 9)"/>
-        <text id="${cfg.fiveHourPctId}" class="quota-pie-text" x="9" y="9" text-anchor="middle" dominant-baseline="central" font-size="9" fill="#fff">—</text>
-      </svg>
-      <span id="${cfg.labelId}"></span>
-    </span>`;
+  codexQuotaDisplay.innerHTML = quotaGaugeMarkup(cfg, 'codex');
   const credsPopup = document.getElementById(cfg.credsPopupId);
   codexQuotaDisplay.addEventListener('click', () => {
     if (!activeQuotaBackend?.startsWith('@')) credsPopup.classList.toggle('open');
@@ -13526,17 +13522,7 @@ function initBalanceQuota(gaugeType) {
   const displayEl = document.getElementById(cfg.displayId);
   if (!displayEl) return;
   displayEl.style.setProperty('--quota-accent', agentThemeColor(gaugeType));
-  displayEl.innerHTML = `
-    <span style="display:inline-flex;align-items:center">
-      <svg id="${gaugeType}-pie" width="18" height="18" viewBox="0 0 18 18" style="flex-shrink:0">
-        <circle cx="9" cy="9" r="6" fill="none" stroke="#2a2a3c" stroke-width="4"/>
-        <circle id="${cfg.pieArcId}" cx="9" cy="9" r="6" fill="none" stroke="${agentThemeColor(gaugeType)}"
-                stroke-width="4" stroke-dasharray="0 ${cfg.pieC}" stroke-linecap="round"
-                transform="rotate(-90 9 9)"/>
-        <text id="${cfg.fiveHourPctId}" class="quota-pie-text" x="9" y="9" text-anchor="middle" dominant-baseline="central" font-size="9" fill="#fff"></text>
-      </svg>
-      <span id="${cfg.labelId}">—</span>
-    </span>`;
+  displayEl.innerHTML = quotaGaugeMarkup(cfg, gaugeType, true);
 
   const popup = document.getElementById(cfg.credsPopupId);
   displayEl.addEventListener('click', () => {
@@ -13732,17 +13718,7 @@ async function fetchCursorQuota() {
 function initCursorQuota() {
   const cfg = QUOTA_CONFIG.cursor;
   cursorQuotaDisplay.style.setProperty('--quota-accent', agentThemeColor('cursor'));
-  cursorQuotaDisplay.innerHTML = `
-    <span style="display:inline-flex;align-items:center">
-      <svg id="cursor-pie" width="18" height="18" viewBox="0 0 18 18" style="flex-shrink:0">
-        <circle cx="9" cy="9" r="6" fill="none" stroke="#2a2a3c" stroke-width="4"/>
-        <circle id="${cfg.pieArcId}" cx="9" cy="9" r="6" fill="none" stroke="${agentThemeColor('cursor')}"
-                stroke-width="4" stroke-dasharray="0 ${cfg.pieC}" stroke-linecap="round"
-                transform="rotate(-90 9 9)"/>
-        <text id="${cfg.fiveHourPctId}" class="quota-pie-text" x="9" y="9" text-anchor="middle" dominant-baseline="central" font-size="9" fill="#fff">—</text>
-      </svg>
-      <span id="${cfg.labelId}"></span>
-    </span>`;
+  cursorQuotaDisplay.innerHTML = quotaGaugeMarkup(cfg, 'cursor');
 
   const credsPopup = document.getElementById(cfg.credsPopupId);
   cursorQuotaDisplay.addEventListener('click', () => credsPopup.classList.toggle('open'));
@@ -13775,17 +13751,7 @@ function initAntigravityQuota() {
   const cfg = QUOTA_CONFIG.antigravity;
   const display = document.getElementById('antigravity-quota-display');
   display.style.setProperty('--quota-accent', agentThemeColor('antigravity'));
-  display.innerHTML = `
-    <span style="display:inline-flex;align-items:center">
-      <svg id="antigravity-pie" width="18" height="18" viewBox="0 0 18 18" style="flex-shrink:0">
-        <circle cx="9" cy="9" r="6" fill="none" stroke="#2a2a3c" stroke-width="4"/>
-        <circle id="${cfg.pieArcId}" cx="9" cy="9" r="6" fill="none" stroke="${agentThemeColor('antigravity')}"
-                stroke-width="4" stroke-dasharray="0 ${cfg.pieC}" stroke-linecap="round"
-                transform="rotate(-90 9 9)"/>
-        <text id="${cfg.fiveHourPctId}" class="quota-pie-text" x="9" y="9" text-anchor="middle" dominant-baseline="central" font-size="9" fill="#fff">—</text>
-      </svg>
-      <span id="${cfg.labelId}"></span>
-    </span>`;
+  display.innerHTML = quotaGaugeMarkup(cfg, 'antigravity');
 
   display.addEventListener('click', () => {
     if (activeQuotaBackend && gaugeTypeFor(activeQuotaBackend) === 'antigravity') {
@@ -26107,6 +26073,17 @@ let connectionSnackbarTimer = null;
 const connectionSnackbar = document.getElementById('connection-snackbar');
 // The mobile topbar is fixed and can grow with font scaling or safe-area insets.
 const topbar = document.getElementById('topbar');
+// Ignore nested scrollers such as code blocks and popovers.
+const viewScrollers = '#messages, #topics-list, #file-modal-body, .stats-table-scroll, #view-agents > [role=tabpanel]:not([hidden]), #view-flow';
+function syncTopbarShadow() {
+  const view = document.querySelector('.view.active');
+  const scroller = view?.matches(viewScrollers) ? view : view?.querySelector(viewScrollers);
+  topbar.classList.toggle('scrolled', scroller?.scrollTop > 0);
+}
+document.getElementById('app').addEventListener('scroll', event => {
+  if (event.target.matches(viewScrollers) && event.target.closest('.view.active')) syncTopbarShadow();
+}, true);
+syncTopbarShadow();
 new ResizeObserver(() => {
   document.documentElement.style.setProperty('--topbar-height', `${topbar.getBoundingClientRect().height}px`);
 }).observe(topbar);

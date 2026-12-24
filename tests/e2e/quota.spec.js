@@ -1634,3 +1634,53 @@ test('Squid usage gauge shows daily tokens for the selected provider', async ({ 
   await expect(popup).toHaveCSS('right', '12px');
   await expect(popup.locator('p')).toHaveCSS('max-width', 'none');
 });
+
+test('mobile light theme keeps gauge and inactive context numbers legible', async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.addInitScript(() => localStorage.setItem('squid.theme', 'light'));
+  await mockShell(page);
+  await page.route('**/quota/provider/*', route => route.fulfill({
+    json: { status: 'ok', raw: 42, used_percent: 42 },
+  }));
+  await page.goto('/');
+  const track = page.locator('#quota-pie circle').first();
+  await expect(track).toHaveCSS('stroke', 'rgb(213, 207, 196)');
+  await expect(page.locator('#quota-pie .quota-pie-text')).toHaveCSS('fill', 'rgb(41, 39, 35)');
+  const count = page.locator('#pin-count');
+  await count.evaluate(el => {
+    el.textContent = '1';
+    el.classList.add('visible');
+  });
+  await expect(count).toBeVisible();
+  await expect(count).toHaveCSS('color', 'rgb(41, 39, 35)');
+  await expect(count).toHaveCSS('background-color', 'rgb(213, 207, 196)');
+  await page.locator('#quota-display').evaluate(el => el.classList.add('error'));
+  await expect(track).toHaveCSS('stroke', 'rgb(177, 46, 37)');
+});
+
+test('light mobile gauges fit live percentages and reset times', async ({ page }) => {
+  await page.setViewportSize({ width: 360, height: 800 });
+  await page.addInitScript(() => localStorage.setItem('squid.theme', 'light'));
+  await mockShell(page);
+  await page.goto('/');
+  await page.evaluate(async () => {
+    await bootBannerSettled;
+    _providerMetadata.openai_pers = { gauge: { type: 'codex' } };
+    setVisibleQuotaBackend('openai_pers');
+    renderQuotaLoaded('openai_pers', {
+      pct: 100, resetAt: Date.now() + 10980000,
+      sevenDay: { pct: 62, resetAt: Date.now() + 216000000 },
+    });
+  });
+  await expect(page.locator('#codex-7d-label')).toHaveText('62');
+  await expect(page.locator('#codex-5h-pct')).toHaveText('100');
+  await expect(page.locator('#codex-quota-label')).toHaveCSS('color', 'rgb(41, 39, 35)');
+  for (const number of await page.locator('#codex-quota-display .quota-pie-text').all()) {
+    const box = await number.boundingBox();
+    const gauge = await number.locator('..').boundingBox();
+    expect(gauge).toMatchObject({ width: 18, height: 18 });
+    expect(box.height).toBeGreaterThanOrEqual(9);
+    expect(box.width).toBeLessThan(gauge.width);
+  }
+  expect(await page.locator('#hamburger-btn').evaluate(el => el.getBoundingClientRect().right)).toBeLessThanOrEqual(360);
+});

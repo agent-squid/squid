@@ -16,6 +16,29 @@
   <meta name="apple-mobile-web-app-title" content="AgentSquid" />
   <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
   <title>AgentSquid</title>
+  <script>
+    // Resolve before styles load so a saved light theme paints immediately.
+    const squidTheme = (() => {
+      const system = window.matchMedia('(prefers-color-scheme: light)');
+      const key = 'squid.theme';
+      let choice = 'dark';
+      function apply(value) {
+        choice = ['light', 'system'].includes(value) ? value : 'dark';
+        const light = choice === 'light' || (choice === 'system' && system.matches);
+        document.documentElement.dataset.theme = light ? 'light' : 'dark';
+      }
+      try { choice = localStorage.getItem(key); } catch {}
+      apply(choice);
+      system.addEventListener('change', () => apply(choice));
+      return {
+        get value() { return choice; },
+        set(value) {
+          apply(value);
+          try { localStorage.setItem(key, choice); } catch {}
+        },
+      };
+    })();
+  </script>
   <link rel="manifest" href="/manifest.webmanifest" />
   <link rel="icon" href="/favicon.png" sizes="400x400" type="image/png" />
   <link rel="icon" href="/icons/icon-192.png" sizes="192x192" type="image/png" />
@@ -29,7 +52,7 @@
   <link rel="stylesheet" href="/vendor/atom-one-dark.min.css" />
   <link rel="stylesheet" href="/vendor/xterm.css" />
   <link rel="stylesheet" href="/vendor/katex.min.css" />
-  <link rel="stylesheet" href="style.css?v=20261224-596" />
+  <link rel="stylesheet" href="style.css?v=20261224-607" />
   <script src="/vendor/highlight.min.js"></script>
   <script src="/vendor/katex.min.js"></script>
   <script src="/vendor/marked.min.js"></script>
@@ -106,14 +129,14 @@
         rs:   () => SL(modeRust.rust),
       };
       const atomOneDarkHighlight = syntaxHighlighting(HighlightStyle.define([
-        { tag: [tags.comment, tags.quote], color: '#5c6370', fontStyle: 'italic' },
-        { tag: [tags.keyword, tags.operatorKeyword], color: '#c678dd' },
-        { tag: [tags.deleted, tags.tagName, tags.heading], color: '#e06c75' },
-        { tag: [tags.atom, tags.bool, tags.null], color: '#56b6c2' },
-        { tag: [tags.string, tags.regexp, tags.special(tags.string)], color: '#98c379' },
-        { tag: [tags.attributeName, tags.number, tags.integer, tags.float, tags.typeName], color: '#d19a66' },
-        { tag: [tags.meta, tags.labelName, tags.link, tags.function(tags.variableName), tags.propertyName], color: '#61aeee' },
-        { tag: [tags.className, tags.standard(tags.variableName), tags.definition(tags.typeName)], color: '#e6c07b' },
+        { tag: [tags.comment, tags.quote], color: 'var(--syntax-comment)', fontStyle: 'italic' },
+        { tag: [tags.keyword, tags.operatorKeyword], color: 'var(--syntax-keyword)' },
+        { tag: [tags.deleted, tags.tagName, tags.heading], color: 'var(--syntax-deleted)' },
+        { tag: [tags.atom, tags.bool, tags.null], color: 'var(--syntax-literal)' },
+        { tag: [tags.string, tags.regexp, tags.special(tags.string)], color: 'var(--syntax-string)' },
+        { tag: [tags.attributeName, tags.number, tags.integer, tags.float, tags.typeName], color: 'var(--syntax-number)' },
+        { tag: [tags.meta, tags.labelName, tags.link, tags.function(tags.variableName), tags.propertyName], color: 'var(--syntax-function)' },
+        { tag: [tags.className, tags.standard(tags.variableName), tags.definition(tags.typeName)], color: 'var(--syntax-class)' },
         { tag: tags.emphasis, fontStyle: 'italic' },
         { tag: tags.strong, fontWeight: '700' },
       ]));
@@ -199,6 +222,21 @@
           <button class="hmenu-item hmenu-primary" data-view="community">Community</button>
           <button class="hmenu-item" data-view="settings">Settings</button>
           <button class="hmenu-item" data-view="flow" title="Squid Flow route syntax playground — standalone, not wired into the composer yet.">Squid Flow</button>
+          <div class="hmenu-separator"></div>
+          <div id="appearance-row" role="radiogroup" aria-label="Appearance">
+            <label title="System">
+              <input type="radio" name="appearance" value="system" aria-label="System">
+              <span class="material-symbols-outlined" aria-hidden="true">brightness_auto</span>
+            </label>
+            <label title="Light">
+              <input type="radio" name="appearance" value="light" aria-label="Light">
+              <span class="material-symbols-outlined" aria-hidden="true">light_mode</span>
+            </label>
+            <label title="Dark">
+              <input type="radio" name="appearance" value="dark" aria-label="Dark">
+              <span class="material-symbols-outlined" aria-hidden="true">dark_mode</span>
+            </label>
+          </div>
           <div class="hmenu-separator"></div>
           <button class="hmenu-item" id="hmenu-refresh" title="Check for client updates and reload this tab.">Refresh Client</button>
           <button class="hmenu-item danger" id="hmenu-restart" title="Restart the squid server. Kills any in-flight prompts across all topics (confirms first if any are running).">Restart Server</button>
@@ -991,7 +1029,7 @@
 
     <!-- ── COMMUNITY VIEW ────────────────────────────────────────────────── -->
     <div id="view-community" class="view">
-      <iframe src="https://agentsquid.ai/community.html?embed=1" id="community-iframe"></iframe>
+      <iframe title="Community" data-src="https://agentsquid.ai/community.html?embed=1" id="community-iframe"></iframe>
     </div>
 
     <!-- ── SETTINGS VIEW ────────────────────────────────────────────────────── -->
@@ -1067,6 +1105,6 @@
   <div id="app-tooltip"></div>
   <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.4/dist/chart.umd.min.js"></script>
   <script src="flow-lang.js?v=20261212-387"></script>
-  <script src="app.js?v=20261224-596"></script>
+  <script src="app.js?v=20261224-607"></script>
 </body>
 </html>

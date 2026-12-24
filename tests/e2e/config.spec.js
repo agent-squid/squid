@@ -666,7 +666,7 @@ test('long Harnesses and Providers lists scroll below the tabs', async ({ page }
 test('agents and settings omit redundant section titles', async ({ page }) => {
   await mockApp(page);
   await page.goto('/');
-  await page.getByRole('button', { name: 'Agents' }).click();
+  await page.getByRole('button', { name: 'Agents', exact: true }).click();
 
   await expect(page.locator('#settings-agents > .settings-label')).toHaveCount(0);
   await expect(page.locator('#settings-agents > .settings-label', { hasText: 'Agents' })).toHaveCount(0);
@@ -1658,3 +1658,37 @@ test('rename the installed app in the header', async ({ page }) => {
   await expect(input).toBeHidden();
   await expect(tabs).toBeVisible();
 });
+
+for (const width of [360, 1280]) {
+  test(`menu appearance persists and follows system changes at ${width}px`, async ({ page }) => {
+    await page.setViewportSize({ width, height: 800 });
+    await mockApp(page);
+    await page.emulateMedia({ colorScheme: 'light' });
+    await page.goto('/');
+    const root = page.locator('html');
+    const menu = page.locator('#hamburger-menu');
+    const picker = menu.getByRole('radiogroup', { name: 'Appearance' });
+    const theme = name => picker.getByRole('radio', { name });
+    await page.locator('#hamburger-btn').click();
+    await expect(menu.locator('.hmenu-separator + #appearance-row + .hmenu-separator + #hmenu-refresh')).toBeVisible();
+    await expect(theme('Dark')).toBeChecked();
+    await theme('Light').click();
+    await expect(picker).toBeVisible();
+    await page.emulateMedia({ colorScheme: 'dark' });
+    await expect(root).toHaveAttribute('data-theme', 'light');
+    await expect(page.locator('meta[name="theme-color"]')).toHaveAttribute('content', '#f9f7f2');
+    await page.reload();
+    await page.locator('#hamburger-btn').click();
+    await expect(theme('Light')).toBeChecked();
+    await theme('Light').press('ArrowLeft');
+    await expect(root).toHaveAttribute('data-theme', 'dark');
+    await page.emulateMedia({ colorScheme: 'light' });
+    await expect(root).toHaveAttribute('data-theme', 'light');
+    await expect(theme('System')).toBeChecked();
+    await theme('Dark').click();
+    await expect(root).toHaveAttribute('data-theme', 'dark');
+    await expect(page.locator('#view-chat')).toBeVisible();
+    await menu.getByRole('button', { name: 'Settings' }).click();
+    await expect(page.locator('#view-settings')).toBeVisible();
+  });
+}
