@@ -1412,7 +1412,11 @@ async def _prepare_chat_turn(
     if loop_passes and loop_passes > 1 and decision == "provider_approval_required":
         return JSONResponse({
             "error": "loop_requires_provider_without_per_turn_approval",
-            "detail": "Multi-pass loops require a provider that can run without per-turn approval.",
+            "detail": (
+                f"Topic memory requires approval for each turn with {provider_id}. "
+                "Multi-pass loops can't pause for approval. "
+                f"To run this loop, add {provider_id} to squid.allow_providers in topic memory."
+            ),
         }, status_code=409)
     if decision and (decision != "provider_approval_required" or not provider_confirmation or source != "human"):
         return policy_error(decision, provider_id)

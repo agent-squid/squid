@@ -151,7 +151,8 @@ async def test_remote_provider_requires_qualified_authorization(providers, monke
     monkeypatch.setattr(remote_squid, "aliases", lambda: {
         "desk_codex": dict(harness="squid", destination="desktop:443/codex")})
     monkeypatch.setattr(remote_squid, "pairing", lambda *_: dict(
-        prefix="desk", providers={"codex": "openai_pers"}, epoch="epoch", token="token"))
+        prefix="desk", providers={"codex": "openai_pers"}, epoch="epoch", token="token",
+        profiles={"codex": dict(agent_uid="uid", revision="revision")}))
     register = Mock()
     monkeypatch.setattr(remote_squid, "register", register)
     async def prepare():
@@ -159,6 +160,10 @@ async def test_remote_provider_requires_qualified_authorization(providers, monke
     response = json.loads((await prepare()).body)
     assert response["provider"] == "desk/openai_pers"
     assert response["error"] == "provider_approval_required"
+    loop = await server._realtime_chat_start(
+        dict(topic="provider_test", message="hello", agent="desk_codex", loop_passes=2), "browser")
+    assert loop["error"] == "loop_requires_provider_without_per_turn_approval"
+    assert "add desk/openai_pers to squid.allow_providers in topic memory" in loop["detail"]
     memory.write_topic_memory("provider_test", "---\nsquid:\n  deny_providers: [desk/openai_pers]\n---\n")
     assert json.loads((await prepare()).body)["error"] == "provider_denied"
     register.assert_not_called()
