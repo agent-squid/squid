@@ -21,6 +21,7 @@ dependencies = [
     "browser-cookie3>=0.19.0",
     "cryptography>=43.0.0",
     "qrcode>=8.2",
+    "tomli>=2; python_version < '3.11'",
     "websockets>=14.0",
 ]
 classifiers = [
@@ -42,14 +43,14 @@ Repository = "https://github.com/agent-squid/squid"
 agentsquid = "agent.cli:main"
 
 [tool.hatch.build.targets.sdist]
-exclude = ["/test-results/", "/work/"]
+exclude = ["/test-results/", "/work/", "/*.html"]
 
 [tool.hatch.build.targets.wheel]
 packages = ["agent"]
 
 [tool.hatch.build.targets.wheel.force-include]
 "ui" = "ui"
-"config" = "config"
+"config/squid.yaml.example" = "config/squid.yaml.example"
 # Only the intended default-seed subset of context/ — not the whole
 # directory. context/ doubles as this repo's own dogfooded topic data
 # (gitignored via context/topics/* and context/journals/), so a blanket
@@ -57,7 +58,7 @@ packages = ["agent"]
 # This mirrors exactly what's git-tracked under context/.
 "context/README.md" = "context/README.md"
 "context/roles" = "context/roles"
-"context/topics/default" = "context/topics/default"
+"context/topics/default/memory.md" = "context/topics/default/memory.md"
 
 [tool.hatch.envs.default]
 dependencies = [

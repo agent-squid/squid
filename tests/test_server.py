@@ -1581,7 +1581,7 @@ def test_health_returns_harnesses_and_providers_without_backend_aliases(monkeypa
 def test_pipx_upgrade_rejects_source_checkout_install():
     with patch("agent.server.SQUID_VERSION", "0+local"), \
          patch("agent.server.subprocess.run") as run:
-        ok, message = server._pipx_upgrade_agentsquid()
+        ok, message = server._upgrade_agentsquid()
 
     assert ok is False
     assert "installed agentsquid packages" in message
@@ -1590,31 +1590,71 @@ def test_pipx_upgrade_rejects_source_checkout_install():
 
 def test_pipx_upgrade_rejects_non_pipx_runtime():
     with patch("agent.server.SQUID_VERSION", "0.1.0"), \
-         patch("agent.server._is_running_from_pipx_agentsquid", return_value=False), \
+         patch("agent.server._upgrade_manager", return_value=None), \
          patch("agent.server.subprocess.run") as run:
-        ok, message = server._pipx_upgrade_agentsquid()
+        ok, message = server._upgrade_agentsquid()
 
     assert ok is False
-    assert "pipx-installed agentsquid app" in message
+    assert "managed by uv or pipx" in message
     run.assert_not_called()
 
 
-def test_pipx_upgrade_runs_agentsquid_upgrade():
+@pytest.mark.parametrize(("contents", "expected"), [
+    ('[tool]\nrequirements = [{ specifier = "==1.0", name = "agentsquid" }]', True),
+    ("[[tool.requirements]]\nname = 'agentsquid'\nspecifier = '==1.2rc1'", True),
+    ('[tool]\nrequirements = [{ name = "agentsquid", specifier = ">=0.dev0" }]', False),
+    ('[tool]\nentrypoints = [{ name = "agentsquid" }]', None),
+    ('[tool]\nrequirements = [{ name = "agentsquid",', None),
+])
+def test_uv_pin_detection(tmp_path, monkeypatch, contents, expected):
+    monkeypatch.setattr(sys, "prefix", str(tmp_path))
+    (tmp_path / "uv-receipt.toml").write_text(contents)
+    assert server._uv_version_pinned() is expected
+
+
+def test_uv_tool_upgrade(tmp_path, monkeypatch):
+    monkeypatch.setenv("UV_TOOL_DIR", str(tmp_path / "other"))
+    prefix = tmp_path / "tools" / "agentsquid"
+    prefix.mkdir(parents=True)
+    monkeypatch.setattr(sys, "prefix", str(prefix))
+    monkeypatch.setattr(server, "SQUID_VERSION", "1.0")
+    assert server._upgrade_manager() is None
+    receipt = prefix / "uv-receipt.toml"
+    receipt.write_text("invalid")
+    assert server._uv_version_pinned() is None
+    assert server._upgrade_agentsquid()[0] is False
+    receipt.write_text('[tool]\nrequirements = [{ name = "agentsquid", specifier = "==1.0" }]')
+    with patch("agent.server.subprocess.run") as run:
+        assert server._upgrade_agentsquid()[0] is False
+        run.assert_not_called()
+    receipt.write_text('[tool]\nrequirements = [{ name = "agentsquid" }]')
+    with patch("agent.server.shutil.which", return_value="/bin/uv"), \
+         patch("agent.server.subprocess.run", return_value=subprocess.CompletedProcess([], 0, "ok", "")) as run:
+        assert server._upgrade_agentsquid() == (True, "ok")
+        assert run.call_args.args[0] == ["/bin/uv", "tool", "upgrade", "agentsquid"]
+        assert run.call_args.kwargs["env"]["UV_TOOL_DIR"] == str(prefix.parent)
+
+
+def test_pipx_upgrade_runs_agentsquid_upgrade(tmp_path, monkeypatch):
+    other = str(tmp_path / "other")
+    monkeypatch.setenv("PIPX_HOME", other)
+    prefix = tmp_path / "running app" / "venvs" / "agentsquid"
+    prefix.mkdir(parents=True)
+    (prefix / "pipx_metadata.json").touch()
+    monkeypatch.setattr(sys, "prefix", str(prefix))
     completed = subprocess.CompletedProcess(["pipx", "upgrade", "agentsquid"], 0, "upgraded\n", "")
     with patch("agent.server.SQUID_VERSION", "0.1.0"), \
-         patch("agent.server._is_running_from_pipx_agentsquid", return_value=True), \
          patch("agent.server.shutil.which", return_value="/usr/local/bin/pipx"), \
          patch("agent.server.subprocess.run", return_value=completed) as run:
-        ok, message = server._pipx_upgrade_agentsquid()
+        ok, message = server._upgrade_agentsquid()
 
     assert ok is True
     assert "upgraded" in message
-    run.assert_called_once_with(
-        ["/usr/local/bin/pipx", "upgrade", "agentsquid"],
-        capture_output=True,
-        text=True,
-        timeout=180,
-    )
+    run.assert_called_once()
+    assert run.call_args.args[0] == ["/usr/local/bin/pipx", "upgrade", "agentsquid"]
+    assert run.call_args.kwargs["env"]["PIPX_HOME"] == str(tmp_path / "running app")
+    assert server.os.environ["PIPX_HOME"] == other
+    assert run.call_args.kwargs["timeout"] == 180
 
 
 def test_lifecycle_start_backgrounds_server(tmp_path, capsys):

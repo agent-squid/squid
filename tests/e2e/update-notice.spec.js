@@ -2,12 +2,12 @@ const { test, expect } = require('@playwright/test');
 
 const PYPI_PROJECT_URL = 'https://pypi.org/pypi/agentsquid/json';
 
-async function mockApp(page, { version = '0.1.0', installOnRestart = 'ask', canInstallOnRestart = true } = {}) {
+async function mockApp(page, { version = '0.1.0', installOnRestart = 'ask', canInstallOnRestart = true, manager = 'pipx', pinned = false } = {}) {
   await page.route('**/health', r => r.fulfill({
     json: {
       status: 'ok',
       version,
-      updates: { install_on_restart: installOnRestart, can_install_on_restart: canInstallOnRestart },
+      updates: { manager, version_pinned: pinned, install_on_restart: installOnRestart, can_install_on_restart: canInstallOnRestart },
       harnesses: [],
       providers: {},
     },
@@ -34,6 +34,43 @@ async function openSettings(page) {
   await page.locator('.hmenu-item[data-view="settings"]').click();
 }
 
+test('unknown installations get no package manager command', async ({ page }) => {
+  await mockApp(page, { manager: null, canInstallOnRestart: false });
+  await mockLatestVersion(page, '0.2.0');
+  await page.goto('/');
+  await expect(page.locator('#hamburger-btn')).toHaveClass(/has-update/);
+  await openSettings(page);
+  await expect(page.locator('#settings-update-text')).toContainText('original installation method');
+  await expect(page.locator('#settings-update-cmd')).toBeHidden();
+  await expect(page.locator('#settings-update-copy')).toBeHidden();
+});
+
+test('exact uv pins require an explicit switch to latest', async ({ page }) => {
+  await mockApp(page, { manager: 'uv', pinned: true, installOnRestart: 'always' });
+  await mockLatestVersion(page, '0.2.0');
+  await page.goto('/');
+  await expect(page.locator('#hamburger-btn')).toHaveClass(/has-update/);
+  await openSettings(page);
+  await expect(page.locator('#settings-update-text')).toContainText('remove the pin');
+  await expect(page.locator('#settings-update-cmd')).toHaveText('uv tool install --reinstall-package agentsquid --prerelease disallow agentsquid@latest');
+  await page.setViewportSize({ width: 375, height: 812 });
+  await expect(page.locator('#settings-update-copy')).toBeInViewport();
+  for (const id of ['settings-update-notice', 'settings-update-cmd']) {
+    await expect.poll(() => page.locator('#' + id).evaluate(el => el.scrollWidth <= el.clientWidth)).toBe(true);
+  }
+  await expect(page.locator('#hmenu-restart')).not.toHaveClass(/has-update/);
+});
+
+test('Settings shows the uv command for uv tools', async ({ page }) => {
+  await mockApp(page, { manager: 'uv', installOnRestart: 'always' });
+  await mockLatestVersion(page, '0.2.0');
+  await page.goto('/');
+  await expect(page.locator('#hamburger-btn')).toHaveClass(/has-update/);
+  await openSettings(page);
+  await expect(page.locator('#settings-update-text')).toContainText('automatically');
+  await expect(page.locator('#settings-update-cmd')).toHaveText('uv tool upgrade agentsquid');
+});
+
 test('hamburger, Settings, and Restart get a dot, and Settings explains restart upgrade', async ({ page }) => {
   await mockApp(page, { version: '0.1.0' });
   await mockLatestVersion(page, '0.2.0');
@@ -57,7 +94,7 @@ test('hamburger, Settings, and Restart get a dot, and Settings explains restart 
   expect(noticeBox.y).toBeGreaterThan(headerBox.y + headerBox.height - 1);
   await expect(notice).toBeVisible();
   await expect(notice).toContainText('AgentSquid v0.1.0 → v0.2.0');
-  await expect(notice).toContainText('Restart Server can upgrade before restarting');
+  await expect(notice).toContainText('Choose Restart Server, then Upgrade and Restart');
   await expect(page.locator('#settings-update-cmd')).toContainText('pipx upgrade agentsquid');
 });
 
@@ -68,7 +105,7 @@ test('Settings refreshes the running version each time the view opens', async ({
   await page.route('**/health', r => r.fulfill({
     json: {
       status: 'ok', version,
-      updates: { install_on_restart: 'ask', can_install_on_restart: true },
+      updates: { manager: 'pipx', install_on_restart: 'ask', can_install_on_restart: true },
       harnesses: [], providers: {},
     },
   }));
@@ -191,7 +228,7 @@ test('version notice still appears when restart-time install is unavailable', as
   await page.locator('.hmenu-item[data-view="settings"]').click();
   await expect(page.locator('#settings-update-notice')).toBeVisible();
   await expect(page.locator('#settings-update-notice')).toContainText('AgentSquid v0.1.0 → v0.2.0');
-  await expect(page.locator('#settings-update-notice')).not.toContainText('Restart Server can upgrade before restarting');
+  await expect(page.locator('#settings-update-notice')).not.toContainText('Choose Restart Server, then Upgrade and Restart');
 });
 
 test('restart does not prompt for upgrade when restart-time install is unavailable', async ({ page }) => {

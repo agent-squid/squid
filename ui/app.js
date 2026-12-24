@@ -286,11 +286,45 @@ function renderAssistantMarkdown(content) {
 
 function setAssistantMarkdown(container, content) {
   container.innerHTML = renderAssistantMarkdown(content);
+  for (const code of container.querySelectorAll('pre > code')) {
+    const pre = code.parentElement;
+    pre.classList.add('response-code');
+    // Marked adds a trailing newline that could execute a pasted command.
+    pre.appendChild(makeCopyButton(code.textContent.replace(/\n$/, ''), 'Copy code', 2000));
+  }
   _enableResponseImageViewer(container);
   // History and completed live bubbles can still be detached at this point.
   requestAnimationFrame(() => {
     if (container.isConnected) void _renderMarkdownDiagrams(container);
   });
+}
+
+function makeCopyButton(text, label, duration = 1200) {
+  const copy = document.createElement('button');
+  copy.type = 'button';
+  copy.className = 'trace-tool-copy';
+  copy.setAttribute('aria-label', label);
+  copy.title = label;
+  copy.innerHTML = '<span class="material-symbols-outlined" aria-hidden="true">content_copy</span>';
+  let reset;
+  copy.addEventListener('click', async e => {
+    e.stopPropagation();
+    const icon = copy.querySelector('.material-symbols-outlined');
+    try {
+      await navigator.clipboard.writeText(text);
+      icon.textContent = 'check';
+      copy.title = 'Copied';
+    } catch {
+      icon.textContent = 'error';
+      copy.title = 'Copy failed';
+    }
+    clearTimeout(reset);
+    reset = setTimeout(() => {
+      icon.textContent = 'content_copy';
+      copy.title = label;
+    }, duration);
+  });
+  return copy;
 }
 
 const HARNESS_MODEL_HINTS = Object.freeze({
@@ -325,6 +359,8 @@ const UPDATE_DISMISS_KEY = 'squid_update_dismissed_version';
 let _updateInfo = null; // { current, latest } once a newer version is confirmed available
 let _updatesInstallOnRestart = 'ask';
 let _canInstallOnRestart = false;
+let _updateManager = null;
+let _versionPinned = false;
 let _squidVersion = null;
 
 function _parseVersion(v) {
@@ -389,11 +425,23 @@ function renderSettingsUpdateNotice() {
   if (!el) return;
   if (!_updateInfo) { el.hidden = true; return; }
   el.hidden = false;
+  const cmd = document.getElementById('settings-update-cmd');
+  cmd.hidden = document.getElementById('settings-update-copy').hidden = !_updateManager;
+  cmd.textContent = _updateManager === 'uv' ? 'uv tool upgrade agentsquid'
+    : _updateManager === 'pipx' ? 'pipx upgrade agentsquid' : '';
+  let guidance = _updateManager
+    ? 'Run this command on the server, then restart AgentSquid.'
+    : 'Update using your original installation method, then restart AgentSquid.';
+  if (_versionPinned) {
+    cmd.textContent = 'uv tool install --reinstall-package agentsquid --prerelease disallow agentsquid@latest';
+    guidance = 'This version is pinned. To remove the pin and install the latest stable release, run this command on the server, then restart AgentSquid.';
+  } else if (_canInstallOnRestart && _updatesInstallOnRestart !== 'never') {
+    guidance = _updatesInstallOnRestart === 'always'
+      ? 'Restart Server will update AgentSquid automatically.'
+      : 'Choose Restart Server, then Upgrade and Restart to install the update.';
+  }
   document.getElementById('settings-update-text').textContent =
-    _canInstallOnRestart
-      ? `AgentSquid v${_updateInfo.current} → v${_updateInfo.latest} available — Restart Server can upgrade before restarting`
-      : `AgentSquid v${_updateInfo.current} → v${_updateInfo.latest} available`;
-  document.getElementById('settings-update-cmd').textContent = 'pipx upgrade agentsquid';
+    `AgentSquid v${_updateInfo.current} → v${_updateInfo.latest} available. ${guidance}`;
 }
 
 function renderSettingsVersion(version) {
@@ -406,9 +454,11 @@ function updateSettingsFromHealth(health) {
   _squidVersion = health?.version || null;
   renderSettingsVersion(_squidVersion);
   const updates = health?.updates || {};
+  _updateManager = ['uv', 'pipx'].includes(updates.manager) ? updates.manager : null;
+  _versionPinned = _updateManager === 'uv' && updates.version_pinned === true;
   const mode = updates.install_on_restart;
   _updatesInstallOnRestart = ['ask', 'always', 'never'].includes(mode) ? mode : 'ask';
-  _canInstallOnRestart = updates.can_install_on_restart === true;
+  _canInstallOnRestart = !_versionPinned && updates.can_install_on_restart === true;
   document.getElementById('hmenu-restart')?.classList.toggle('has-update', !!_updateInfo && _canInstallOnRestart);
   renderSettingsUpdateNotice();
 }
@@ -20581,28 +20631,7 @@ function makeTraceToolBlock(tool) {
   scroll.appendChild(pre);
   body.appendChild(scroll);
   if (tool.name === 'Bash' && tool.command) {
-    const copy = document.createElement('button');
-    copy.type = 'button';
-    copy.className = 'trace-tool-copy';
-    copy.setAttribute('aria-label', 'Copy command');
-    copy.title = 'Copy command';
-    copy.innerHTML = '<span class="material-symbols-outlined" aria-hidden="true">content_copy</span>';
-    copy.addEventListener('click', async e => {
-      e.stopPropagation();
-      const icon = copy.querySelector('.material-symbols-outlined');
-      try {
-        await navigator.clipboard.writeText(tool.command);
-        icon.textContent = 'check';
-        copy.title = 'Copied';
-      } catch {
-        icon.textContent = 'error';
-        copy.title = 'Copy failed';
-      }
-      setTimeout(() => {
-        icon.textContent = 'content_copy';
-        copy.title = 'Copy command';
-      }, 1200);
-    });
+    const copy = makeCopyButton(tool.command, 'Copy command');
     header.appendChild(copy);
   }
   toggle.addEventListener('click', () => block.classList.toggle('tool-expanded'));

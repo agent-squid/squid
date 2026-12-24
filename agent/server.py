@@ -888,49 +888,82 @@ class CmdRequest(BaseModel):
     source: Optional[str] = Field(default=None, max_length=64, pattern=r"^[a-z0-9_]+$")
 
 
-def _is_running_from_pipx_agentsquid() -> bool:
-    try:
-        parts = Path(sys.executable).resolve().parts
-    except OSError:
-        return False
-    return any(
-        part == "venvs"
-        and idx + 1 < len(parts)
-        and parts[idx + 1] == "agentsquid"
-        for idx, part in enumerate(parts)
-    )
-
-
-def _pipx_upgrade_unavailable_reason() -> Optional[str]:
-    if SQUID_VERSION == "0+local":
-        return "upgrade is only available for installed agentsquid packages"
-    if not _is_running_from_pipx_agentsquid():
-        return "upgrade on restart is only available when running the pipx-installed agentsquid app"
-    if not shutil.which("pipx"):
-        return "pipx is not installed or not on PATH"
+def _upgrade_manager() -> Optional[str]:
+    # Resolving sys.executable follows venv symlinks back to the base Python.
+    prefix = Path(sys.prefix)
+    if prefix.name != "agentsquid":
+        return None
+    if (prefix / "uv-receipt.toml").is_file():
+        return "uv"
+    if prefix.parent.name == "venvs" and (prefix / "pipx_metadata.json").is_file():
+        return "pipx"
     return None
 
 
-def _pipx_upgrade_agentsquid() -> tuple[bool, str]:
-    unavailable = _pipx_upgrade_unavailable_reason()
+def _uv_version_pinned() -> Optional[bool]:
+    # uv tool upgrade returns success without changing an exact pin.
+    if sys.version_info < (3, 11):
+        try:
+            import tomli as tomllib
+        except ImportError:
+            return None
+    else:
+        import tomllib
+    try:
+        with (Path(sys.prefix) / "uv-receipt.toml").open("rb") as receipt:
+            requirements = tomllib.load(receipt)["tool"]["requirements"]
+        for req in requirements:
+            if req["name"] == "agentsquid":
+                return req.get("specifier", "").startswith("==")
+        return None
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        return None
+
+
+def _upgrade_unavailable_reason(manager: Optional[str], pinned: Optional[bool]) -> Optional[str]:
+    if SQUID_VERSION == "0+local":
+        return "upgrade is only available for installed agentsquid packages"
+    if not manager:
+        return "upgrade on restart requires an agentsquid installation managed by uv or pipx"
+    if pinned is None:
+        return "Cannot verify the installed uv tool requirements"
+    if pinned:
+        return "AgentSquid is pinned to an exact version. Change the pin manually before upgrading."
+    if not shutil.which(manager):
+        return f"{manager} is not installed or not on PATH"
+    return None
+
+
+def _upgrade_agentsquid() -> tuple[bool, str]:
+    manager = _upgrade_manager()
+    unavailable = _upgrade_unavailable_reason(manager, manager == "uv" and _uv_version_pinned())
     if unavailable:
         return False, unavailable
-    pipx = shutil.which("pipx")
+    args = ["tool", "upgrade", "agentsquid"] if manager == "uv" else ["upgrade", "agentsquid"]
+    command = " ".join([manager, *args])
+    # Target the running environment even if the shell selects a different tool home.
+    env = os.environ.copy()
+    if manager == "uv":
+        env["UV_TOOL_DIR"] = str(Path(sys.prefix).parent)
+    else:
+        # pipx keeps the app under <PIPX_HOME>/venvs/agentsquid.
+        env["PIPX_HOME"] = str(Path(sys.prefix).parent.parent)
     try:
         result = subprocess.run(
-            [pipx, "upgrade", "agentsquid"],
+            [shutil.which(manager), *args],
+            env=env,
             capture_output=True,
             text=True,
             timeout=180,
         )
     except subprocess.TimeoutExpired:
-        return False, "pipx upgrade agentsquid timed out"
+        return False, f"{command} timed out"
     except OSError as exc:
-        return False, f"pipx upgrade agentsquid failed to start: {exc}"
+        return False, f"{command} failed to start: {exc}"
     output = "\n".join(part.strip() for part in (result.stdout, result.stderr) if part.strip())
     if result.returncode != 0:
-        return False, output or f"pipx upgrade agentsquid exited with status {result.returncode}"
-    return True, output or "pipx upgrade agentsquid completed"
+        return False, output or f"{command} exited with status {result.returncode}"
+    return True, output or f"{command} completed"
 
 
 def _validate_config_content(content: str) -> dict:
@@ -2178,7 +2211,7 @@ async def run_cmd(req: CmdRequest):
         return JSONResponse({"ok": True, "topics": get_topics_summary()})
     if req.command == "restart":
         if req.upgrade:
-            ok, output = await asyncio.to_thread(_pipx_upgrade_agentsquid)
+            ok, output = await asyncio.to_thread(_upgrade_agentsquid)
             if not ok:
                 log.warning("upgrade before restart failed: %s", output)
                 return JSONResponse({"ok": False, "error": output}, status_code=500)
@@ -2467,6 +2500,8 @@ async def health():
         for provider in catalog.values()
     ))
     providers = dict(zip(catalog, provider_info))
+    manager = _upgrade_manager()
+    pinned = manager == "uv" and _uv_version_pinned()
     return JSONResponse({
         "status": "ok",
         "boot_time": BOOT_TIME,
@@ -2474,7 +2509,9 @@ async def health():
         "squid_home": SQUID_HOME,
         "updates": {
             "install_on_restart": UPDATES_INSTALL_ON_RESTART,
-            "can_install_on_restart": _pipx_upgrade_unavailable_reason() is None,
+            "manager": manager if pinned is not None else None,
+            "version_pinned": pinned is True,
+            "can_install_on_restart": _upgrade_unavailable_reason(manager, pinned) is None,
         },
         "harnesses": harnesses,
         "providers": providers,

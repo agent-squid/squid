@@ -62,7 +62,7 @@ test('waits for bubble insertion before rendering and skips removed bubbles', ()
     _renderMarkdownDiagrams: container => rendered.push(container),
   });
   vm.runInContext(setter, context);
-  const container = { isConnected: false };
+  const container = { isConnected: false, querySelectorAll: () => [] };
   context.setAssistantMarkdown(container, 'hello');
   assert.equal(container.innerHTML, '<p>hello</p>');
   assert.equal(rendered.length, 0);
@@ -150,4 +150,38 @@ test('polling leaves diagrams as source until the response completes', async () 
   assert.equal(diagrams, 1);
   assert.equal(stopped, true);
   assert.equal(loaders, 2);
+});
+
+test('response code copies literal text and resets clipboard feedback after two seconds', async () => {
+  let click, copied, reset, button;
+  const icon = {};
+  const pre = { classList: { add() {} }, appendChild(node) { button = node; } };
+  const context = vm.createContext({
+    renderAssistantMarkdown: () => '',
+    _enableResponseImageViewer() {},
+    requestAnimationFrame() {},
+    document: { createElement: () => ({
+      setAttribute() {}, querySelector: () => icon,
+      addEventListener(event, handler) { click = handler; },
+    }) },
+    navigator: { clipboard: { writeText(text) { copied = text; } } },
+    clearTimeout() {},
+    setTimeout(callback, delay) { assert.equal(delay, 2000); reset = callback; },
+  });
+  vm.runInContext(setter, context);
+  context.setAssistantMarkdown({
+    querySelectorAll(selector) {
+      assert.equal(selector, 'pre > code');
+      return [{ parentElement: pre, textContent: '  a && b\n  c < d\n' }];
+    },
+  }, '');
+  await click({ stopPropagation() {} });
+  assert.equal(copied, '  a && b\n  c < d');
+  assert.equal(icon.textContent, 'check');
+  reset();
+  assert.equal(button.title, 'Copy code');
+  assert.equal(icon.textContent, 'content_copy');
+  context.navigator.clipboard = undefined;
+  await click({ stopPropagation() {} });
+  assert.equal(button.title, 'Copy failed');
 });
