@@ -1350,7 +1350,7 @@ Use $HOME/.config:$PATH. Prices $5 and $10.` + '\n\n`$x$`\n\n```tex\n$$z$$\n```'
     await expect(page.locator('#topic-chip')).toHaveClass(/visible/);
     await expect(page.locator('#topic-chip')).toContainText('#squid');
     await expect(page.locator('#topic-chip')).toContainText('@claude');
-    await expect(page.locator('#filter-badge')).not.toHaveClass(/active/);
+    await expect(page.locator('#messages')).not.toHaveClass(/history-filtered/);
     await expect(page.locator(RESPONSE)).toContainText('Hello');
     expect(historyReloads).toBe(0);
   });

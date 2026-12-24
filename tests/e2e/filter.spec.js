@@ -692,7 +692,7 @@ for (const saveStatus of [200, 500]) {
     await page.fill('#input', 'Keep this turn');
     await page.keyboard.press('Enter');
     await expect.poll(() => !!chatRoute).toBe(true);
-    await page.evaluate(() => { void _apiToggleBookmark(2, 'default', 'claude'); });
+    await page.evaluate(() => { void _apiToggleBookmark(2); });
     await expect.poll(() => !!saveRoute).toBe(true);
 
     await chatRoute.fulfill({

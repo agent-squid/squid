@@ -244,13 +244,13 @@ test('the visible scope editor replaces an all-history search scope', async ({ p
   await page.goto('/');
   await page.fill('#input', '/s #all claude login');
   await page.keyboard.press('Enter');
-  await expect(page.locator('#filter-badge')).not.toBeVisible();
+  await expect(page.locator('#search-bar-scope')).toHaveValue('#all');
   await page.fill('#search-bar-scope', '#squid');
   await page.locator('#search-bar-keywords').press('Enter');
   await expect.poll(() => urls.at(-1)?.searchParams.get('topic')).toBe('squid');
   await expect(page.locator('#search-bar-scope')).toHaveValue('#squid');
   await expect(page.locator('#search-bar-keywords')).toHaveValue('claude login');
-  await expect(page.locator('#filter-badge')).not.toBeVisible();
+  await expect(page.locator('#chip-filter-btn')).toHaveAttribute('aria-pressed', 'true');
 });
 
 test('search keywords are highlighted in result content only', async ({ page }) => {
@@ -339,8 +339,7 @@ test('bookmarked search includes the active filter scope and keeps bookmark-only
   });
   await page.goto('/');
   await page.evaluate(() => {
-    _bookmarkItems = [{ id: 42, topic: 'squid', agent: 'claude', content: 'Needle bookmark' }];
-    _bookmarkIds = new Set(_bookmarkItems.map(i => i.id));
+    _bookmarkIds = new Set([42]);
   });
 
   await page.fill('#input', '/f #squid@claude');
@@ -377,11 +376,7 @@ test('clearing search restores the filtered bookmark-only history list', async (
 
   await page.goto('/');
   await page.evaluate(() => {
-    _bookmarkItems = [
-      { id: 42, topic: 'squid', agent: 'claude', content: 'Needle bookmark' },
-      { id: 99, topic: 'other', agent: 'claude', content: 'Other bookmark' },
-    ];
-    _bookmarkIds = new Set(_bookmarkItems.map(i => i.id));
+    _bookmarkIds = new Set([42, 99]);
   });
 
   await page.fill('#input', '/f #squid');
@@ -466,8 +461,7 @@ test('bookmark search clear preserves topic-only filter after removing agent sco
 
   await page.goto('/');
   await page.evaluate(() => {
-    _bookmarkItems = [{ id: 42, topic: 'squid', agent: 'claude', content: 'Needle bookmark' }];
-    _bookmarkIds = new Set(_bookmarkItems.map(i => i.id));
+    _bookmarkIds = new Set([42]);
   });
   await page.fill('#input', '/f #squid@claude');
   await page.keyboard.press('Enter');
@@ -504,8 +498,7 @@ test('bookmark search clear does not restore filter removed during search', asyn
 
   await page.goto('/');
   await page.evaluate(() => {
-    _bookmarkItems = [{ id: 42, topic: 'squid', agent: 'codex', content: 'Needle bookmark' }];
-    _bookmarkIds = new Set(_bookmarkItems.map(i => i.id));
+    _bookmarkIds = new Set([42]);
   });
   await page.locator('#chip-bookmark-btn').click();
   await page.fill('#input', '/f #squid@codex');
@@ -863,10 +856,14 @@ test('scope dropdown always offers Search all and only expands matches when typi
   await page.locator('#input').press('Enter');
   await page.locator('#search-scope-toggle').click();
   await expect(page.locator('#search-scope-options')).toBeVisible();
-  await expect(page.locator('#search-scope-options [role="option"]')).toHaveText(['Search all', 'This topic · #squid', 'This topic + subtopics · #squid*']);
+  await expect(page.locator('#search-scope-options [role="option"]')).toHaveText(['#all · Search all', '#squid · This topic', '#squid* · This topic + subtopics']);
+  await page.fill('#search-bar-scope', '#squid*');
+  await expect(page.locator('#search-scope-options [role="option"]')).toHaveCount(2);
+  await page.fill('#search-bar-scope', '');
+  await expect(page.locator('#search-scope-options [role="option"]')).toHaveText(['#all · Search all', '#squid · This topic', '#squid* · This topic + subtopics']);
   await page.fill('#search-bar-scope', '#oth');
-  await expect(page.locator('#search-scope-options [role="option"]')).toHaveText(['Search all', '#other']);
-  await page.locator('#search-scope-options').getByRole('option', { name: 'Search all', exact: true }).click();
+  await expect(page.locator('#search-scope-options [role="option"]')).toHaveText(['#all · Search all', '#other']);
+  await page.locator('#search-scope-options').getByRole('option', { name: '#all · Search all', exact: true }).click();
   await expect(page.locator('#search-bar-scope')).toHaveValue('#all');
   await expect(page.locator('#search-scope-options')).not.toBeVisible();
   await page.fill('#search-bar-keywords', 'needle');
@@ -882,9 +879,9 @@ test('mobile scope dropdown supports keyboard selection and dismissal', async ({
   await page.goto('/');
   await page.locator('#chip-search-btn').click();
   await page.locator('#search-bar-scope').click();
-  await expect(page.getByRole('option', { name: 'Search all', exact: true })).toBeVisible();
+  await expect(page.getByRole('option', { name: '#all · Search all', exact: true })).toBeVisible();
   await page.locator('#search-bar-scope').press('ArrowDown');
-  await expect(page.getByRole('option', { name: 'Search all', exact: true })).toBeFocused();
+  await expect(page.getByRole('option', { name: '#all · Search all', exact: true })).toBeFocused();
   await page.keyboard.press('Enter');
   await expect(page.locator('#search-bar-scope')).toHaveValue('#all');
   await expect(page.locator('#search-bar-keywords')).toBeFocused();
@@ -921,7 +918,7 @@ test('related scopes cover parent topics and agent lanes without duplicates', as
   const values = await options.evaluateAll(nodes => nodes.map(n => n.dataset.scope));
   expect(values).toEqual(['#all', '#squid.ux@claude', '#squid.ux@claude!', '#squid.ux@claude*', '#squid.ux', '#squid.ux*', '#squid*', '@claude', '@claude!', '@claude*']);
   expect(new Set(values).size).toBe(values.length);
-  await page.getByRole('option', { name: 'Route ad hoc · #squid.ux@claude!', exact: true }).click();
+  await page.getByRole('option', { name: '#squid.ux@claude! · Route ad hoc', exact: true }).click();
   await expect(page.locator('#search-bar-scope')).toHaveValue('#squid.ux@claude!');
 });
 
@@ -931,7 +928,7 @@ test('flow route suggestions retain the flow without agent permutations', async 
   await page.fill('#input', '/f #squid@codex>@revu');
   await page.locator('#input').press('Enter');
   await page.locator('#search-scope-toggle').click();
-  await expect(page.locator('#search-scope-options [role="option"]')).toHaveText(['Search all', 'Route · #squid@codex>@revu', 'This topic · #squid', 'This topic + subtopics · #squid*']);
+  await expect(page.locator('#search-scope-options [role="option"]')).toHaveText(['#all · Search all', '#squid@codex>@revu · Route', '#squid · This topic', '#squid* · This topic + subtopics']);
 });
 
 test('delayed suggestions keep the highlighted option focused', async ({ page }) => {
@@ -945,7 +942,7 @@ test('delayed suggestions keep the highlighted option focused', async ({ page })
   });
   await page.fill('#search-bar-scope', '#oth');
   await page.locator('#search-bar-scope').press('ArrowDown');
-  const all = page.getByRole('option', { name: 'Search all', exact: true });
+  const all = page.getByRole('option', { name: '#all · Search all', exact: true });
   await expect(all).toBeFocused();
   await page.evaluate(() => window.finishSearchTopics([{ name: 'other' }]));
   await expect(page.getByRole('option', { name: '#other', exact: true })).toBeVisible();
@@ -964,7 +961,7 @@ test('a later command search uses its own route for related options', async ({ p
   await page.fill('#input', '/s #second@codex! needle');
   await page.locator('#input').press('Enter');
   await page.locator('#search-scope-toggle').click();
-  await expect(page.getByRole('option', { name: 'Route ad hoc · #second@codex!', exact: true })).toBeVisible();
+  await expect(page.getByRole('option', { name: '#second@codex! · Route ad hoc', exact: true })).toBeVisible();
   await expect(page.locator('#search-scope-options')).not.toContainText('#first');
 });
 
@@ -974,7 +971,7 @@ test('Search all keeps the original route choices available for narrowing again'
   await page.fill('#input', '/f #squid@claude');
   await page.locator('#input').press('Enter');
   await page.locator('#search-scope-toggle').click();
-  await page.getByRole('option', { name: 'Search all', exact: true }).click();
+  await page.getByRole('option', { name: '#all · Search all', exact: true }).click();
   await page.fill('#search-bar-keywords', 'needle');
   await page.locator('#search-bar-keywords').press('Enter');
   await page.locator('#search-bar-clear').click();
@@ -987,7 +984,7 @@ test('Search all keeps the original route choices available for narrowing again'
     return pathname === '/search' && searchParams.get('q') === 'needle'
       && searchParams.get('topic') === 'squid' && searchParams.get('agent') === 'claude';
   });
-  await page.getByRole('option', { name: 'Route · #squid@claude', exact: true }).click();
+  await page.getByRole('option', { name: '#squid@claude · Route', exact: true }).click();
   await page.locator('#search-bar-submit').click();
   await narrowed;
 });
@@ -1066,7 +1063,7 @@ for (const width of [1280, 375]) {
     const neutral = await appearance();
     await expect(composer).toHaveAttribute('aria-expanded', 'true');
     await expect(composer).not.toHaveClass(/active/);
-    await expect(page.locator('#filter-badge')).not.toBeVisible();
+    await expect(page.locator('#search-bar')).not.toHaveClass(/search-filtered/);
     await page.fill('#search-bar-keywords', 'needle');
     await button.click();
     await page.mouse.move(0, 0);
@@ -1092,11 +1089,11 @@ for (const suffix of ['', '!', '*']) {
     await page.locator('#search-scope-toggle').click();
     const options = page.locator('#search-scope-options [role="option"]');
     await expect(options).toHaveText([
-      'Search all', 'Route · #squid.ux@claude', 'Route ad hoc · #squid.ux@claude!', 'Route both lanes · #squid.ux@claude*',
-      'This topic · #squid.ux', 'This topic + subtopics · #squid.ux*', 'Parent + subtopics · #squid*',
-      'Agent · session · @claude', 'Agent · ad hoc · @claude!', 'Agent · both · @claude*',
+      '#all · Search all', '#squid.ux@claude · Route', '#squid.ux@claude! · Route ad hoc', '#squid.ux@claude* · Route both lanes',
+      '#squid.ux · This topic', '#squid.ux* · This topic + subtopics', '#squid* · Parent + subtopics',
+      '@claude · Agent · session', '@claude! · Agent · ad hoc', '@claude* · Agent · both',
     ]);
-    await page.getByRole('option', { name: 'Parent + subtopics · #squid*', exact: true }).click();
+    await page.getByRole('option', { name: '#squid* · Parent + subtopics', exact: true }).click();
     await expect(page.locator('#search-bar-scope')).toHaveValue('#squid*');
   });
 }
@@ -1278,10 +1275,10 @@ for (const kind of ['filter', 'search']) {
       await page.locator('#input').press('Enter');
       await page.locator('#search-scope-toggle').click();
       const options = page.locator('#search-scope-options');
-      await expect(options.locator(`[data-scope="#${topic}"]`)).toHaveText(`This topic · #${topic}`);
-      await expect(options.locator(`[data-scope="#${topic}*"]`)).toHaveText(`This topic + subtopics · #${topic}*`);
+      await expect(options.locator(`[data-scope="#${topic}"]`)).toHaveText(`#${topic} · This topic`);
+      await expect(options.locator(`[data-scope="#${topic}*"]`)).toHaveText(`#${topic}* · This topic + subtopics`);
       if (topic.includes('.')) {
-        await expect(options.locator('[data-scope="#squid*"]')).toHaveText('Parent + subtopics · #squid*');
+        await expect(options.locator('[data-scope="#squid*"]')).toHaveText('#squid* · Parent + subtopics');
       }
       const request = page.waitForRequest(r => {
         const url = new URL(r.url());

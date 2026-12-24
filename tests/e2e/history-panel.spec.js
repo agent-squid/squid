@@ -14,7 +14,7 @@ for (const mobile of [false, true]) test(`shared panel ${mobile}`, async ({page}
  await page.click('#search-bar-clear');
  await expect(page.locator('#search-bar')).not.toBeVisible();
  await expect(page.locator('#chip-search-btn')).toHaveClass(/active/);
- await page.click('#chip-search-btn');
+ await page.keyboard.press('ControlOrMeta+f');
  await expect(page.locator('#search-bar-keywords')).toHaveValue('hello');
  await page.fill('#search-bar-keywords','');
  await page.press('#search-bar-keywords','Enter');
@@ -54,7 +54,7 @@ for (const mobile of [false, true]) {
   await page.goto('/');
   await page.fill('#input', '/bad');
   await page.press('#input', 'Enter');
-  await page.click('#chip-search-btn');
+  await expect(page.locator('#search-bar')).toBeVisible();
   const remove = page.getByRole('button', { name: 'Bad responses only', exact: true });
   await expect(remove).toHaveAttribute('aria-pressed', 'true');
   await page.fill('#search-bar-keywords', 'hello');
@@ -66,7 +66,7 @@ for (const mobile of [false, true]) {
   await remove.click();
   expect(new URL((await unfiltered).url()).searchParams.has('marked_bad')).toBe(false);
   await expect(remove).toHaveAttribute('aria-pressed', 'false');
-  await expect(page.locator('#filter-badge')).not.toBeVisible();
+  await expect(page.locator('#search-bar-keywords')).toHaveValue('hello');
   await expect(page.locator('#chip-search-btn')).toHaveClass(/active/);
  });
 }
@@ -94,7 +94,9 @@ for (const mobile of [false, true]) test(`icon toggles combine and sync shortcut
  await expect(page.locator('#search-bar-bad')).toHaveAttribute('aria-pressed', 'true');
  await page.click('#search-bar-reset');
  await expect(page.locator('#search-bar-bad')).toHaveAttribute('aria-pressed', 'false');
- // Without keywords, toggles keep the panel and its unfinished fields open.
+ await expect(page.locator('#search-bar')).toBeHidden();
+ await page.click('#chip-search-btn');
+ // Toggling a filter applies the typed keywords and keeps the panel open.
  await page.fill('#search-bar-keywords', 'unfinished');
  await page.click('#search-bar-bookmarks');
  await page.click('#search-bar-bad');

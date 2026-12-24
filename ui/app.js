@@ -2691,7 +2691,7 @@ function clearFilter() {
     ++searchLoadGeneration;
     document.querySelectorAll('.search-result-item').forEach(el => el.remove());
     document.querySelectorAll('#messages > .cmd-feedback.search-no-results').forEach(el => el.remove());
-    _updateFilterBadge();
+    _updateHistoryControls();
     loadSearchResults();
     return;
   }
@@ -2807,27 +2807,18 @@ function reloadHistory(filter = {}) {
     if (!preserveForLive.has(el)) el.remove();
   });
   setLiveGroupHidden(hasHistoryFilterScope() || hasResponseOnlyFilter());
-  _updateFilterBadge();
+  _updateHistoryControls();
   refreshContextIndicators({ force: true });
   initHistoryScroll();
 }
 
-function _updateFilterBadge() {
-  const badge = document.getElementById('filter-badge');
-  const labelEl = document.getElementById('filter-badge-label');
+function _updateHistoryControls() {
   const scoped = hasHistoryFilterScope();
   messages.classList.toggle('history-filtered', scoped || hasResponseOnlyFilter() || promptOnlyHistory || searchActive);
-  document.getElementById('filter-scope-picker').hidden = !scoped;
-  document.getElementById('filter-bar-clear').hidden = !scoped;
-  document.getElementById('filter-bar-scope').value = searchScopeText(historyFilter);
-  document.getElementById('filter-bar-scope').removeAttribute('aria-invalid');
-  labelEl.replaceChildren();
   updateHistoryToggleButtons();
   messages.querySelectorAll(':scope > .code-roots-setup').forEach(card => {
     card.classList.toggle('live-hidden', !shouldShowCodeRootsSetup(card));
   });
-  badge.classList.toggle('active', (searchActive && searchState ? !!searchScopeText(searchState) : scoped) || badOnlyHistory);
-  closeScopeOptions('filter');
   updateFilterButton();
 }
 
@@ -2870,38 +2861,6 @@ function shouldShowNewResponse(item) {
   return !searchActive && !badOnlyHistory &&
     (!bookmarkOnlyHistory || (item.bookmarked ?? _bookmarkIds.has(Number(item.id)))) &&
     itemMatchesFilter(item, historyFilter);
-}
-
-function removeFilterSegment(kind) {
-  const active = (searchActive && searchState) ? searchState : historyFilter;
-  const next = { ...active };
-  if (kind === 'topic') {
-    next.topic = null;
-    next.topicSubtree = false;
-    next.explicitAll = false;
-  } else if (kind === 'flow') {
-    next.flow_route = null;
-  } else if (kind === 'bookmarks') {
-    bookmarkOnlyHistory = false;
-    updateBookmarkButton();
-  } else if (kind === 'bad') {
-    badOnlyHistory = false;
-  } else {
-    next.agent = null;
-    next.adhoc = null;
-  }
-
-  if (searchActive && searchState) {
-    searchState = next;
-    persistSearchFilterScope(searchState);
-    _updateSearchScopeInput();
-    ++searchLoadGeneration;
-    document.querySelectorAll('.search-result-item, #messages > .cmd-feedback.search-no-results').forEach(el => el.remove());
-    _updateFilterBadge();
-    loadSearchResults();
-  } else {
-    reloadHistory({ flow_route: next.flow_route || null, topic: next.topic || null, topicSubtree: !!next.topicSubtree, agent: next.agent || null, adhoc: next.adhoc ?? null });
-  }
 }
 
 // ── history pagination (display) ─────────────────────────────────────────────
@@ -3349,7 +3308,7 @@ async function resetHistoryToLatest({ data = null, followLatest = true } = {}) {
     setTimeout(() => { historyTopPaginationArmed = true; }, 250);
   }
 
-  _updateFilterBadge();
+  _updateHistoryControls();
   refreshContextIndicators({ force: true });
   refreshAllRevertButtons({ previousDiffs });
   evaluateAdvisory();
@@ -3582,7 +3541,7 @@ async function jumpToMessage(msgId, flowRunId = null, clearForJump = null) {
     historyHasNewer = !!data.has_newer;
     historyLoading = false;
     initHistoryWindowScroll(jumpAnchor || null);
-    _updateFilterBadge();
+    _updateHistoryControls();
     refreshContextIndicators({ force: true });
     refreshAllRevertButtons({ previousDiffs });
     evaluateAdvisory();
@@ -3679,7 +3638,7 @@ function _updateSearchBar() {
   _updateSearchScopeInput();
   bar.classList.add('active');
   updateSearchButton();
-  _updateFilterBadge();
+  _updateHistoryControls();
 }
 
 function searchHighlightTerms(keywords) {
@@ -3812,7 +3771,7 @@ function clearSearch() {
   historyHasNewer = false;
   invalidateHistoryLoad();
   setLiveGroupHidden(hasHistoryFilterScope() || hasResponseOnlyFilter());
-  _updateFilterBadge();
+  _updateHistoryControls();
   refreshContextIndicators({ force: true });
   initHistoryScroll();
 }
@@ -7915,7 +7874,7 @@ async function sendMessage(text, opts = {}) {
           if (resolvedAgent) bubble.dataset.agent = resolvedAgent;
           bubble._historyContent = raw;
           addPinButton(bubble, msgId, topic, resolvedAgent, data.session_id || null);
-          addBookmarkButton(bubble, msgId, topic, resolvedAgent);
+          addBookmarkButton(bubble, msgId);
           if (!nativeShell) {
             addReplyButton(bubble, topic, resolvedAgent, !!adhoc);
             addBadResponseButton(bubble, msgId, topic, resolvedAgent, !!data.marked_bad);
@@ -8363,7 +8322,7 @@ async function sendMessage(text, opts = {}) {
                   if (!searchActive && (hasHistoryFilterScope() || hasResponseOnlyFilter())) setLiveGroupHidden(true);
                 }
                 addPinButton(bubble, msgId, topic, resolvedAgent);
-                addBookmarkButton(bubble, msgId, topic, resolvedAgent);
+                addBookmarkButton(bubble, msgId);
                 if (!nativeShell) {
                   addReplyButton(bubble, topic, resolvedAgent, !!adhoc);
                   addBadResponseButton(bubble, msgId, topic, resolvedAgent);
@@ -10386,7 +10345,7 @@ function appendHistoryItem(item, container) {
     asstBubble.dataset.orderAt = item.completed_at || item.timestamp;
   }
   if (item.id) addPinButton(asstBubble, item.id, item.topic || 'default', item.agent || null, item.session_id || null);
-  if (item.id) addBookmarkButton(asstBubble, item.id, item.topic || 'default', item.agent || null);
+  if (item.id) addBookmarkButton(asstBubble, item.id);
   if (item.id && !nativeShell) addReplyButton(asstBubble, item.topic || 'default', item.agent || null, !!item.adhoc);
   if (item.id && !nativeShell) addBadResponseButton(asstBubble, item.id, item.topic || 'default', item.agent || null, !!item.marked_bad);
   renderContinuationActions(asstBubble);
@@ -12124,17 +12083,6 @@ function renderFlowView() {
   for (const e of result.expanded) expandedList.appendChild(flowRouteLineEl(e.text, e.note, e.continuation));
 }
 
-// Pre-fills the Squid Flow view with a route and switches to it — for a
-// future composer icon that sends the current route in for validation.
-function openFlowView(routeText) {
-  navigateView('flow');
-  const input = document.getElementById('flow-input');
-  if (input && routeText) {
-    input.value = routeText;
-    renderFlowView();
-  }
-}
-
 function initFlowView() {
   if (_flowViewInitialized) return;
   _flowViewInitialized = true;
@@ -12521,18 +12469,6 @@ function truncate(str, max) {
 
 function bashPreviewLimit() {
   return window.matchMedia?.('(max-width: 768px)').matches ? 40 : 220;
-}
-
-function addMessage(role, content) {
-  const div = document.createElement('div');
-  div.className = `msg ${role}`;
-  if (content) {
-    if (role === 'assistant') setAssistantMarkdown(div, content);
-    else div.textContent = content;
-  }
-  messages.appendChild(div);
-  requestAnimationFrame(() => { messages.scrollTop = messages.scrollHeight; });
-  return div;
 }
 
 // ── credentials + quota ───────────────────────────────────────────────────────
@@ -13490,18 +13426,6 @@ async function fetchCodexQuota() {
   return fetchQuotaForBackend(provider);
 }
 
-function parseCursorQuota(data) {
-  if (data.isUnlimited) return { raw: 0, pct: 0, resetAt: null, title: 'Cursor (unlimited)' };
-  const plan = data?.individualUsage?.plan;
-  if (!plan) return null;
-  const raw = plan.totalPercentUsed ?? 0;
-  const pct = Math.max(0, Math.min(100, Math.round(raw)));
-  const resetAt = data.billingCycleEnd ? new Date(data.billingCycleEnd).getTime() : null;
-  const title = data.autoModelSelectedDisplayMessage || 'Cursor usage';
-  return { raw, pct, resetAt, title };
-}
-
-
 function initCodexQuota() {
   const cfg = QUOTA_CONFIG.codex;
   codexQuotaDisplay.style.setProperty('--quota-accent', agentThemeColor('codex'));
@@ -14183,19 +14107,6 @@ function _defaultStatsAgg(metric) {
 function _normalizeStatsAgg(metric, agg) {
   const allowed = STATS_METRIC_AGGS[metric] || ['sum'];
   return allowed.includes(agg) ? agg : _defaultStatsAgg(metric);
-}
-
-function _syncStatsAggSelect(select, metric, agg) {
-  if (!select) return;
-  const allowed = STATS_METRIC_AGGS[metric] || ['sum'];
-  const value = _normalizeStatsAgg(metric, agg);
-  if (statsPeriod === 'turn') {
-    select.innerHTML = `<option value="${value}">RAW</option>`;
-    select.value = value;
-    return;
-  }
-  select.innerHTML = allowed.map(key => `<option value="${key}">${STATS_AGG_LABELS[key]}</option>`).join('');
-  select.value = value;
 }
 
 function _statsChartSeries() {
@@ -16380,50 +16291,6 @@ function renderTimeStats(rows) {
     <tbody>${bodyRows}</tbody>
     <tfoot><tr>
       <td class="stats-time-col">Total</td>${_statsMeasureTotals(totals, extra)}
-    </tr></tfoot>
-  </table>`);
-  _statsAppendPager(rows.length);
-}
-
-function renderTopicStats(rows) {
-  const totals = _statsTotals(rows);
-  const bodyRows = _statsPageSlice(rows).map(r => {
-    return `<tr>
-      <td>#${escapeHtml(r.topic)}</td>
-      ${_statsMeasureCells(r)}
-    </tr>`;
-  }).join('');
-
-  _setStatsTable(`<table>
-    <thead><tr>
-      <th>Topic</th>
-      ${_statsMeasureHeaders()}
-    </tr></thead>
-    <tbody>${bodyRows}</tbody>
-    <tfoot><tr>
-      <td>Total</td>${_statsMeasureTotals(totals)}
-    </tr></tfoot>
-  </table>`);
-  _statsAppendPager(rows.length);
-}
-
-function renderAgentStats(rows) {
-  const totals = _statsTotals(rows);
-  const bodyRows = _statsPageSlice(rows).map(r => {
-    return `<tr>
-      <td>${escapeHtml(r.agent)}</td>
-      ${_statsMeasureCells(r)}
-    </tr>`;
-  }).join('');
-
-  _setStatsTable(`<table>
-    <thead><tr>
-      <th>Agent</th>
-      ${_statsMeasureHeaders()}
-    </tr></thead>
-    <tbody>${bodyRows}</tbody>
-    <tfoot><tr>
-      <td>Total</td>${_statsMeasureTotals(totals)}
     </tr></tfoot>
   </table>`);
   _statsAppendPager(rows.length);
@@ -22174,20 +22041,16 @@ function closePinPanel({ restoreFocus = false } = {}) {
 
 // ── Bookmarks ─────────────────────────────────────────────────────────────
 
-let _bookmarkItems = [];
 let _bookmarkIds = new Set();
 const _pendingBookmarkWrites = new Map();
 let _badResponseIds = new Set();
-
-function getBookmarkedItems() { return _bookmarkItems; }
 
 async function _loadBookmarks() {
   try {
     const res = await fetch('/bookmarks');
     if (!res.ok) return;
     const data = await res.json();
-    _bookmarkItems = data.items || [];
-    _bookmarkIds = new Set(_bookmarkItems.map(i => i.id));
+    _bookmarkIds = new Set((data.items || []).map(i => i.id));
     // one-time migration: push any localStorage bookmarks to the server
     const legacy = (() => { try { return JSON.parse(localStorage.getItem('bookmarkedItems') || '[]'); } catch { return []; } })();
     for (const item of legacy) {
@@ -22199,12 +22062,12 @@ async function _loadBookmarks() {
     if (legacy.length) {
       localStorage.removeItem('bookmarkedItems');
       const res2 = await fetch('/bookmarks');
-      if (res2.ok) { const d = await res2.json(); _bookmarkItems = d.items || []; _bookmarkIds = new Set(_bookmarkItems.map(i => i.id)); }
+      if (res2.ok) _bookmarkIds = new Set(((await res2.json()).items || []).map(i => i.id));
     }
   } catch { /* ignore — falls back to empty */ }
 }
 
-async function _apiToggleBookmark(msgId, topic, agent) {
+async function _apiToggleBookmark(msgId) {
   const existing = _pendingBookmarkWrites.get(msgId);
   if (existing) return (await existing) ?? _bookmarkIds.has(msgId);
 
@@ -22217,13 +22080,8 @@ async function _apiToggleBookmark(msgId, topic, agent) {
           body: JSON.stringify({ msg_id: msgId }) })
         : await fetch(`/bookmarks/${msgId}`, { method: 'DELETE', signal });
       if (!response.ok) return;
-      if (bookmarked) {
-        _bookmarkIds.add(msgId);
-        _bookmarkItems = [{ id: msgId, topic, agent: agent || null, saved_at: new Date().toISOString() }, ..._bookmarkItems];
-      } else {
-        _bookmarkIds.delete(msgId);
-        _bookmarkItems = _bookmarkItems.filter(item => item.id !== msgId);
-      }
+      if (bookmarked) _bookmarkIds.add(msgId);
+      else _bookmarkIds.delete(msgId);
       return bookmarked;
     } catch {
       // Keep the last confirmed state if the write fails.
@@ -22262,7 +22120,7 @@ function toggleBookmarkOnlyHistory() {
     updatePromptOnlyButton();
   }
   updateBookmarkButton();
-  _updateFilterBadge();
+  _updateHistoryControls();
   if (searchActive) {
     ++searchLoadGeneration;
     document.querySelectorAll('.search-result-item, .date-divider, #messages > .cmd-feedback.search-no-results').forEach(el => el.remove());
@@ -22279,7 +22137,7 @@ function toggleBadOnlyHistory() {
     promptOnlyHistory = false;
     updatePromptOnlyButton();
   }
-  _updateFilterBadge();
+  _updateHistoryControls();
   if (searchActive) {
     ++searchLoadGeneration;
     document.querySelectorAll('.search-result-item, .date-divider, #messages > .cmd-feedback.search-no-results').forEach(el => el.remove());
@@ -22290,7 +22148,7 @@ function toggleBadOnlyHistory() {
   syncHistoryPanel();
 }
 
-function addBookmarkButton(bubbleEl, msgId, topic, agent) {
+function addBookmarkButton(bubbleEl, msgId) {
   const existing = bubbleEl.querySelector(`.msg-bookmark-btn[data-msg-id="${msgId}"]`);
   if (existing) return existing;
   const btn = document.createElement('button');
@@ -22306,7 +22164,7 @@ function addBookmarkButton(bubbleEl, msgId, topic, agent) {
   }
   btn.addEventListener('click', async e => {
     e.stopPropagation();
-    const nowBookmarked = await _apiToggleBookmark(msgId, topic, agent);
+    const nowBookmarked = await _apiToggleBookmark(msgId);
     btn.classList.toggle('bookmarked', nowBookmarked);
     btn.title = nowBookmarked ? 'Remove bookmark' : 'Bookmark';
   });
@@ -22753,18 +22611,6 @@ document.getElementById('chip-prompts-btn')?.addEventListener('click', togglePro
 updatePromptOnlyButton();
 updateSearchButton();
 
-function formatFilterCommand(state) {
-  if (state.flow_route) return `/f ${state.flow_route}`;
-  let scope = '';
-  if (state.topic) scope = '#' + state.topic + (state.topicSubtree ? '*' : '');
-  if (state.agent) {
-    scope += '@' + state.agent;
-    if (state.adhoc === true) scope += '!';
-    else if (state.adhoc === null) scope += '*';
-  }
-  return scope ? `/f ${scope}` : '/f reset';
-}
-
 function hideAdvisory() {
   sessionAdvisoryEl.hidden = true;
   _advisoryDismissKey = null;
@@ -22857,18 +22703,16 @@ async function stashComposerAndEdit(command) {
   resizeComposer();
 }
 
-function closeSearchScopes() { closeScopeOptions('search'); }
-
-function closeScopeOptions(kind) {
-  document.getElementById(`${kind}-scope-options`).hidden = true;
-  for (const id of [`${kind}-bar-scope`, `${kind}-scope-toggle`]) {
+function closeSearchScopes() {
+  document.getElementById('search-scope-options').hidden = true;
+  for (const id of ['search-bar-scope', 'search-scope-toggle']) {
     document.getElementById(id).setAttribute('aria-expanded', 'false');
   }
 }
 
-function routeSearchScopes(context = searchScopeContext || searchState || {}, kind = 'search') {
-  const values = new Map([['#all', kind === 'filter' ? 'All history' : 'Search all']]);
-  const add = (value, label) => { if (value && !values.has(value)) values.set(value, `${label} · ${value}`); };
+function routeSearchScopes(context = searchScopeContext || searchState || {}) {
+  const values = new Map([['#all', '#all · Search all']]);
+  const add = (value, label) => { if (value && !values.has(value)) values.set(value, `${value} · ${label}`); };
   // Flow routes stay exact; do not generate combinations for each participant.
   if (context.flow_route) add(context.flow_route, 'Route');
   else if (context.agent) {
@@ -22894,16 +22738,20 @@ function routeSearchScopes(context = searchScopeContext || searchState || {}, ki
   return values;
 }
 
-const scopeSuggestionSeq = { search: 0, filter: 0 };
-function showSearchScopes(query = '') { return showScopeOptions('search', query); }
-async function showScopeOptions(kind, query = '') {
-  closeScopeOptions(kind === 'search' ? 'filter' : 'search');
-  const seq = ++scopeSuggestionSeq[kind];
-  const list = document.getElementById(`${kind}-scope-options`);
+let scopeSuggestionSeq = 0;
+async function showSearchScopes(query = '') {
+  const seq = ++scopeSuggestionSeq;
+  const list = document.getElementById('search-scope-options');
   const render = values => {
     const existing = new Map([...list.children].map(option => [option.dataset.scope, option]));
-    const wanted = new Set(values.keys());
+    for (const [value, option] of existing) {
+      if (!values.has(value)) {
+        if (document.activeElement === option) list.firstElementChild?.focus();
+        option.remove();
+      }
+    }
     // Keep existing nodes in place so a delayed response cannot remove keyboard focus.
+    let next = list.firstElementChild;
     for (const [value, label] of values) {
       let option = existing.get(value);
       if (!option) {
@@ -22913,55 +22761,44 @@ async function showScopeOptions(kind, query = '') {
         option.setAttribute('role', 'option');
         option.addEventListener('mousedown', e => e.preventDefault());
         option.addEventListener('click', () => {
-          const scopeInput = document.getElementById(`${kind}-bar-scope`);
+          const scopeInput = document.getElementById('search-bar-scope');
           scopeInput.value = value;
           scopeInput.removeAttribute('aria-invalid');
-          closeScopeOptions(kind);
-          if (kind === 'filter') {
-            submitFilterScope();
-            if (document.getElementById('filter-scope-picker').hidden) input.focus();
-            else { scopeInput.focus(); closeScopeOptions(kind); }
-          } else {
-            if (value === '#all') {
-              const suggestedScope = searchScopeContext;
-              applyHistoryFilter({ explicitAll: true });
-              searchScopeContext = suggestedScope;
-            }
-            document.getElementById('search-bar-keywords').focus();
+          closeSearchScopes();
+          if (value === '#all') {
+            const suggestedScope = searchScopeContext;
+            applyHistoryFilter({ explicitAll: true });
+            searchScopeContext = suggestedScope;
           }
+          document.getElementById('search-bar-keywords').focus();
         });
-        list.appendChild(option);
       }
+      if (option !== next) list.insertBefore(option, next);
+      next = option.nextElementSibling;
       option.textContent = label;
-      option.setAttribute('aria-selected', String(document.getElementById(`${kind}-bar-scope`).value === value));
-    }
-    for (const [value, option] of existing) {
-      if (!wanted.has(value)) {
-        if (document.activeElement === option) list.firstElementChild?.focus();
-        option.remove();
-      }
+      option.setAttribute('aria-selected', String(document.getElementById('search-bar-scope').value === value));
     }
   };
-  const related = routeSearchScopes(kind === 'filter' ? historyFilter : (searchScopeContext || searchState || {}), kind);
+  const related = routeSearchScopes();
   const needle = query.trim().toLowerCase();
   const initial = new Map([...related].filter(([value, label]) => value === '#all' || !needle || `${value} ${label}`.toLowerCase().includes(needle)));
   render(initial);
   list.hidden = false;
-  for (const id of [`${kind}-bar-scope`, `${kind}-scope-toggle`]) {
+  for (const id of ['search-bar-scope', 'search-scope-toggle']) {
     document.getElementById(id).setAttribute('aria-expanded', 'true');
   }
   if (!needle) {
     // Suggestions can use the composer without restricting the applied history.
-    if (kind === 'search' && related.size === 1) {
+    if (related.size === 1) {
       const route = await resolveEffectiveComposerRoute();
-      if (seq !== scopeSuggestionSeq[kind] || list.hidden) return;
+      if (seq !== scopeSuggestionSeq || list.hidden) return;
       searchScopeContext = parseScopeInput(routeScopeText(route), { allowAll: true }) || {};
-      render(routeSearchScopes(searchScopeContext, kind));
+      render(routeSearchScopes(searchScopeContext));
     }
     return;
   }
   const [topics, agents] = await Promise.all([_acTopics(), _acAgents()]);
-  if (seq !== scopeSuggestionSeq[kind] || list.hidden) return;
+  if (seq !== scopeSuggestionSeq || list.hidden) return;
   const values = new Set();
   for (const topic of (Array.isArray(topics) ? topics : [])) values.add(`#${topic.name}`);
   for (const agent of (Array.isArray(agents) ? agents : [])) {
@@ -22973,62 +22810,37 @@ async function showScopeOptions(kind, query = '') {
   render(initial);
 }
 
-for (const kind of ['search', 'filter']) {
-  document.getElementById(`${kind}-scope-toggle`).addEventListener('click', () => {
-    if (document.getElementById(`${kind}-scope-options`).hidden) showScopeOptions(kind);
-    else closeScopeOptions(kind);
-  });
-  document.getElementById(`${kind}-bar-scope`).addEventListener('focus', () => showScopeOptions(kind));
-  document.getElementById(`${kind}-bar-scope`).addEventListener('click', () => showScopeOptions(kind));
-  document.getElementById(`${kind}-bar-scope`).addEventListener('input', e => {
-    e.target.removeAttribute('aria-invalid');
-    showScopeOptions(kind, e.target.value);
-  });
-  document.getElementById(`${kind}-scope-picker`).addEventListener('keydown', e => {
-    const list = document.getElementById(`${kind}-scope-options`);
-    if (e.key === 'Escape' && !list.hidden) {
-      e.preventDefault();
-      e.stopPropagation();
-      document.getElementById(`${kind}-bar-scope`).focus();
-      closeScopeOptions(kind);
-    } else if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
-      e.preventDefault();
-      if (list.hidden) showScopeOptions(kind);
-      const options = [...list.querySelectorAll('[role="option"]')];
-      const index = options.indexOf(document.activeElement);
-      const next = index < 0 ? (e.key === 'ArrowDown' ? 0 : options.length - 1) : (index + (e.key === 'ArrowDown' ? 1 : -1) + options.length) % options.length;
-      options[next]?.focus();
-    }
-  });
-  document.addEventListener('click', e => {
-    if (!document.getElementById(`${kind}-scope-picker`).contains(e.target)) closeScopeOptions(kind);
-  });
-  document.getElementById(`${kind}-scope-picker`).addEventListener('focusout', e => {
-    if (!e.currentTarget.contains(e.relatedTarget)) closeScopeOptions(kind);
-  });
-
-}
-
-function submitFilterScope() {
-  const field = document.getElementById('filter-bar-scope');
-  const parsed = parseScopeInput(field.value.trim(), { allowAll: true });
-  if (parsed === null) {
-    field.setAttribute('aria-invalid', 'true');
-    showCmdFeedback('Filter scope: use #topic, @agent, a route, or #all.');
-    return;
-  }
-  field.removeAttribute('aria-invalid');
-  closeScopeOptions('filter');
-  applyHistoryFilter(parsed?.explicitAll ? {} : (parsed || {}));
-}
-document.getElementById('filter-bar-scope').addEventListener('keydown', e => {
-  if (e.key !== 'Enter' || e.isComposing) return;
-  e.preventDefault();
-  submitFilterScope();
+document.getElementById('search-scope-toggle').addEventListener('click', () => {
+  if (document.getElementById('search-scope-options').hidden) showSearchScopes();
+  else closeSearchScopes();
 });
-document.getElementById('filter-bar-clear').addEventListener('click', () => {
-  closeScopeOptions('filter');
-  clearFilter();
+document.getElementById('search-bar-scope').addEventListener('focus', () => showSearchScopes());
+document.getElementById('search-bar-scope').addEventListener('click', () => showSearchScopes());
+document.getElementById('search-bar-scope').addEventListener('input', e => {
+  e.target.removeAttribute('aria-invalid');
+  showSearchScopes(e.target.value);
+});
+document.getElementById('search-scope-picker').addEventListener('keydown', e => {
+  const list = document.getElementById('search-scope-options');
+  if (e.key === 'Escape' && !list.hidden) {
+    e.preventDefault();
+    e.stopPropagation();
+    document.getElementById('search-bar-scope').focus();
+    closeSearchScopes();
+  } else if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+    e.preventDefault();
+    if (list.hidden) showSearchScopes();
+    const options = [...list.querySelectorAll('[role="option"]')];
+    const index = options.indexOf(document.activeElement);
+    const next = index < 0 ? (e.key === 'ArrowDown' ? 0 : options.length - 1) : (index + (e.key === 'ArrowDown' ? 1 : -1) + options.length) % options.length;
+    options[next]?.focus();
+  }
+});
+document.addEventListener('click', e => {
+  if (!document.getElementById('search-scope-picker').contains(e.target)) closeSearchScopes();
+});
+document.getElementById('search-scope-picker').addEventListener('focusout', e => {
+  if (!e.currentTarget.contains(e.relatedTarget)) closeSearchScopes();
 });
 
 function submitSearchPanel({ focusInvalid = true } = {}) {
