@@ -30,7 +30,7 @@ mkdir -p "/tmp/$(whoami)/squid"
 # ── check venv ───────────────────────────────────────────────────────────────
 if [[ ! -x "$VENV/bin/python" || ! -f "$VENV/bin/uvicorn" ]]; then
   echo "Dependencies not installed. Running install.sh first..."
-  bash "$SCRIPT_DIR/install.sh"
+  SQUID_SERVE_BY_PARENT=1 bash "$SCRIPT_DIR/install.sh"
 fi
 
 # A restored/moved virtualenv can retain launchers pointing at a deleted turn.
@@ -45,7 +45,7 @@ PORT=$("$VENV/bin/python3" -c \
 # ── tailscale serve ──────────────────────────────────────────────────────────
 # Shared with install.sh, which runs the same block right after a fresh
 # install so the URLs are visible immediately, not just on first start.
-source "$SCRIPT_DIR/tailscale-serve.sh"
+PATH="$VENV/bin:$PATH" source "$SCRIPT_DIR/tailscale-serve.sh"
 
 # ── start ────────────────────────────────────────────────────────────────────
 PID_FILE="$ROOT/.squid.pid"
@@ -140,7 +140,7 @@ RELOAD=""
 [[ "${DEV:-}" == "1" ]] && RELOAD="--reload"
 
 cd "$ROOT"
-PATH="$VENV/bin:$PATH" nohup "$VENV/bin/python" -m agent.server --no-pairing-link $RELOAD > "$BOOT_LOG" 2>&1 &
+SQUID_SERVE_BY_PARENT=1 PATH="$VENV/bin:$PATH" nohup "$VENV/bin/python" -m agent.server --no-pairing-link $RELOAD > "$BOOT_LOG" 2>&1 &
 echo $! > "$PID_FILE"
 
 # ── health check ─────────────────────────────────────────────────────────────

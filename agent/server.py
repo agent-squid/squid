@@ -55,6 +55,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
 from .features import shore_enabled
+from .tailscale_serve import _configure_tailscale_serve, _print_tailscale_access
 from .auth_sessions import AUTH_SESSION_MODES
 from .config import (
     CLAUDE_PATH, CODEX_PATH, COPILOT_PATH, CURSOR_PATH, AGY_PATH,
@@ -6745,135 +6746,6 @@ if UI_DIR.exists():
     app.mount("/", StaticFiles(directory=UI_DIR, html=True), name="ui")
 
 
-def _tailscale_serve_status(port: int) -> Optional[dict]:
-    """Read-only snapshot of Tailscale/`tailscale serve` state for `port`.
-    Returns None if the `tailscale` binary isn't available or a status call
-    fails. Never mutates anything — safe to call just for reporting.
-    """
-    if not shutil.which("tailscale"):
-        return None
-    try:
-        status_raw = subprocess.run(
-            ["tailscale", "status", "--json"], capture_output=True, text=True, timeout=5,
-        )
-        serve_raw = subprocess.run(
-            ["tailscale", "serve", "status", "--json"], capture_output=True, text=True, timeout=5,
-        )
-        if status_raw.returncode != 0 or serve_raw.returncode != 0:
-            return None
-        status = json.loads(status_raw.stdout)
-        serve_cfg = json.loads(serve_raw.stdout)
-        web = serve_cfg.get("Web", {})
-        tcp = serve_cfg.get("TCP", {})
-    except Exception:
-        return None
-
-    https_ready = any(
-        host_port.endswith(":443")
-        and entry.get("Handlers", {}).get("/", {}).get("Proxy") == f"http://127.0.0.1:{port}"
-        for host_port, entry in web.items()
-    )
-    # Deliberately a --tcp forward, not --http: `tailscale serve --http`
-    # routes by Host header (like name-based virtual hosting) even for plain
-    # HTTP, so a client hitting the raw Tailscale IP sends `Host: <ip>:<port>`,
-    # which matches no rule — tailscaled's own mux 404s before squid ever
-    # sees the request. `--tcp` is a raw L4 forward with no Host matching, so
-    # it works by IP.
-    ip_ready = tcp.get(str(port), {}).get("TCPForward") == f"127.0.0.1:{port}"
-
-    return {
-        "https_ready": https_ready,
-        "ip_ready": ip_ready,
-        "dns_name": status.get("Self", {}).get("DNSName", "").rstrip("."),
-        "magic_dns": bool(status.get("CurrentTailnet", {}).get("MagicDNSEnabled")),
-        "tailscale_ip": next(iter(status.get("TailscaleIPs", [])), ""),
-    }
-
-
-def _configure_tailscale_serve(port: int) -> None:
-    """Best-effort, never fatal — mirrors bin/start.sh's tailscale section so
-    a pipx-installed `agentsquid` gets the same one-time persistent
-    `tailscale serve` config a source checkout's bin/start.sh already set up.
-    Tailscale remembers this across reboots; safe to check/re-run every start.
-
-    Publishes two rules, since either one can be the one that actually works
-    depending on tailnet settings:
-      - https://<dns-name>/            default HTTPS (443), shortest URL, but
-                                        needs MagicDNS enabled to resolve.
-      - http://<tailscale-ip>:<port>/  works even with MagicDNS off. This is
-                                        a raw `--tcp` forward, not `--http`:
-                                        `tailscale serve --http` routes by
-                                        Host header even for plain HTTP, so a
-                                        client hitting the IP directly (Host:
-                                        <ip>:<port>) matches no rule and gets
-                                        tailscaled's own 404 before squid ever
-                                        sees the request. `--tcp` is an L4
-                                        forward with no Host matching, so it
-                                        works by IP. `https://<ip>:<port>/`
-                                        still wouldn't work over this or any
-                                        rule — Tailscale's cert only covers
-                                        the DNS name, not the IP. The traffic
-                                        is still WireGuard-encrypted at the
-                                        tailnet layer either way.
-
-    `tailscale serve` supports multiple concurrent rules at different ports
-    on the same node, so exposing another local service on this machine
-    (e.g. Ollama or an oMLX server) doesn't require touching either rule —
-    add an independent one for it instead:
-        tailscale serve --bg --https=<their-port> 127.0.0.1:<their-port>
-    """
-    info = _tailscale_serve_status(port)
-    if info is None:
-        return
-    try:
-        if not info["https_ready"]:
-            if not subprocess.run(
-                ["tailscale", "serve", "--bg", f"127.0.0.1:{port}"],
-                capture_output=True, timeout=5,
-            ).returncode == 0:
-                log.warning(
-                    "tailscale serve (https) failed — squid will run locally only "
-                    "(127.0.0.1:%s). To enable later, run: tailscale serve --bg 127.0.0.1:%s",
-                    port, port,
-                )
-        if not info["ip_ready"]:
-            # A pre-upgrade squid may have left a --http=<port> rule on this
-            # exact port (the bug this --tcp switch fixes). `tailscale serve
-            # --tcp` on a port already serving --http fails outright rather
-            # than replacing it ("cannot serve TCP; already serving web on
-            # <port>"), so clear it first. Best-effort: errors (e.g. no such
-            # rule exists) are expected and ignored — only the --tcp add
-            # below is actually load-bearing.
-            subprocess.run(
-                ["tailscale", "serve", f"--http={port}", "off"],
-                capture_output=True, timeout=5,
-            )
-            if not subprocess.run(
-                ["tailscale", "serve", "--bg", f"--tcp={port}", f"tcp://127.0.0.1:{port}"],
-                capture_output=True, timeout=5,
-            ).returncode == 0:
-                log.warning(
-                    "tailscale serve --tcp=%s failed — IP:port access won't work. "
-                    "To enable later, run: tailscale serve --bg --tcp=%s tcp://127.0.0.1:%s",
-                    port, port, port,
-                )
-
-        dns = info["dns_name"] or "<machine-name>"
-        if info["magic_dns"]:
-            log.info("tailscale serve: https://%s/", dns)
-        else:
-            log.info(
-                "tailscale serve: https://%s/ (MagicDNS is off for this tailnet — "
-                "this name may not resolve; enable it in the admin console, or use "
-                "the IP URL below)",
-                dns,
-            )
-        if info["tailscale_ip"]:
-            log.info("tailscale serve: http://%s:%s/", info["tailscale_ip"], port)
-    except Exception as e:
-        log.warning("tailscale serve check failed: %s", e)
-
-
 def _lifecycle_paths() -> tuple[Path, Path]:
     squid_state_dir = Path.home() / ".squid"
     logs_dir = squid_state_dir / "logs"
@@ -7012,22 +6884,6 @@ def _print_browser_pairing_link(host: str, port: int) -> None:
     print("Use /remote in the paired browser to add a Tailscale device.", flush=True)
 
 
-def _print_tailscale_access(port: int) -> None:
-    """Print whatever tailnet URLs are currently configured for `port`, if
-    any. Read-only — reports what _configure_tailscale_serve already set up
-    in the running server process; does not itself change any config.
-    """
-    info = _tailscale_serve_status(port)
-    if not info:
-        return
-    if info["https_ready"]:
-        dns = info["dns_name"] or "<machine-name>"
-        suffix = "" if info["magic_dns"] else "  (MagicDNS is off — may not resolve)"
-        print(f"  https://{dns}/{suffix}", flush=True)
-    if info["ip_ready"] and info["tailscale_ip"]:
-        print(f"  http://{info['tailscale_ip']}:{port}/", flush=True)
-
-
 def _lifecycle_status(host: str, port: int) -> int:
     pid_file, _boot_log = _lifecycle_paths()
     pid = _read_lifecycle_pid(pid_file)
@@ -7064,6 +6920,7 @@ def _lifecycle_start(host: str, port: int) -> int:
     with boot_log.open("w", encoding="utf-8") as log_file:
         proc = subprocess.Popen(
             [sys.executable, "-m", "agent.server", "--fg", "--no-pairing-link"],
+            env={**os.environ, "SQUID_SERVE_BY_PARENT": "1"},
             stdin=subprocess.DEVNULL,
             stdout=log_file,
             stderr=subprocess.STDOUT,
@@ -7078,6 +6935,7 @@ def _lifecycle_start(host: str, port: int) -> int:
         if _health_ok(host, port):
             print("")
             print(f"agentsquid is up -> http://{host}:{port}")
+            _configure_tailscale_serve(port)
             _print_tailscale_access(port)
             _print_browser_pairing_link(host, port)
             return 0
@@ -7251,7 +7109,8 @@ def main():
             "starting a new one, rather than launching a second process."
         )
 
-    _configure_tailscale_serve(port)
+    if not os.environ.pop("SQUID_SERVE_BY_PARENT", None):
+        _configure_tailscale_serve(port)
 
     log.info("Starting squid on http://%s:%s", host, port)
     # All logging (including uvicorn's own) goes to the rotating file handler

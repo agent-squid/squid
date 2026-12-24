@@ -257,7 +257,9 @@ else
   # Configure tailscale serve now (not just on first start) so the URLs are
   # visible immediately after install, same block bin/start.sh runs on every
   # start — see that file for why the rules exist and how they're checked.
-  PATH="$VENV_DIR/bin:$PATH" source "$SQUID_DIR/bin/tailscale-serve.sh"
+  if [[ -z "${SQUID_SERVE_BY_PARENT:-}" ]]; then
+    PATH="$VENV_DIR/bin:$PATH" source "$SQUID_DIR/bin/tailscale-serve.sh"
+  fi
   echo -e "  ${BOLD}Start:${RESET}  bin/start.sh"
   echo -e "  ${BOLD}Open:${RESET}   http://127.0.0.1:${PORT}"
   echo ""

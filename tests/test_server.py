@@ -1666,6 +1666,7 @@ def test_lifecycle_start_backgrounds_server(tmp_path, capsys):
     with patch("agent.server._lifecycle_paths", return_value=(pid_file, boot_log)), \
          patch("agent.server._read_lifecycle_pid", return_value=None), \
          patch("agent.server._health_ok", side_effect=lambda host, port: health_checks.pop(0)), \
+         patch("agent.server._configure_tailscale_serve") as configure, \
          patch("agent.server._print_tailscale_access"), \
          patch("agent.instance_auth.instance_credentials", return_value=SimpleNamespace(issue=lambda: "test-code")), \
          patch("agent.server.subprocess.Popen", return_value=proc) as popen, \
@@ -1678,6 +1679,8 @@ def test_lifecycle_start_backgrounds_server(tmp_path, capsys):
     output = capsys.readouterr().out
     assert "expires in 5 minutes" in output
     assert "http://127.0.0.1:8000/instance/pair#code=test-code" in output
+    configure.assert_called_once_with(8000)
+    assert kwargs["env"]["SQUID_SERVE_BY_PARENT"] == "1"
     assert kwargs["stdin"] is subprocess.DEVNULL
     assert kwargs["stderr"] is subprocess.STDOUT
     assert kwargs["start_new_session"] is True
