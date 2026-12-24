@@ -264,7 +264,17 @@ def sequence_outcome(conn, parent_id):
     if route_outcome and route_outcome[0] != 'succeeded':
         return route_outcome
     if not rows:
-        return 'succeeded', 'no_descendants'
+        # Remote children are transcript mirrors. Only the execution host
+        # owns continuation rows and verifies sync before sending each final.
+        child = parent_id
+        while row := conn.execute("""SELECT r.msg_id,m.status FROM remote_turns r
+                LEFT JOIN chat_messages m ON m.id=r.msg_id WHERE r.parent_id=?""", (child,)).fetchone():
+            if row['status'] == 'pending':
+                return 'pending', 'descendants_running'
+            if row['status'] != 'done':
+                return 'failed', 'descendant_failed'
+            child = row['msg_id']
+        return 'succeeded', 'no_descendants' if child == parent_id else 'descendants_done'
     if any(r['state'] == 'ambiguous' for r in rows):
         return 'ambiguous', 'descendant_ambiguous'
     if any(r['state'] in {'running', 'claimed'} for r in rows):
@@ -1083,7 +1093,9 @@ async def dispatch(row, dispatcher):
     kwargs = {key: prepared[key] for key in keys}
     kwargs['effort'] = prepared.get('effort')
     kwargs['codex_binding'] = binding
-    if owner['kind'] == 'peer' and row['loop_passes']:
+    if owner['kind'] == 'peer' and 'flow_runtime' in owner:
+        kwargs['peer_runtime_fingerprint'] = owner['flow_runtime']
+    elif owner['kind'] == 'peer' and row['loop_passes']:
         kwargs['peer_runtime_fingerprint'] = json.loads(row['scope_json'])['peer_loop']['runtime']
     try:
         kwargs['response_timeout'] = await asyncio.to_thread(launch_timeout, prepared['asst_msg_id'],

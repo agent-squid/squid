@@ -205,7 +205,7 @@ _TABLES = [
     )""",
     """CREATE TABLE IF NOT EXISTS peer_sequence_grants (
         msg_id INTEGER PRIMARY KEY REFERENCES chat_messages(id) ON DELETE CASCADE,
-        name TEXT, digest TEXT, provider TEXT NOT NULL
+        name TEXT, digest TEXT, provider TEXT NOT NULL, flow_pin TEXT
     )""",
     """CREATE TABLE IF NOT EXISTS peer_execution (
         msg_id INTEGER PRIMARY KEY REFERENCES chat_messages(id) ON DELETE CASCADE,
@@ -1077,7 +1077,10 @@ def cancel_flow_run(flow_run_id: str, now: str, reason: Optional[str] = None, *,
             (reason, now, now, flow_run_id),
         )
         conn.execute("""UPDATE remote_turns SET cancel=1 WHERE msg_id IN
-            (SELECT assistant_msg_id FROM flow_steps WHERE flow_run_id=? AND status='cancelled')""",
+            (WITH RECURSIVE members(id) AS (
+                SELECT assistant_msg_id FROM flow_steps WHERE flow_run_id=? AND status='cancelled'
+                UNION SELECT r.msg_id FROM remote_turns r JOIN members ON r.parent_id=members.id
+            ) SELECT id FROM members)""",
             (flow_run_id,))
         if cancel_continuations:
             from .continuations import cancel_sequence
@@ -1281,6 +1284,8 @@ def init_db() -> None:
         conn.execute("""INSERT INTO peer_agents(name,uid,legacy_lane)
             SELECT name,lower(hex(randomblob(16))),1 FROM agents
             WHERE name NOT IN (SELECT name FROM peer_agents)""")
+        if "flow_pin" not in _table_columns(conn, "peer_sequence_grants"):
+            conn.execute("ALTER TABLE peer_sequence_grants ADD COLUMN flow_pin TEXT")
         if "agent_uid" not in _table_columns(conn, "remote_turns"):
             conn.execute("ALTER TABLE remote_turns ADD COLUMN agent_uid TEXT")
         if "parent_id" not in _table_columns(conn, "remote_turns"):

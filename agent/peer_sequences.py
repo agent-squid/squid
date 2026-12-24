@@ -36,13 +36,20 @@ def owner(conn, parent):
                 return None
             roots = grant.get('roots', {}).get(agent, [])
         config = db.get_agent(agent)
-        if (not config or config['harness'] == 'squid' or agent in remote_squid.aliases()
-                or server._resolve_agent_runtime(config)[3].provider.id != row['provider']):
+        if not config or config['harness'] == 'squid' or agent in remote_squid.aliases():
+            return None
+        runtime = server._resolve_agent_runtime(config)[3]
+        if runtime.provider.id != row['provider']:
+            return None
+        if row['flow_pin'] and json.loads(row['flow_pin']) != remote_squid.loop_pin(config, runtime):
             return None
     except (PermissionError, KeyError, ValueError, OSError):
         return None
-    return dict(kind='peer', parent_id=parent['id'], topic=parent['topic'], agent=agent,
-                provider=row['provider'], roots=roots, peer=row['peer'])
+    result = dict(kind='peer', parent_id=parent['id'], topic=parent['topic'], agent=agent,
+                  provider=row['provider'], roots=roots, peer=row['peer'])
+    if row['flow_pin']:
+        result['flow_runtime'] = runtime.fingerprint
+    return result
 
 
 def select_turn(root, child):

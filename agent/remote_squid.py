@@ -285,9 +285,10 @@ async def _admit(peer, payload, grant, token, recheck, digest, sequence, name):
     with db._connection() as conn:
         if sharing:
             shared.record_turn(conn, link["id"], mid)
-        if sequence and not automation and profile.get("provider"):
-            conn.execute("INSERT INTO peer_sequence_grants VALUES(?,?,?,?)",
-                         (mid, name, peer_sequences.grant_digest(grant), profile["provider"]))
+        if sequence and automation != "watch" and profile.get("provider"):
+            pin = json.dumps(loop_pin(config, runtime)) if automation == "flow" else None
+            conn.execute("INSERT INTO peer_sequence_grants VALUES(?,?,?,?,?)",
+                         (mid, name, peer_sequences.grant_digest(grant), profile["provider"], pin))
         conn.execute("INSERT INTO peer_execution VALUES (?,?)", (mid, json.dumps(profile)))
         conn.execute("UPDATE peer_requests SET msg_id=? WHERE peer=? AND request_id=?", (mid, peer, rid))
     # Subscription binding can suspend preparation after the first grant check.
@@ -399,6 +400,9 @@ async def serve(ws):
                 return await peer_replay.serve_feed(ws, principal, request, recheck)
             mid = root = peer_replay.authorize(principal, request)["id"]
         else:
+            # Older observers reject child frames on automated turns.
+            if request["payload"].get("automation") == "flow":
+                sequence = sequence and request.get("flow_sequence") is True
             root = await _start(principal, request["payload"], grant,
                                 observe_only=child is not None or request["observe_only"], token=token, recheck=recheck,
                                 sequence=sequence, name=auth.get("peer"))
@@ -429,7 +433,12 @@ async def serve(ws):
                     result["final"]["status"] = "cancelled" if step["state"] == "cancelled" else "error"
             elif request["payload"].get("automation"):
                 from .peer_orchestration import completion
-                completion(mid, result)
+                # A child has a durable continuation outcome, including an
+                # ambiguous outcome when recovery finds no sync gate.
+                if mid == root:
+                    completion(mid, result)
+                if sequence and request["payload"]["automation"] == "flow":
+                    peer_sequences.advance(root, mid, result)
             elif sequence:
                 peer_sequences.advance(root, mid, result)
             if execution:
@@ -789,6 +798,8 @@ async def observe(mid):
                     request = dict(payload=payload, sequence=True,
                                    child=turn["remote_id"] if turn["parent_id"] else None,
                                    observe_only=bool(state[0] or turn["remote_id"]))
+                if payload.get("automation") == "flow":
+                    request["flow_sequence"] = True
                 await ws.send(json.dumps(request))
                 while True:
                     record = current_pairing()
@@ -852,7 +863,7 @@ async def observe(mid):
                             append(kind, data, result.get("times", {}).get(str(seq)))
                     if final := result.get("final"):
                         if "next" in result:
-                            if payload.get("automation") or "reverse" in payload:
+                            if payload.get("automation") == "watch" or "reverse" in payload:
                                 raise PermissionError
                             child = peer_sequences.mirror(mid, result["next"])
                             launch(child)

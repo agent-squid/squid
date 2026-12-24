@@ -105,12 +105,13 @@ async def scripted(prompt, **kw):
         yield 'loop answer'
         yield {'_stats': {'input_tokens': 17, 'output_tokens': 8}}
         return
-    if 'flow-check' in prompt:
-        assert not token
+    if 'flow-check' in prompt and 'Continuation of response #' not in prompt:
+        assert token
         if kw['agent'] == 'testreview':
             assert 'origin answer' in prompt
             yield 'review answer'
         else:
+            c.create(token, dict(request_key='flow-child', steps=[dict(mode='isolated', prompt='flow child')]))
             yield 'origin answer'
         yield {'_stats': {'input_tokens': 19, 'output_tokens': 9}}
         return
@@ -304,11 +305,12 @@ uvicorn.main()
             assert "origin answer" in response.text, response.text
             wait_for(lambda: rows(local, "SELECT status FROM flow_runs WHERE route='" + route + "'") == [('completed',)])
             assert rows(local, "SELECT content FROM chat_messages WHERE topic='handoff' AND role='assistant' "
-                               "ORDER BY id") == [('origin answer',), ('review answer',)]
+                               "ORDER BY id") == [('origin answer',), ('completed child',), ('review answer',)]
             assert rows(local, "SELECT m.topic,count(*),sum(json_extract(e.payload,'$.output_tokens')) "
                                "FROM run_events e JOIN chat_messages m ON m.id=e.msg_id WHERE e.event_type='stats' "
                                "AND m.topic IN ('passes','handoff') GROUP BY m.topic ORDER BY m.topic") == [
-                                   ('handoff', 2, 18), ('passes', 2, 16)]
+                                   ('handoff', 3, 25), ('passes', 2, 16)]
+            assert rows(remote, "SELECT count(*) FROM peer_sequence_grants WHERE flow_pin IS NOT NULL") == [(2,)]
             links = rows(local, "SELECT id,remote_topic FROM remote_conversations WHERE topic='one'")
             assert links == rows(remote, "SELECT id,topic FROM peer_conversations WHERE origin_topic='one'")
             assert len(links) == 1 and links[0][1] == "one.laptop"
@@ -1173,7 +1175,7 @@ def test_peer_sequence_replay_scope_and_expiry(tmp_path, monkeypatch):
 
     root, unrelated, child, mirror = turn(), turn(), turn(), turn()
     with db._connection() as conn:
-        conn.execute("INSERT INTO peer_sequence_grants VALUES (?,NULL,NULL,'provider')", (root,))
+        conn.execute("INSERT INTO peer_sequence_grants(msg_id,provider) VALUES (?,'provider')", (root,))
         conn.execute("""INSERT INTO continuations(id,parent_id,origin_parent_id,child_id,request_key,
             mode,topic,agent,state,created,prompt,owner_json)
             VALUES('step',?,?,?,'k','isolated','topic','a','successful',0,'follow up',?)""",
@@ -1583,3 +1585,31 @@ async def test_peer_meter_exports_only_usage_windows_and_color(monkeypatch):
     assert profile["weekly"] == {"used_percent": 35}
     assert profile["color"] == provider.color
     assert "secret" not in json.dumps(profile)
+
+
+def test_flow_sequence_grant_rejects_changed_agent_settings(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from agent import peer_sequences, remote_squid, server, stats_db as db
+
+    monkeypatch.setattr(db, "_DB_PATH", tmp_path / "db")
+    db.init_db()
+    topic = "peer_" + "a" * 64
+    mid = db.insert_assistant_message(topic, "worker", db.insert_user_message(topic, "worker", "query"))
+    config = dict(harness="codex", model="original")
+    runtime = SimpleNamespace(fingerprint="first", provider=SimpleNamespace(id="provider"))
+    grant = dict(agents=["worker"])
+    monkeypatch.setattr(remote_squid, "pairing", lambda *_: grant)
+    monkeypatch.setattr(remote_squid, "aliases", lambda: {})
+    monkeypatch.setattr(db, "get_agent", lambda _: config)
+    monkeypatch.setattr(server, "_resolve_agent_runtime", lambda _: (None, None, None, runtime))
+    with db._connection() as conn:
+        conn.execute("INSERT INTO peer_requests VALUES('peer','request','digest',?)", (mid,))
+        conn.execute("INSERT INTO peer_sequence_grants VALUES (?,'desk',?,'provider',?)",
+                     (mid, peer_sequences.grant_digest(grant), json.dumps(remote_squid.loop_pin(config, runtime))))
+        parent = dict(id=mid, agent="worker", topic=topic)
+        assert peer_sequences.owner(conn, parent)["flow_runtime"] == "first"
+        config["model"] = "replacement"
+        assert peer_sequences.owner(conn, parent) is None
+        config["model"] = "original"
+        runtime.fingerprint = "second"
+        assert peer_sequences.owner(conn, parent) is None

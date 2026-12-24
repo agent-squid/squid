@@ -68,6 +68,11 @@ async def watch(runtime, run_id, prepared):
 
 async def finish_flow(mid):
     from .flow import complete_durable_step
+    # A mirrored child can be the last turn to finish the Flow member.
+    with db._connection() as conn:
+        while parent := conn.execute('SELECT parent_id FROM remote_turns WHERE msg_id=? AND parent_id IS NOT NULL',
+                                     (mid,)).fetchone():
+            mid = parent[0]
     message = db.get_message(mid)
     if message and message['flow_run_id'] and message['source'] != 'watch' and message['status'] != 'pending':
         await complete_durable_step(mid, error=None if message['status'] == 'done' else 'Remote turn failed')

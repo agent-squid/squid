@@ -1130,7 +1130,7 @@ def _reconcile_durable_step(step: dict, *, startup: bool) -> bool:
             descendant, descendant_reason = 'failed', 'owner_authorization_changed'
     from .routes import managed
     if (descendant == 'pending' and message_status not in {'error', 'cancelled'}
-            and (not startup or (managed(flow_run_id) and message_status == 'done'))):
+            and (not startup or message.get('destination') or (managed(flow_run_id) and message_status == 'done'))):
         return False
     if descendant != 'succeeded' and message_status not in {'error', 'cancelled'}:
         return transition_flow_step(flow_run_id, step_id, step['status'], 'error', now,
