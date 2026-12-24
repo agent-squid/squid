@@ -32,24 +32,29 @@ confirm() {
   esac
 }
 
+install_uv() {
+  local installer
+  installer=$(mktemp -t squid-uv-install.XXXXXX) || return 1
+  # Download first so a failed transfer cannot execute a partial script.
+  if ! curl -LsSf https://astral.sh/uv/install.sh -o "$installer"; then
+    rm -f "$installer"
+    return 1
+  fi
+  # Keep the executable location predictable and leave shell profiles alone.
+  if ! env UV_INSTALL_DIR="$HOME/.local/bin" UV_NO_MODIFY_PATH=1 sh "$installer"; then
+    rm -f "$installer"
+    return 1
+  fi
+  rm -f "$installer"
+  [[ -x "$HOME/.local/bin/uv" ]] || return 1
+  UV="$HOME/.local/bin/uv"
+}
+
 install_python() {
-  local installer candidate
+  local candidate
   if [[ -z "$UV" ]]; then
     confirm "Install uv and Python 3.13 for Squid?" || return 1
-    installer=$(mktemp -t squid-uv-install.XXXXXX) || return 1
-    # Download first so a failed transfer cannot execute a partial script.
-    if ! curl -LsSf https://astral.sh/uv/install.sh -o "$installer"; then
-      rm -f "$installer"
-      return 1
-    fi
-    # Keep the executable location predictable and leave shell profiles alone.
-    if ! env UV_INSTALL_DIR="$HOME/.local/bin" UV_NO_MODIFY_PATH=1 sh "$installer"; then
-      rm -f "$installer"
-      return 1
-    fi
-    rm -f "$installer"
-    [[ -x "$HOME/.local/bin/uv" ]] || return 1
-    UV="$HOME/.local/bin/uv"
+    install_uv || return 1
   else
     confirm "Install Python 3.13 with uv and continue?" || return 1
   fi
@@ -209,12 +214,26 @@ else
     warn "existing virtualenv has missing or incompatible Python — recreating it with $PYTHON"
     rm -rf "$VENV_DIR"
   fi
-  [[ -x "$VENV_DIR/bin/python" ]] || run_quiet "create Python virtualenv" "$PYTHON" -m venv "$VENV_DIR"
-  if ! "$VENV_DIR/bin/python" -m pip --version >/dev/null 2>&1; then
-    run_quiet "bootstrap pip" "$VENV_DIR/bin/python" -m ensurepip --upgrade
+  if [[ -z "$UV" ]] && ! "$PYTHON" -c 'import ensurepip' 2>/dev/null &&
+     ! "$VENV_DIR/bin/python" -m pip --version >/dev/null 2>&1; then
+    confirm "Python lacks ensurepip. Install uv for your user account?" && install_uv || {
+      fail "Install uv or your distribution's Python venv package, then rerun bin/install.sh."
+      exit 1
+    }
   fi
-  run_quiet "upgrade pip" "$VENV_DIR/bin/python" -m pip install --quiet --upgrade pip
-  run_quiet "install squid package" "$VENV_DIR/bin/python" -m pip install --quiet "$SQUID_DIR"
+  if [[ -n "$UV" ]]; then
+    # Target this checkout even if called from bin/ or another active project.
+    UV_PROJECT_ENVIRONMENT="$VENV_DIR" run_quiet "sync Squid dependencies" \
+      "$UV" sync --project "$SQUID_DIR" --locked --no-dev --inexact \
+      --no-python-downloads --python "$PYTHON"
+  else
+    [[ -x "$VENV_DIR/bin/python" ]] || run_quiet "create Python virtualenv" "$PYTHON" -m venv "$VENV_DIR"
+    if ! "$VENV_DIR/bin/python" -m pip --version >/dev/null 2>&1; then
+      run_quiet "bootstrap pip" "$VENV_DIR/bin/python" -m ensurepip --upgrade
+    fi
+    run_quiet "upgrade pip" "$VENV_DIR/bin/python" -m pip install --quiet --upgrade pip
+    run_quiet "install squid package" "$VENV_DIR/bin/python" -m pip install --quiet "$SQUID_DIR"
+  fi
   mkdir -p "$SQUID_HOME/logs" "$SQUID_HOME/context"
   if [[ ! -f "$SQUID_HOME/squid.yaml" && -f "$SQUID_DIR/config/squid.yaml.example" ]]; then
     sed 's|/tmp/squid|/tmp/'"$(whoami)"'/squid|g' "$SQUID_DIR/config/squid.yaml.example" > "$SQUID_HOME/squid.yaml"

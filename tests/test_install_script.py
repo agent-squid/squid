@@ -136,12 +136,31 @@ printf 'uv=%s,python=%s' "$UV" "$PYTHON"
             # Stub only virtualenv creation; exercise the actual validation and
             # cleanup block with a genuinely broken interpreter symlink.
             start = SOURCE.index('  VENV_DIR="$SQUID_DIR/.venv"')
-            end = SOURCE.index('  if ! "$VENV_DIR/bin/python" -m pip', start)
+            end = SOURCE.index('  mkdir -p "$SQUID_HOME/logs"', start)
             code, out, err = self.run_shell('''
-SQUID_DIR="$TEST_ROOT"; PYTHON=/replacement/python
+SQUID_DIR="$TEST_ROOT"; PYTHON=/replacement/python; UV=/test/uv
 warn() { :; }
-run_quiet() { [[ "$2" == /replacement/python ]] || exit 9; echo recreated; }
+run_quiet() { [[ "$2" == /test/uv && "${!#}" == /replacement/python ]] || exit 9; echo recreated; }
 ''' + SOURCE[start:end], env={**os.environ, 'TEST_ROOT': directory})
             self.assertEqual(code, 0, err)
             self.assertEqual(out.strip(), 'recreated')
             self.assertFalse((venv / 'stale-marker').exists())
+
+    def test_uv_repairs_partial_venv_without_pip(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            python = root / '.venv/bin/python'
+            python.parent.mkdir(parents=True)
+            python.write_text('#!/bin/bash\n[[ "$1" == --version ]] || exit 1\necho "Python 3.13.9"\n')
+            python.chmod(0o755)
+            start = SOURCE.index('  VENV_DIR="$SQUID_DIR/.venv"')
+            end = SOURCE.index('  mkdir -p "$SQUID_HOME/logs"', start)
+            code, out, err = self.run_shell('''
+SQUID_DIR="$TEST_ROOT"; PYTHON="$SQUID_DIR/.venv/bin/python"; UV=/test/uv
+run_quiet() { shift; printf '%s\\n' "$UV_PROJECT_ENVIRONMENT" "$@"; }
+''' + SOURCE[start:end], env={**os.environ, 'TEST_ROOT': directory,
+                              'UV_PROJECT_ENVIRONMENT': '/other/project'})
+            self.assertEqual(code, 0, err)
+            self.assertEqual(out.splitlines(), [str(root / '.venv'), '/test/uv', 'sync',
+                             '--project', directory, '--locked', '--no-dev', '--inexact',
+                             '--no-python-downloads', '--python', str(python)])
