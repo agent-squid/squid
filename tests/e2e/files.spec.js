@@ -1857,3 +1857,106 @@ for (const transport of ['sse', 'websocket']) {
     expect(uploads).toBe(5);
   });
 }
+
+test('file editor keeps diff highlights on the original text through edits and save', async ({ page }) => {
+  await mockApp(page);
+  let text = 'first\nchanged\nremove\nlast';
+  await page.route('**/localfile**', route => {
+    if (route.request().method() === 'POST') {
+      text = route.request().postDataJSON().content;
+      return route.fulfill({ json: { ok: true } });
+    }
+    return route.fulfill({ contentType: 'text/plain', body: text });
+  });
+  await page.goto('/');
+  await page.evaluate(() => openFileViewer('/tmp/example.txt', 2, 3, null, new Set([2, 3])));
+  const rows = page.locator('.fv-line.fv-changed');
+  await expect(rows).toHaveCount(2);
+  const background = await rows.first().locator('.fv-code').evaluate(el => getComputedStyle(el).backgroundColor);
+  await page.getByRole('button', { name: 'Edit file', exact: true }).click();
+  const marks = page.locator('.cm-line.fv-changed');
+  await expect(marks).toHaveText(['changed', 'remove'], { timeout: 16000 });
+  await expect(marks.first()).toHaveCSS('background-color', background);
+  await page.locator('#file-modal-body').evaluate(body => {
+    const view = body._cmView;
+    const doc = view.state.doc;
+    view.dispatch({ changes: [
+      { from: doc.line(2).from, insert: 'new\n' },
+      { from: doc.line(3).from, to: doc.line(4).from },
+    ] });
+  });
+  await expect(marks).toHaveText(['changed']);
+  await page.keyboard.press('ControlOrMeta+z');
+  await expect(marks).toHaveText(['changed', 'remove']);
+  await page.keyboard.press('ControlOrMeta+Shift+z');
+  await expect(marks).toHaveText(['changed']);
+  await page.locator('#file-modal-box [aria-label="Save"]').click();
+  await expect(rows).toHaveText(['3changed']);
+  await expect(rows).toHaveAttribute('id', 'fv-target');
+  await page.getByRole('button', { name: 'Edit file', exact: true }).click();
+  await expect(marks).toHaveText(['changed']);
+});
+
+
+test('deleting the final changed line leaves its predecessor unmarked', async ({ page }) => {
+  await mockApp(page);
+  await page.route('**/localfile**', route => route.fulfill({
+    contentType: 'text/plain', body: 'unchanged\nlast',
+  }));
+  await page.goto('/');
+  await page.evaluate(() => openFileViewer('/tmp/last.txt', 2, 2, null, new Set([2])));
+  await page.getByRole('button', { name: 'Edit file', exact: true }).click();
+  const marks = page.locator('.cm-line.fv-changed');
+  await expect(marks).toHaveText(['last'], { timeout: 16000 });
+  await page.locator('#file-modal-body').evaluate(body => {
+    const view = body._cmView;
+    view.dispatch({ changes: { from: view.state.doc.line(1).to, to: view.state.doc.length } });
+  });
+  await expect(marks).toHaveCount(0);
+  await page.keyboard.press('ControlOrMeta+z');
+  await expect(marks).toHaveText(['last']);
+  await page.keyboard.type('prefix ');
+  await expect(marks).toHaveText(['prefix last']);
+});
+
+test('replacing complete highlighted lines preserves markers through undo and redo', async ({ page }) => {
+  await mockApp(page);
+  await page.route('**/localfile**', route => route.fulfill({
+    contentType: 'text/plain', body: 'before\nold\nsecond\nafter',
+  }));
+  await page.goto('/');
+  await page.evaluate(() => openFileViewer('/tmp/replace.txt', 2, 3, null, new Set([2, 3])));
+  await page.getByRole('button', { name: 'Edit file', exact: true }).click();
+  const marks = page.locator('.cm-line.fv-changed');
+  await expect(marks).toHaveText(['old', 'second'], { timeout: 16000 });
+  await page.locator('#file-modal-body').evaluate(body => {
+    const view = body._cmView;
+    const from = view.state.doc.line(2).from;
+    view.dispatch({ changes: { from, to: view.state.doc.line(4).from, insert: 'new\nnext\n' } });
+  });
+  await expect(marks).toHaveText(['new', 'next']);
+  await page.keyboard.press('ControlOrMeta+z');
+  await expect(marks).toHaveText(['old', 'second']);
+  await page.keyboard.press('ControlOrMeta+Shift+z');
+  await expect(marks).toHaveText(['new', 'next']);
+  await page.locator('#file-modal-body').evaluate(body => {
+    const view = body._cmView;
+    const from = view.state.doc.line(2).from;
+    view.dispatch({ changes: { from, to: view.state.doc.line(4).from, insert: 'one\n' } });
+  });
+  await expect(marks).toHaveText(['one']);
+  await page.keyboard.press('ControlOrMeta+z');
+  await expect(marks).toHaveText(['new', 'next']);
+  // Two adjacent typing transactions are undone as a single history event.
+  await page.locator('#file-modal-body').evaluate(body => {
+    const view = body._cmView;
+    const from = view.state.doc.line(2).from;
+    for (const pos of [from, from + 1]) {
+      view.dispatch({ changes: { from: pos, insert: '\n' }, userEvent: 'input.type' });
+    }
+  });
+  await expect(marks).toHaveText(['new', 'next']);
+  await page.keyboard.press('ControlOrMeta+z');
+  await expect(page.locator('.cm-line')).toHaveCount(4);
+  await expect(marks).toHaveText(['new', 'next']);
+});

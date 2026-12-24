@@ -1,4 +1,6 @@
 :root {
+  --changed-line-bg: rgba(80, 180, 120, 0.08);
+  --changed-line-marker: #5ab87a;
   --shadow-topbar: 0 8px 18px rgba(15, 15, 19, 0.84);
   --shadow-topbar-scrolled: var(--shadow-topbar);
   --pin-pending-bg: color-mix(in srgb, var(--accent) 44%, #333);
@@ -108,6 +110,7 @@
   --z-popover-modal: 130;
 }
 :root[data-theme="light"] {
+  --changed-line-marker: var(--ok);
   --scroll-shadow-color: rgba(40, 35, 25, 0.12);
   --scroll-shadow-width: 10px;
   --pin-count-bg: var(--border);
@@ -3723,8 +3726,11 @@ button.fv-favorite-star:hover:not(:disabled) { color: var(--accent); }
 }
 .fv-line:hover > * { background: rgba(255, 255, 255, 0.025); }
 .fv-target > * { background: rgba(240, 112, 64, 0.12) !important; }
-.fv-changed > * { background: rgba(80, 180, 120, 0.08); }
-.fv-changed .fv-num { color: #5ab87a; box-shadow: inset 2px 0 0 #5ab87a; }
+.fv-line.fv-changed > *,
+#file-modal-box .cm-line.fv-changed { background: var(--changed-line-bg); }
+.fv-changed .fv-num { color: var(--changed-line-marker); }
+.fv-changed .fv-num,
+#file-modal-box .cm-line.fv-changed { box-shadow: inset 2px 0 0 var(--changed-line-marker); }
 .fv-num {
   display: table-cell;
   text-align: right;
@@ -3976,7 +3982,7 @@ button.fv-favorite-star:hover:not(:disabled) { color: var(--accent); }
 #view-settings .cm-line {
   line-height: 1.65;
 }
-#file-modal-box.fv-editing .cm-activeLine,
+#file-modal-box.fv-editing .cm-activeLine:not(.fv-changed),
 #view-settings .cm-activeLine {
   background: rgba(240, 112, 64, 0.12) !important;
 }

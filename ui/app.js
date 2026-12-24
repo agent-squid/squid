@@ -23272,14 +23272,14 @@ function openFileViewer(initialPath, initialLine, initialEndLine, inlineContaine
 
   const navigation = viewerOpts?.navigation || {
     entries: [{
-      path: initialPath, line: initialLine, endLine: initialEndLine,
+      path: initialPath, line: initialLine, endLine: initialEndLine, changedLines: initialChangedLines,
       preview: documentPreview(initialPath, initialLine), fragment: viewerOpts?.fragment,
     }],
     index: 0,
   };
   const navHistory = navigation.entries;
   let { path, line = null, endLine = null, preview, fragment = '' } = navHistory[navigation.index];
-  let changedLines = initialChangedLines;
+  let changedLines = navHistory[navigation.index].changedLines;
   let pathKind = path ? null : 'favorites';
   let pathIsText = false;
   let pathIsImage = false;
@@ -23733,7 +23733,7 @@ function openFileViewer(initialPath, initialLine, initialEndLine, inlineContaine
 
   // ── Events ───────────────────────────────────────────────────────────────────
   function applyHistoryEntry(entry) {
-    ({ path, line, endLine, fragment = '' } = entry);
+    ({ path, line, endLine, changedLines, fragment = '' } = entry);
     webPreview = entry.preview === 'web';
     markdownPreview = entry.preview === 'markdown';
     pathKind = path ? null : 'favorites';
@@ -24250,6 +24250,73 @@ function openFileViewer(initialPath, initialLine, initialEndLine, inlineContaine
     editToolbar.hidden = false;
   }
 
+  let changeHighlights;
+  function fileChangeHighlights(lines) {
+    const { StateField, StateEffect, invertedEffects, Decoration, EditorView } = window._cm;
+    const restore = StateEffect.define();
+    const mark = Decoration.line({ class: 'fv-changed' });
+    return StateField.define({
+      create({ doc }) {
+        const ranges = [];
+        for (const n of lines) {
+          if (n > 0 && n <= doc.lines) ranges.push(mark.range(doc.line(n).from));
+        }
+        return Decoration.set(ranges, true);
+      },
+      update(marks, transaction) {
+        if (!transaction.docChanged) return marks;
+        // Grouped undo replays inverse effects newest first. The last snapshot
+        // describes the document before the entire group, including deleted lines.
+        for (let i = transaction.effects.length - 1; i >= 0; i--) {
+          const effect = transaction.effects[i];
+          if (effect.is(restore)) return effect.value;
+        }
+        const oldDoc = transaction.startState.doc;
+        if (!transaction.newDoc.length) return Decoration.none;
+        // Ordinary typing only shifts positions. Rebuild markers for line breaks.
+        let multiline = false;
+        const replacements = new Map();
+        transaction.changes.iterChanges((from, to, newFrom, newTo, inserted) => {
+          const first = oldDoc.lineAt(from);
+          if (inserted.lines === 1 && to <= first.to) return;
+          multiline = true;
+          if (from === to || newFrom === newTo) return;
+          // Preserve relative line numbers within a pasted block. A trailing
+          // newline ends the replacement before the next untouched line.
+          const start = transaction.newDoc.lineAt(newFrom).number;
+          const last = transaction.newDoc.lineAt(newTo - 1).number;
+          marks.between(from, to, pos => {
+            if (pos >= to) return;
+            const target = start + oldDoc.lineAt(pos).number - first.number;
+            replacements.set(pos, target <= last ? transaction.newDoc.line(target).from : null);
+          });
+        });
+        if (!multiline) return marks.map(transaction.changes);
+        const starts = new Set();
+        marks.between(0, oldDoc.length, from => {
+          if (replacements.has(from)) {
+            const target = replacements.get(from);
+            if (target != null) starts.add(target);
+            return;
+          }
+          // A newline inserted at column zero belongs before the highlighted text.
+          const pos = transaction.changes.mapPos(from, 1);
+          const end = oldDoc.lineAt(from).to;
+          // Deleting a complete line must not mark its unchanged successor.
+          if (end < oldDoc.length && transaction.changes.mapPos(end + 1, -1) <= pos) return;
+          if (end === oldDoc.length && from > 0 &&
+              transaction.changes.mapPos(from - 1, 1) === transaction.newDoc.length) return;
+          starts.add(transaction.newDoc.lineAt(pos).from);
+        });
+        return Decoration.set(Array.from(starts, from => mark.range(from)));
+      },
+      provide: field => [
+        EditorView.decorations.from(field),
+        invertedEffects.of(tr => tr.docChanged ? [restore.of(tr.startState.field(field))] : []),
+      ],
+    });
+  }
+
   async function enterEditMode(text, signal) {
     if (!window._cm) {
       editBtn.textContent = '…';
@@ -24276,6 +24343,8 @@ function openFileViewer(initialPath, initialLine, initialEndLine, inlineContaine
     const extensions = [basicSetup, oneDark, EditorView.updateListener.of(update => {
       if (update.docChanged) updateEditDirtyState();
     })];
+    changeHighlights = changedLines?.size ? fileChangeHighlights(changedLines) : null;
+    if (changeHighlights) extensions.push(changeHighlights);
     if (atomOneDarkHighlight) extensions.push(atomOneDarkHighlight);
     if (lang) extensions.push(lang);
 
@@ -24359,7 +24428,8 @@ function openFileViewer(initialPath, initialLine, initialEndLine, inlineContaine
   saveBtn.addEventListener('click', async () => {
     const view = body._cmView;
     if (!view || fileSavePending) return;
-    const content = view.state.doc.toString();
+    const savedState = view.state;
+    const content = savedState.doc.toString();
     fileSavePending = true;
     saveBtn.disabled = true;
     editStatus.textContent = 'Saving…';
@@ -24373,6 +24443,15 @@ function openFileViewer(initialPath, initialLine, initialEndLine, inlineContaine
       if (!res.ok) throw new Error(data.error || 'Save failed');
       if (!box.isConnected || body._cmView !== view) return;
       _editOriginal = content;
+      if (changeHighlights) {
+        const mapped = new Set();
+        savedState.field(changeHighlights).between(0, savedState.doc.length, from => {
+          mapped.add(savedState.doc.lineAt(from).number);
+        });
+        changedLines = mapped;
+        line = mapped.values().next().value ?? null;
+        Object.assign(navHistory[navigation.index], { changedLines, line });
+      }
       if (fileDraft.isDirty()) {
         editStatus.textContent = 'Unsaved changes';
         return;

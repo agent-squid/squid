@@ -52,7 +52,7 @@
   <link rel="stylesheet" href="/vendor/atom-one-dark.min.css" />
   <link rel="stylesheet" href="/vendor/xterm.css" />
   <link rel="stylesheet" href="/vendor/katex.min.css" />
-  <link rel="stylesheet" href="style.css?v=20261224-607" />
+  <link rel="stylesheet" href="style.css?v=20261224-610" />
   <script src="/vendor/highlight.min.js"></script>
   <script src="/vendor/katex.min.js"></script>
   <script src="/vendor/marked.min.js"></script>
@@ -72,9 +72,10 @@
       // use one module instance and instanceof checks work across packages.
       const [
         { EditorView, basicSetup },
-        { EditorState },
+        { EditorState, StateField, StateEffect },
+        { invertedEffects },
         { openSearchPanel, search, SearchQuery, setSearchQuery, findNext, findPrevious },
-        { showPanel },
+        { showPanel, Decoration },
         { javascript }, { python }, { json }, { html: htmlLang }, { css },
         { markdown }, { xml }, { sql }, { cpp },
         { HighlightStyle, StreamLanguage, syntaxHighlighting },
@@ -84,6 +85,7 @@
       ] = await Promise.all([
         import(B + 'codemirror'),
         import(B + '@codemirror/state@6'),
+        import(B + '@codemirror/commands@6'),
         import(B + '@codemirror/search@6'),
         import(B + '@codemirror/view@6'),
         import(B + '@codemirror/lang-javascript@6'),
@@ -140,7 +142,7 @@
         { tag: tags.emphasis, fontStyle: 'italic' },
         { tag: tags.strong, fontWeight: '700' },
       ]));
-      window._cm = { EditorView, EditorState, basicSetup, openSearchPanel, search, SearchQuery, setSearchQuery, findNext, findPrevious, showPanel, oneDark: oneDarkTheme, atomOneDarkHighlight, LANGS };
+      window._cm = { EditorView, EditorState, StateField, StateEffect, invertedEffects, Decoration, basicSetup, openSearchPanel, search, SearchQuery, setSearchQuery, findNext, findPrevious, showPanel, oneDark: oneDarkTheme, atomOneDarkHighlight, LANGS };
       return true;
     })().catch(err => { console.error('CodeMirror load failed:', err); return false; });
   </script>
@@ -1105,6 +1107,6 @@
   <div id="app-tooltip"></div>
   <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.4/dist/chart.umd.min.js"></script>
   <script src="flow-lang.js?v=20261212-387"></script>
-  <script src="app.js?v=20261224-607"></script>
+  <script src="app.js?v=20261224-610"></script>
 </body>
 </html>
