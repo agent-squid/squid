@@ -355,10 +355,9 @@ const UPDATE_CHECK_URL = 'https://pypi.org/pypi/agentsquid/json';
 const UPDATE_CACHE_KEY = 'squid_update_check_cache';
 const UPDATE_CACHE_TTL_MS = 24 * 60 * 60 * 1000;
 const UPDATE_RECHECK_INTERVAL_MS = 60 * 60 * 1000;
-const UPDATE_DISMISS_KEY = 'squid_update_dismissed_version';
 let _updateInfo = null; // { current, latest } once a newer version is confirmed available
-let _updatesInstallOnRestart = 'ask';
-let _canInstallOnRestart = false;
+let _canManagePackage = false;
+let _installBusy = false;
 let _updateManager = null;
 let _versionPinned = false;
 let _squidVersion = null;
@@ -416,32 +415,14 @@ function setUpdateAvailable(info) {
   const hasUpdate = !!info;
   document.getElementById('hamburger-btn')?.classList.toggle('has-update', hasUpdate);
   document.querySelector('.hmenu-item[data-view="settings"]')?.classList.toggle('has-update', hasUpdate);
-  document.getElementById('hmenu-restart')?.classList.toggle('has-update', hasUpdate && _canInstallOnRestart);
-  renderSettingsUpdateNotice();
+  renderUpdateButton();
 }
 
-function renderSettingsUpdateNotice() {
-  const el = document.getElementById('settings-update-notice');
-  if (!el) return;
-  if (!_updateInfo) { el.hidden = true; return; }
-  el.hidden = false;
-  const cmd = document.getElementById('settings-update-cmd');
-  cmd.hidden = document.getElementById('settings-update-copy').hidden = !_updateManager;
-  cmd.textContent = _updateManager === 'uv' ? 'uv tool upgrade agentsquid'
-    : _updateManager === 'pipx' ? 'pipx upgrade agentsquid' : '';
-  let guidance = _updateManager
-    ? 'Run this command on the server, then restart AgentSquid.'
-    : 'Update using your original installation method, then restart AgentSquid.';
-  if (_versionPinned) {
-    cmd.textContent = 'uv tool install --reinstall-package agentsquid --prerelease disallow agentsquid@latest';
-    guidance = 'This version is pinned. To remove the pin and install the latest stable release, run this command on the server, then restart AgentSquid.';
-  } else if (_canInstallOnRestart && _updatesInstallOnRestart !== 'never') {
-    guidance = _updatesInstallOnRestart === 'always'
-      ? 'Restart Server will update AgentSquid automatically.'
-      : 'Choose Restart Server, then Upgrade and Restart to install the update.';
-  }
-  document.getElementById('settings-update-text').textContent =
-    `AgentSquid v${_updateInfo.current} → v${_updateInfo.latest} available. ${guidance}`;
+function renderUpdateButton() {
+  const button = document.getElementById('settings-upgrade');
+  button.hidden = !_updateInfo || !_updateManager || _squidVersion === '0+local';
+  document.getElementById('settings-upgrade-target').textContent =
+    button.hidden ? '' : ` to v${_updateInfo.latest}`;
 }
 
 function renderSettingsVersion(version) {
@@ -456,11 +437,8 @@ function updateSettingsFromHealth(health) {
   const updates = health?.updates || {};
   _updateManager = ['uv', 'pipx'].includes(updates.manager) ? updates.manager : null;
   _versionPinned = _updateManager === 'uv' && updates.version_pinned === true;
-  const mode = updates.install_on_restart;
-  _updatesInstallOnRestart = ['ask', 'always', 'never'].includes(mode) ? mode : 'ask';
-  _canInstallOnRestart = !_versionPinned && updates.can_install_on_restart === true;
-  document.getElementById('hmenu-restart')?.classList.toggle('has-update', !!_updateInfo && _canInstallOnRestart);
-  renderSettingsUpdateNotice();
+  _canManagePackage = !!_updateManager && updates.can_manage === true;
+  renderUpdateButton();
 }
 
 async function refreshSettingsHealth() {
@@ -483,10 +461,6 @@ async function checkForSquidUpdate(currentVersion, { force = false } = {}) {
   if (!_isNewerVersion(latest, currentVersion)) {
     setUpdateAvailable(null);
     return { checked: true, latest, hasUpdate: false };
-  }
-  if (!force && localStorage.getItem(UPDATE_DISMISS_KEY) === latest) {
-    setUpdateAvailable(null);
-    return { checked: true, latest, hasUpdate: false, dismissed: true };
   }
   setUpdateAvailable({ current: currentVersion, latest });
   return { checked: true, latest, hasUpdate: true };
@@ -1025,19 +999,8 @@ function initSettings() {
     hamburgerBtn.classList.remove('active');
     restartServer();
   });
-  document.getElementById('settings-update-copy')?.addEventListener('click', e => {
-    const btn = e.currentTarget;
-    const cmd = document.getElementById('settings-update-cmd').textContent;
-    navigator.clipboard.writeText(cmd).then(() => {
-      btn.textContent = 'copied';
-      setTimeout(() => { btn.textContent = 'copy'; }, 1500);
-    });
-  });
+  document.getElementById('settings-upgrade')?.addEventListener('click', upgradePackage);
   document.getElementById('settings-update-check')?.addEventListener('click', forceCheckForSquidUpdate);
-  document.getElementById('settings-update-dismiss')?.addEventListener('click', () => {
-    if (_updateInfo) localStorage.setItem(UPDATE_DISMISS_KEY, _updateInfo.latest);
-    setUpdateAvailable(null);
-  });
   document.addEventListener('click', e => {
     if (!hamburgerMenu.contains(e.target) && !hamburgerBtn.contains(e.target)) {
       hamburgerMenu.classList.remove('open');
@@ -4821,35 +4784,97 @@ async function runningPromptsForRestart() {
   }
 }
 
+async function upgradePackage() {
+  if (_installBusy || !_updateManager || !_updateInfo) return;
+  if (!_canManagePackage) {
+    const command = _versionPinned
+      ? 'uv tool install --reinstall-package agentsquid --prerelease disallow agentsquid@latest'
+      : _updateManager === 'uv' ? 'uv tool upgrade agentsquid' : 'pipx upgrade agentsquid';
+    const copy = await confirmRestartWithRunningPrompts([], {
+      header: 'Manual update',
+      title: `Update v${_squidVersion} to v${_updateInfo.latest}`,
+      copy: (_versionPinned ? 'This command removes your version pin and installs the latest stable release. ' : '')
+        + `Run this command on the server, then restart AgentSquid. ${command}`,
+      confirmLabel: 'Copy command', confirmStyle: 'primary', cancelLabel: 'Close',
+    });
+    if (copy) {
+      try {
+        await navigator.clipboard.writeText(command);
+        showToast('Command copied');
+      } catch { showToast('Could not copy the command'); }
+    }
+    return;
+  }
+  if (configDraft.isDirty()) return showToast('Save or discard YAML edits first.');
+  const current = _squidVersion;
+  const target = _updateInfo.latest;
+  const removePin = _versionPinned;
+  const status = document.getElementById('settings-install-status');
+  const report = message => { status.hidden = false; status.textContent = message; };
+  const label = 'Update & Restart';
+  _installBusy = true;
+  try {
+    const rows = await runningPromptsForRestart();
+    const confirmed = await confirmRestartWithRunningPrompts(rows, {
+      header: label,
+      title: `Update v${current} to v${target}?`,
+      copy: (removePin ? 'This removes your version pin and switches to stable releases. ' : '')
+        + 'The server will restart and stop any active prompts.',
+      confirmLabel: removePin ? 'Remove Pin & Upgrade' : label,
+    });
+    if (!confirmed) return;
+    report('Checking server…');
+    const health = async () => {
+      const response = await fetch('/health', { cache: 'no-store', signal: AbortSignal.timeout(10000) });
+      if (!response.ok) throw new Error('Server unavailable');
+      return response.json();
+    };
+    const before = await health();
+    if (!before.boot_time || before.version !== current) return report('Server changed. Reload Settings and retry.');
+    const response = await fetch('/cmd', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ command: 'upgrade', remove_pin: removePin }),
+    });
+    const data = await response.json();
+    if (!data.ok || !data.job) return report(data.error || 'Could not start the installer.');
+    report('Updating AgentSquid…');
+    const deadline = Date.now() + 300000;
+    while (Date.now() < deadline) {
+      await new Promise(resolve => setTimeout(resolve, 1500));
+      const next = await health().catch(() => null);
+      if (!next) { report('Waiting for the server to reconnect…'); continue; }
+      const job = next.updates?.job;
+      if (job?.id !== data.job) continue;
+      if (job.phase.endsWith(' failed')) {
+        report(`AgentSquid ${job.phase}. Check ~/.squid/logs/update.log and boot.log. Run agentsquid status on the server.`);
+        return;
+      }
+      if (job.phase !== 'installing') report('Restarting AgentSquid…');
+      if (job.phase !== 'done' || !next.boot_time || next.boot_time === before.boot_time) continue;
+      updateSettingsFromHealth(next);
+      if (next.version !== target && !_isNewerVersion(next.version, target)) {
+        return report(`Expected v${target}, but the server reports v${next.version}. Check ~/.squid/logs/update.log.`);
+      }
+      report(`AgentSquid v${next.version} is running.`);
+      await doRefresh();
+      return;
+    }
+    report('Startup unconfirmed. Run agentsquid status on the server, then agentsquid start if stopped. Check ~/.squid/logs/update.log and boot.log.');
+  } catch {
+    report('Could not verify the installation. Run agentsquid status and check ~/.squid/logs/update.log.');
+  } finally {
+    _installBusy = false;
+  }
+}
+
 // Shared by /restart and the "Restart Server" menu item: confirms if prompts
 // are actively running (they'd be killed), asks the backend to restart, then
 // polls /health and hard-refreshes this tab once it's back.
 async function restartServer() {
+  if (_installBusy) return showToast('An installation is in progress.');
   const runningPrompts = await runningPromptsForRestart();
-  const canUpgrade = _canInstallOnRestart && _updateInfo;
-  let upgrade = canUpgrade && _updatesInstallOnRestart === 'always';
-  let ok = true;
-  if (runningPrompts.length) {
-    ok = await confirmRestartWithRunningPrompts(runningPrompts);
-  }
-  if (ok && canUpgrade && _updatesInstallOnRestart === 'ask') {
-    const choice = await confirmRestartWithRunningPrompts([], {
-      header: 'Update AgentSquid',
-      title: `AgentSquid v${_updateInfo.latest} is available`,
-      copy: `Upgrade from v${_updateInfo.current} before restarting?`,
-      confirmLabel: 'Upgrade and Restart',
-      confirmResult: 'upgrade',
-      secondaryLabel: 'Restart Without Upgrading',
-      secondaryResult: 'restart',
-    });
-    ok = !!choice;
-    upgrade = choice === 'upgrade';
-  }
-  if (!ok) {
-    showCmdFeedback('restart cancelled');
-    return;
-  }
-  const feedbackEl = showCmdFeedback(upgrade ? 'upgrading…' : 'restart…');
+  if (runningPrompts.length && !await confirmRestartWithRunningPrompts(runningPrompts)) return;
+  const feedbackEl = showCmdFeedback('restart…');
   try {
     const beforeBootTime = await fetch('/health')
       .then(r => r.ok ? r.json() : null)
@@ -4858,10 +4883,10 @@ async function restartServer() {
     const res = await fetch('/cmd', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ command: 'restart', topic: 'default', upgrade }),
+      body: JSON.stringify({ command: 'restart', topic: 'default' }),
     });
     const data = await res.json();
-    if (!data.ok) { feedbackEl.textContent = upgrade ? `upgrade failed — ${data.error || 'restart cancelled'}` : 'restart failed'; return; }
+    if (!data.ok) { feedbackEl.textContent = data.error || 'restart failed'; return; }
     feedbackEl.textContent = 'restarting…';
     // Re-exec keeps the same PID, and the old process may answer briefly
     // after accepting the command. Wait for the new BOOT_TIME rather than

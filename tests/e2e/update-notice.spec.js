@@ -2,12 +2,12 @@ const { test, expect } = require('@playwright/test');
 
 const PYPI_PROJECT_URL = 'https://pypi.org/pypi/agentsquid/json';
 
-async function mockApp(page, { version = '0.1.0', installOnRestart = 'ask', canInstallOnRestart = true, manager = 'pipx', pinned = false } = {}) {
+async function mockApp(page, { version = '0.1.0', canManage = true, manager = 'pipx', pinned = false } = {}) {
   await page.route('**/health', r => r.fulfill({
     json: {
-      status: 'ok',
+      status: 'ok', boot_time: 1,
       version,
-      updates: { manager, version_pinned: pinned, install_on_restart: installOnRestart, can_install_on_restart: canInstallOnRestart },
+      updates: { manager, version_pinned: pinned, can_manage: canManage },
       harnesses: [],
       providers: {},
     },
@@ -35,43 +35,36 @@ async function openSettings(page) {
 }
 
 test('unknown installations get no package manager command', async ({ page }) => {
-  await mockApp(page, { manager: null, canInstallOnRestart: false });
+  await mockApp(page, { manager: null, canManage: false });
   await mockLatestVersion(page, '0.2.0');
   await page.goto('/');
   await expect(page.locator('#hamburger-btn')).toHaveClass(/has-update/);
   await openSettings(page);
-  await expect(page.locator('#settings-update-text')).toContainText('original installation method');
-  await expect(page.locator('#settings-update-cmd')).toBeHidden();
-  await expect(page.locator('#settings-update-copy')).toBeHidden();
+  await expect(page.locator('#settings-upgrade')).toBeHidden();
+  await expect(page.locator('#settings-update-notice')).toHaveCount(0);
 });
 
-test('exact uv pins require an explicit switch to latest', async ({ page }) => {
-  await mockApp(page, { manager: 'uv', pinned: true, installOnRestart: 'always' });
-  await mockLatestVersion(page, '0.2.0');
-  await page.goto('/');
-  await expect(page.locator('#hamburger-btn')).toHaveClass(/has-update/);
-  await openSettings(page);
-  await expect(page.locator('#settings-update-text')).toContainText('remove the pin');
-  await expect(page.locator('#settings-update-cmd')).toHaveText('uv tool install --reinstall-package agentsquid --prerelease disallow agentsquid@latest');
-  await page.setViewportSize({ width: 375, height: 812 });
-  await expect(page.locator('#settings-update-copy')).toBeInViewport();
-  for (const id of ['settings-update-notice', 'settings-update-cmd']) {
-    await expect.poll(() => page.locator('#' + id).evaluate(el => el.scrollWidth <= el.clientWidth)).toBe(true);
-  }
-  await expect(page.locator('#hmenu-restart')).not.toHaveClass(/has-update/);
-});
+for (const [manager, pinned, command] of [
+  ['uv', true, 'uv tool install --reinstall-package agentsquid --prerelease disallow agentsquid@latest'],
+  ['uv', false, 'uv tool upgrade agentsquid'],
+  ['pipx', false, 'pipx upgrade agentsquid'],
+]) {
+  test(`${manager} manual instructions appear only after clicking Update (pinned=${pinned})`, async ({ page }) => {
+    await page.setViewportSize({ width: 375, height: 812 });
+    await mockApp(page, { manager, pinned, canManage: false });
+    await mockLatestVersion(page, '0.2.0');
+    await page.goto('/');
+    await openSettings(page);
+    await expect(page.locator('#view-settings')).not.toContainText(command);
+    await page.locator('#settings-upgrade').click();
+    await expect(page.locator('#restart-modal-copy')).toContainText(command);
+    if (pinned) await expect(page.locator('#restart-modal-copy')).toContainText('removes your version pin');
+    await expect(page.locator('#restart-modal-confirm')).toHaveText('Copy command');
+    await page.locator('#restart-modal-cancel').click();
+  });
+}
 
-test('Settings shows the uv command for uv tools', async ({ page }) => {
-  await mockApp(page, { manager: 'uv', installOnRestart: 'always' });
-  await mockLatestVersion(page, '0.2.0');
-  await page.goto('/');
-  await expect(page.locator('#hamburger-btn')).toHaveClass(/has-update/);
-  await openSettings(page);
-  await expect(page.locator('#settings-update-text')).toContainText('automatically');
-  await expect(page.locator('#settings-update-cmd')).toHaveText('uv tool upgrade agentsquid');
-});
-
-test('hamburger, Settings, and Restart get a dot, and Settings explains restart upgrade', async ({ page }) => {
+test('Settings offers explicit upgrades without marking Restart', async ({ page }) => {
   await mockApp(page, { version: '0.1.0' });
   await mockLatestVersion(page, '0.2.0');
 
@@ -80,22 +73,17 @@ test('hamburger, Settings, and Restart get a dot, and Settings explains restart 
 
   await page.locator('#hamburger-btn').click();
   await expect(page.locator('.hmenu-item[data-view="settings"]')).toHaveClass(/has-update/);
-  await expect(page.locator('#hmenu-restart')).toHaveClass(/has-update/);
+  await expect(page.locator('#hmenu-restart')).not.toHaveClass(/has-update/);
   await page.locator('.hmenu-item[data-view="settings"]').click();
 
-  const notice = page.locator('#settings-update-notice');
+  await expect(page.locator('#settings-update-notice')).toHaveCount(0);
   await expect(page.locator('#settings-version-info')).toHaveText('v0.1.0');
   const headerBox = await page.locator('#config-editor-header').boundingBox();
   const versionBox = await page.locator('#settings-version-info').boundingBox();
   const actionsBox = await page.locator('#config-editor-actions').boundingBox();
-  const noticeBox = await notice.boundingBox();
   expect(Math.abs(versionBox.x - headerBox.x)).toBeLessThan(2);
   expect(Math.abs((actionsBox.x + actionsBox.width) - (headerBox.x + headerBox.width))).toBeLessThan(2);
-  expect(noticeBox.y).toBeGreaterThan(headerBox.y + headerBox.height - 1);
-  await expect(notice).toBeVisible();
-  await expect(notice).toContainText('AgentSquid v0.1.0 → v0.2.0');
-  await expect(notice).toContainText('Choose Restart Server, then Upgrade and Restart');
-  await expect(page.locator('#settings-update-cmd')).toContainText('pipx upgrade agentsquid');
+  await expect(page.locator('#settings-upgrade')).toHaveText('Update to v0.2.0');
 });
 
 test('Settings refreshes the running version each time the view opens', async ({ page }) => {
@@ -104,8 +92,8 @@ test('Settings refreshes the running version each time the view opens', async ({
   await page.unroute('**/health');
   await page.route('**/health', r => r.fulfill({
     json: {
-      status: 'ok', version,
-      updates: { manager: 'pipx', install_on_restart: 'ask', can_install_on_restart: true },
+      status: 'ok', boot_time: 1, version,
+      updates: { manager: 'pipx', can_manage: true },
       harnesses: [], providers: {},
     },
   }));
@@ -192,7 +180,7 @@ test('manual update check bypasses no-update cache', async ({ page }) => {
   await page.locator('#settings-update-check').click();
 
   await expect(page.locator('#hamburger-btn')).toHaveClass(/has-update/);
-  await expect(page.locator('#settings-update-notice')).toContainText('AgentSquid v0.1.1 → v0.1.2');
+  await expect(page.locator('#settings-upgrade')).toContainText('v0.1.2');
 });
 
 test('manual update check is icon-only on mobile', async ({ page }) => {
@@ -216,24 +204,9 @@ test('manual update check is icon-only on mobile', async ({ page }) => {
   expect(Math.round(box.height)).toBe(Math.round(reloadBox.height));
 });
 
-test('version notice still appears when restart-time install is unavailable', async ({ page }) => {
-  await mockApp(page, { version: '0.1.0', canInstallOnRestart: false });
-  await mockLatestVersion(page, '0.2.0');
-
-  await page.goto('/');
-  await expect(page.locator('#hamburger-btn')).toHaveClass(/has-update/);
-  await page.locator('#hamburger-btn').click();
-  await expect(page.locator('.hmenu-item[data-view="settings"]')).toHaveClass(/has-update/);
-  await expect(page.locator('#hmenu-restart')).not.toHaveClass(/has-update/);
-  await page.locator('.hmenu-item[data-view="settings"]').click();
-  await expect(page.locator('#settings-update-notice')).toBeVisible();
-  await expect(page.locator('#settings-update-notice')).toContainText('AgentSquid v0.1.0 → v0.2.0');
-  await expect(page.locator('#settings-update-notice')).not.toContainText('Choose Restart Server, then Upgrade and Restart');
-});
-
 test('restart does not prompt for upgrade when restart-time install is unavailable', async ({ page }) => {
   const cmdBodies = [];
-  await mockApp(page, { version: '0.1.0', canInstallOnRestart: false });
+  await mockApp(page, { version: '0.1.0', canManage: false });
   await mockLatestVersion(page, '0.2.0');
   await page.route('**/cmd', async route => {
     cmdBodies.push(route.request().postDataJSON());
@@ -242,51 +215,13 @@ test('restart does not prompt for upgrade when restart-time install is unavailab
 
   await page.goto('/');
   await openSettings(page);
-  await expect(page.locator('#settings-update-notice')).toBeVisible();
+  await expect(page.locator('#settings-upgrade')).toBeVisible();
   await page.locator('#hamburger-btn').click();
   await page.locator('#hmenu-restart').click();
 
   await expect.poll(() => cmdBodies.length).toBe(1);
   expect(cmdBodies[0]).toMatchObject({ command: 'restart' });
   expect(cmdBodies[0]).not.toHaveProperty('upgrade', true);
-});
-
-test('dismissing clears the dot and stays cleared on reload for that version', async ({ page }) => {
-  await mockApp(page, { version: '0.1.0' });
-  await mockLatestVersion(page, '0.2.0');
-
-  await page.goto('/');
-  await expect(page.locator('#hamburger-btn')).toHaveClass(/has-update/);
-  await openSettings(page);
-  await page.locator('#settings-update-dismiss').click();
-
-  await expect(page.locator('#hamburger-btn')).not.toHaveClass(/has-update/);
-  await page.locator('#hamburger-btn').click();
-  await expect(page.locator('#hmenu-restart')).not.toHaveClass(/has-update/);
-  await expect(page.locator('#settings-update-notice')).toBeHidden();
-
-  await page.reload();
-  await expect(page.locator('#hamburger-btn')).not.toHaveClass(/has-update/);
-});
-
-test('a further version bump re-shows the dot even after a prior dismissal', async ({ page }) => {
-  await mockApp(page, { version: '0.1.0' });
-  await mockLatestVersion(page, '0.2.0');
-
-  await page.goto('/');
-  await openSettings(page);
-  await page.locator('#settings-update-dismiss').click();
-  await expect(page.locator('#hamburger-btn')).not.toHaveClass(/has-update/);
-
-  await page.unroute(PYPI_PROJECT_URL);
-  await mockLatestVersion(page, '0.3.0');
-  // simulate the 24h cache TTL elapsing so the next boot re-fetches instead of reusing 0.2.0
-  await page.evaluate(() => localStorage.removeItem('squid_update_check_cache'));
-  await page.reload();
-
-  await expect(page.locator('#hamburger-btn')).toHaveClass(/has-update/);
-  await openSettings(page);
-  await expect(page.locator('#settings-update-notice')).toContainText('AgentSquid v0.1.0 → v0.3.0');
 });
 
 test('release candidates do not outrank the matching final release', async ({ page }) => {
@@ -337,60 +272,36 @@ test('the matching final release outranks an installed release candidate', async
   await expect(page.locator('#hamburger-btn')).toHaveClass(/has-update/);
 });
 
-test('restart asks whether to upgrade when an update is available', async ({ page }) => {
-  const cmdBodies = [];
-  await mockApp(page, { version: '0.1.0', installOnRestart: 'ask' });
+test('restart never requests package changes', async ({ page }) => {
+  await mockApp(page);
   await mockLatestVersion(page, '0.2.0');
-  await page.route('**/cmd', async route => {
-    cmdBodies.push(route.request().postDataJSON());
-    await route.fulfill({ json: { ok: true } });
-  });
-
+  await page.route('**/cmd', r => r.fulfill({ json: { ok: true } }));
   await page.goto('/');
   await expect(page.locator('#hamburger-btn')).toHaveClass(/has-update/);
   await page.locator('#hamburger-btn').click();
+  const request = page.waitForRequest('**/cmd');
   await page.locator('#hmenu-restart').click();
-  await expect(page.locator('#restart-modal-title')).toHaveText('AgentSquid v0.2.0 is available');
+  expect((await request).postDataJSON()).toEqual({ command: 'restart', topic: 'default' });
+});
+
+test('Update requires confirmation and handles failure', async ({ page }) => {
+  await mockApp(page, { manager: 'uv', pinned: true });
+  await mockLatestVersion(page, '0.2.0');
+  const bodies = [];
+  await page.route('**/cmd', route => {
+    bodies.push(route.request().postDataJSON());
+    return route.fulfill({ json: { ok: false, error: 'Installer busy' } });
+  });
+  await page.goto('/');
+  await openSettings(page);
+  await page.locator('#settings-upgrade').click();
+  await expect(page.locator('#restart-modal-copy')).toContainText('removes your version pin');
+  await page.locator('#restart-modal-cancel').click();
+  expect(bodies).toEqual([]);
+  await page.locator('#settings-upgrade').click();
   await page.locator('#restart-modal-confirm').click();
-
-  expect(cmdBodies[0]).toMatchObject({ command: 'restart', upgrade: true });
-});
-
-test('restart can skip an available update from the prompt', async ({ page }) => {
-  const cmdBodies = [];
-  await mockApp(page, { version: '0.1.0', installOnRestart: 'ask' });
-  await mockLatestVersion(page, '0.2.0');
-  await page.route('**/cmd', async route => {
-    cmdBodies.push(route.request().postDataJSON());
-    await route.fulfill({ json: { ok: true } });
-  });
-
-  await page.goto('/');
-  await expect(page.locator('#hamburger-btn')).toHaveClass(/has-update/);
-  await page.locator('#hamburger-btn').click();
-  await page.locator('#hmenu-restart').click();
-  await page.locator('#restart-modal-secondary').click();
-
-  expect(cmdBodies[0]).toMatchObject({ command: 'restart', upgrade: false });
-});
-
-test('always mode upgrades on restart without asking', async ({ page }) => {
-  const cmdBodies = [];
-  await mockApp(page, { version: '0.1.0', installOnRestart: 'always' });
-  await mockLatestVersion(page, '0.2.0');
-  await page.route('**/cmd', async route => {
-    cmdBodies.push(route.request().postDataJSON());
-    await route.fulfill({ json: { ok: true } });
-  });
-
-  await page.goto('/');
-  await expect(page.locator('#hamburger-btn')).toHaveClass(/has-update/);
-  await page.locator('#hamburger-btn').click();
-  await page.locator('#hmenu-restart').click();
-
-  await expect.poll(() => cmdBodies.length).toBe(1);
-  await expect(page.locator('#restart-modal')).not.toHaveClass(/open/);
-  expect(cmdBodies[0]).toMatchObject({ command: 'restart', upgrade: true });
+  await expect(page.locator('#settings-install-status')).toHaveText('Installer busy');
+  expect(bodies).toEqual([{ command: 'upgrade', remove_pin: true }]);
 });
 
 for (const trigger of ['periodic', 'foreground']) {
@@ -439,7 +350,7 @@ for (const failure of ['network', 'http']) {
     const result = await page.evaluate(() => checkForSquidUpdate(_squidVersion));
     expect(result.checked).toBe(false);
     await expect(page.locator('#hamburger-btn')).toHaveClass(/has-update/);
-    await expect(page.locator('#settings-update-notice')).toContainText('v0.1.1 → v0.1.2');
+    await expect(page.locator('#settings-upgrade')).toContainText('v0.1.2');
     await page.locator('#settings-update-check').click();
     await expect(page.locator('#settings-update-check')).toHaveText(/Check Failed/);
     await expect(page.locator('#settings-update-check')).not.toHaveClass(/is-success/);
@@ -452,3 +363,38 @@ for (const failure of ['network', 'http']) {
     await expect(page.locator('#hamburger-btn')).not.toHaveClass(/has-update/);
   });
 }
+
+test('upgrade checks the new boot and rejects an unchanged version', async ({ page }) => {
+  await mockApp(page);
+  await mockLatestVersion(page, '0.2.0');
+  await page.route('**/cmd', async route => {
+    await page.route('**/health', r => r.fulfill({ json: {
+      status: 'ok', version: '0.1.0', boot_time: 2, harnesses: [], providers: {},
+      updates: { manager: 'uv', can_manage: true, job: { id: 'test', phase: 'done' } },
+    } }));
+    await route.fulfill({ json: { ok: true, job: 'test' } });
+  });
+  await page.goto('/');
+  await openSettings(page);
+  await page.locator('#settings-upgrade').click();
+  await page.locator('#restart-modal-confirm').click();
+  await expect(page.locator('#settings-install-status')).toContainText('Expected v0.2.0');
+});
+
+test('mobile Update sits between Check Updates and Reload', async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 844 });
+  await mockApp(page, { version: '0.1.8rc1' });
+  await mockLatestVersion(page, '0.1.8');
+  await page.goto('/');
+  await openSettings(page);
+  const update = page.locator('#settings-version-row #settings-upgrade');
+  await expect(update).toHaveText('Update', { useInnerText: true });
+  await expect(update).toBeVisible();
+  const check = await page.locator('#settings-update-check').boundingBox();
+  const box = await update.boundingBox();
+  const reload = await page.locator('#config-editor-reload').boundingBox();
+  expect(box.x).toBeGreaterThanOrEqual(check.x + check.width);
+  expect(box.x + box.width).toBeLessThanOrEqual(reload.x);
+  await update.click();
+  await expect(page.locator('#restart-modal-title')).toHaveText('Update v0.1.8rc1 to v0.1.8?');
+});

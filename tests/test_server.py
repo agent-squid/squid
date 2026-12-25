@@ -1570,33 +1570,22 @@ def test_health_returns_harnesses_and_providers_without_backend_aliases(monkeypa
     body = response.json()
     assert "backends" not in body
     assert body["version"] == server.SQUID_VERSION
-    assert body["updates"]["install_on_restart"] == server.UPDATES_INSTALL_ON_RESTART
-    assert isinstance(body["updates"]["can_install_on_restart"], bool)
+    assert "install_on_restart" not in body["updates"]
+    assert isinstance(body["updates"]["can_manage"], bool)
     claudecode = next(h for h in body["harnesses"] if h["id"] == "claudecode")
     assert claudecode["default_provider"] == "anthropic"
     assert body["providers"]["anthropic"]["gauge"]["type"] == "claude"
     assert body["providers"]["anthropic"]["color"].startswith("#")
 
 
-def test_pipx_upgrade_rejects_source_checkout_install():
-    with patch("agent.server.SQUID_VERSION", "0+local"), \
-         patch("agent.server.subprocess.run") as run:
-        ok, message = server._upgrade_agentsquid()
-
-    assert ok is False
-    assert "installed agentsquid packages" in message
-    run.assert_not_called()
+def test_source_checkout_rejects_install():
+    with patch("agent.server.SQUID_VERSION", "0+local"), pytest.raises(ValueError, match="local source checkout"):
+        server._upgrade_command()
 
 
-def test_pipx_upgrade_rejects_non_pipx_runtime():
-    with patch("agent.server.SQUID_VERSION", "0.1.0"), \
-         patch("agent.server._upgrade_manager", return_value=None), \
-         patch("agent.server.subprocess.run") as run:
-        ok, message = server._upgrade_agentsquid()
-
-    assert ok is False
-    assert "managed by uv or pipx" in message
-    run.assert_not_called()
+def test_unmanaged_install_rejected():
+    with patch("agent.server.SQUID_VERSION", "0.1.0"), patch("agent.server._upgrade_manager", return_value=None), pytest.raises(ValueError, match="managed by uv or pipx"):
+        server._upgrade_command()
 
 
 @pytest.mark.parametrize(("contents", "expected"), [
@@ -1622,17 +1611,17 @@ def test_uv_tool_upgrade(tmp_path, monkeypatch):
     receipt = prefix / "uv-receipt.toml"
     receipt.write_text("invalid")
     assert server._uv_version_pinned() is None
-    assert server._upgrade_agentsquid()[0] is False
+    with pytest.raises(ValueError, match="verify"):
+        server._upgrade_command(True)
     receipt.write_text('[tool]\nrequirements = [{ name = "agentsquid", specifier = "==1.0" }]')
-    with patch("agent.server.subprocess.run") as run:
-        assert server._upgrade_agentsquid()[0] is False
-        run.assert_not_called()
-    receipt.write_text('[tool]\nrequirements = [{ name = "agentsquid" }]')
-    with patch("agent.server.shutil.which", return_value="/bin/uv"), \
-         patch("agent.server.subprocess.run", return_value=subprocess.CompletedProcess([], 0, "ok", "")) as run:
-        assert server._upgrade_agentsquid() == (True, "ok")
-        assert run.call_args.args[0] == ["/bin/uv", "tool", "upgrade", "agentsquid"]
-        assert run.call_args.kwargs["env"]["UV_TOOL_DIR"] == str(prefix.parent)
+    with patch("agent.server.shutil.which", return_value="/bin/uv"):
+        with pytest.raises(ValueError, match="pinned"):
+            server._upgrade_command()
+        assert server._upgrade_command(True)[0][-1] == "agentsquid@latest"
+        receipt.write_text('[tool]\nrequirements = [{ name = "agentsquid" }]')
+        command, env = server._upgrade_command()
+        assert command == ["/bin/uv", "tool", "upgrade", "agentsquid"]
+        assert env["UV_TOOL_DIR"] == str(prefix.parent)
 
 
 def test_pipx_upgrade_runs_agentsquid_upgrade(tmp_path, monkeypatch):
@@ -1642,19 +1631,29 @@ def test_pipx_upgrade_runs_agentsquid_upgrade(tmp_path, monkeypatch):
     prefix.mkdir(parents=True)
     (prefix / "pipx_metadata.json").touch()
     monkeypatch.setattr(sys, "prefix", str(prefix))
-    completed = subprocess.CompletedProcess(["pipx", "upgrade", "agentsquid"], 0, "upgraded\n", "")
-    with patch("agent.server.SQUID_VERSION", "0.1.0"), \
-         patch("agent.server.shutil.which", return_value="/usr/local/bin/pipx"), \
-         patch("agent.server.subprocess.run", return_value=completed) as run:
-        ok, message = server._upgrade_agentsquid()
-
-    assert ok is True
-    assert "upgraded" in message
-    run.assert_called_once()
-    assert run.call_args.args[0] == ["/usr/local/bin/pipx", "upgrade", "agentsquid"]
-    assert run.call_args.kwargs["env"]["PIPX_HOME"] == str(tmp_path / "running app")
+    with patch("agent.server.SQUID_VERSION", "0.1.0"), patch("agent.server.shutil.which", return_value="/usr/local/bin/pipx"):
+        command, env = server._upgrade_command()
+        assert command == ["/usr/local/bin/pipx", "upgrade", "agentsquid"]
+        assert env["PIPX_HOME"] == str(tmp_path / "running app")
     assert server.os.environ["PIPX_HOME"] == other
-    assert run.call_args.kwargs["timeout"] == 180
+
+
+@pytest.mark.parametrize("failed", [None, "installing", "stopping", "starting"])
+def test_package_worker_stops_at_failure(tmp_path, failed):
+    from agent import package_update
+    state = tmp_path / "job.json"
+    calls = []
+
+    def execute(args, **kwargs):
+        calls.append(args)
+        if json.loads(state.read_text())["phase"] == failed:
+            raise subprocess.CalledProcessError(1, args)
+
+    with patch.object(subprocess, "run", side_effect=execute):
+        assert package_update.run(state, "job", "cli", ["manager"]) == int(bool(failed))
+    count = {"installing": 1, "stopping": 2}.get(failed, 3)
+    assert calls == [["manager"], ["cli", "stop"], ["cli", "start"]][:count]
+    assert json.loads(state.read_text()) == {"id": "job", "phase": failed + " failed" if failed else "done"}
 
 
 def test_lifecycle_start_backgrounds_server(tmp_path, capsys):
@@ -3661,3 +3660,28 @@ def test_disabled_remote_alias_keeps_inventory_color(monkeypatch):
     alias = server._public_agent_map(inventory=True)["desk_worker"]
     assert alias["provider_color"] == "#123456"
     assert alias["enabled"] is False
+
+
+def test_detached_update_serializes_and_runs_installed_cli(tmp_path, monkeypatch):
+    import time
+    logs = tmp_path / ".squid/logs"
+    logs.mkdir(parents=True)
+    cli = tmp_path / "bin/agentsquid"
+    cli.parent.mkdir()
+    cli.write_text('#!/bin/sh\necho "$1" >> "$HOME/actions"\n')
+    cli.chmod(0o755)
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setattr(sys, "prefix", str(tmp_path))
+    command = ["/bin/sh", "-c", 'while [ ! -f "$HOME/go" ]; do sleep 0.05; done; echo install >> "$HOME/actions"']
+    with patch.object(server, "_upgrade_command", return_value=(command, dict(server.os.environ))):
+        job = server._launch_update(False)
+        try:
+            with pytest.raises(BlockingIOError):
+                server._launch_update(False)
+        finally:
+            (tmp_path / "go").touch()
+    deadline = time.monotonic() + 5
+    while time.monotonic() < deadline and (server._update_state() or {}).get("phase") != "done":
+        time.sleep(0.05)
+    assert server._update_state() == {"id": job, "phase": "done"}
+    assert (tmp_path / "actions").read_text().splitlines() == ["install", "stop", "start"]

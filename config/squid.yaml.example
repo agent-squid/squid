@@ -16,12 +16,6 @@ agent:
   # How long a native `!` shell command may run before Squid stops it (ADR-0038).
   shell_timeout: 120
 
-updates:
-  # What to do when a newer AgentSquid release is available and the user restarts.
-  # ask: prompt in the restart modal; always: run `pipx upgrade agentsquid`;
-  # never: restart without attempting an upgrade.
-  install_on_restart: ask
-
 # ADR-0054: worktree.enabled also enables bounded continuation sequences.
 # Parent completion and all repo syncs must succeed. See docs/continuations.md.
 worktree:

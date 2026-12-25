@@ -52,7 +52,7 @@
   <link rel="stylesheet" href="/vendor/atom-one-dark.min.css" />
   <link rel="stylesheet" href="/vendor/xterm.css" />
   <link rel="stylesheet" href="/vendor/katex.min.css" />
-  <link rel="stylesheet" href="style.css?v=20261224-620" />
+  <link rel="stylesheet" href="style.css?v=20261225-625" />
   <script src="/vendor/highlight.min.js"></script>
   <script src="/vendor/katex.min.js"></script>
   <script src="/vendor/marked.min.js"></script>
@@ -1034,18 +1034,14 @@
             <span class="material-symbols-outlined" aria-hidden="true">deployed_code_update</span>
             <span class="settings-update-check-label">Check Updates</span>
           </button>
+          <button id="settings-upgrade" type="button" data-btn="primary" hidden>Update<span id="settings-upgrade-target"></span></button>
         </div>
         <div id="config-editor-actions">
           <button id="config-editor-reload" type="button" data-btn="secondary">Reload</button>
           <button id="config-editor-save" type="button" data-btn="primary">Save YAML</button>
         </div>
       </div>
-      <div id="settings-update-notice" class="settings-update-notice" hidden>
-        <span id="settings-update-text"></span>
-        <code id="settings-update-cmd" class="no-agent-cmd"></code>
-        <button id="settings-update-copy" class="no-agent-copy" type="button" data-btn="secondary">copy</button>
-        <button id="settings-update-dismiss" type="button" aria-label="Dismiss update notice" title="Dismiss">×</button>
-      </div>
+      <div id="settings-install-status" class="settings-hint" role="status" hidden></div>
       <div id="configuration-panel">
         <div id="config-load-error"></div>
         <div id="config-editor-status-line"><span id="config-editor-status"></span></div>
@@ -1098,6 +1094,6 @@
   <div id="app-tooltip"></div>
   <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.4/dist/chart.umd.min.js"></script>
   <script src="flow-lang.js?v=20261212-387"></script>
-  <script src="app.js?v=20261224-620"></script>
+  <script src="app.js?v=20261225-625"></script>
 </body>
 </html>

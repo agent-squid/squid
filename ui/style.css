@@ -179,6 +179,7 @@
   --syntax-function: #215d93;
   --syntax-class: #815617;
   --editor-bg: var(--code-bg);
+  --editor-selection-bg: color-mix(in srgb, var(--syntax-function) 18%, var(--editor-bg));
   --code-text: var(--text);
   --tool-bg: var(--surface-2);
   --tool-hover: var(--surface-3);
@@ -2052,36 +2053,7 @@ body {
   border-radius: var(--radius-xs);
 }
 
-.settings-update-notice {
-  display: grid;
-  grid-template-columns: minmax(0, 1fr) auto auto;
-  align-items: center;
-  gap: 0.6rem;
-  background: var(--surface-2);
-  border: 1px solid #2a2a40;
-  border-radius: var(--radius-md);
-  padding: 0.5rem 0.75rem;
-  margin: 0.6rem 0;
-}
-.settings-update-notice[hidden] { display: none; }
-#settings-update-text {
-  font-size: var(--text-sm);
-  color: var(--text-mid);
-  grid-column: 1 / 3;
-}
-#settings-update-cmd { white-space: normal; overflow-wrap: anywhere; }
-#settings-update-dismiss {
-  grid-area: 1 / 3;
-  background: none;
-  border: none;
-  color: var(--text-dim);
-  cursor: pointer;
-  font-size: var(--text-body);
-  line-height: 1;
-  padding: 0 0.2rem;
-  flex-shrink: 0;
-}
-#settings-update-dismiss:hover { color: var(--text-mid); }
+#view-settings :is(#settings-upgrade, #settings-install-status)[hidden] { display: none; }
 
 /* ── runtime catalogs (Agents tab) ──────────────────────────────────────── */
 #harnesses-catalog,
@@ -4010,6 +3982,13 @@ button.fv-favorite-star:hover:not(:disabled) { color: var(--accent); }
 #file-modal-box.fv-editing .cm-gutters,
 #view-settings .cm-gutters {
   border-right-color: rgba(240, 112, 64, 0.18) !important;
+}
+/* One Dark supplies both drawn and native selection colors. */
+:root[data-theme="light"] .cm-editor .cm-selectionLayer .cm-selectionBackground,
+:root[data-theme="light"] .cm-editor.cm-focused .cm-selectionLayer .cm-selectionBackground,
+:root[data-theme="light"] .cm-editor .cm-content::selection,
+:root[data-theme="light"] .cm-editor .cm-content ::selection {
+  background-color: var(--editor-selection-bg);
 }
 .cm-editor.cm-focused { outline: none; }
 .cm-scroller {
@@ -6637,7 +6616,9 @@ button:focus-visible, select:focus-visible, :is(.agent-filter, .fv-filter, #topi
     justify-content: center;
     border-color: transparent;
   }
-  #config-editor-header { gap: var(--space-sm); }
+  #config-editor-header { display: flex; flex-wrap: wrap; gap: var(--space-sm); }
+  #config-editor-actions { margin-left: auto; }
+  #settings-version-row { gap: var(--space-sm); }
   #settings-version-info { overflow-wrap: anywhere; }
   #config-editor-header #settings-update-check {
     flex: 0 0 var(--toolbar-control-size);
@@ -6649,6 +6630,7 @@ button:focus-visible, select:focus-visible, :is(.agent-filter, .fv-filter, #topi
     display: block;
     font-size: 15px;
   }
+  #settings-upgrade-target,
   .settings-update-check-label {
     display: none;
   }

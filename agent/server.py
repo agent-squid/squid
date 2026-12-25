@@ -37,6 +37,7 @@ import sqlite3
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import urllib.parse
 import urllib.request
@@ -60,7 +61,7 @@ from .auth_sessions import AUTH_SESSION_MODES
 from .config import (
     CLAUDE_PATH, CODEX_PATH, COPILOT_PATH, CURSOR_PATH, AGY_PATH,
     OPENCODE_PATH, SQUID_HOME, RESPONSE_TIMEOUT, NATIVE_SHELL_TIMEOUT, WORKTREE_ISOLATION_ENABLED,
-    PASTED_IMAGE_DIR, REALTIME_TRANSPORT, UPDATES_INSTALL_ON_RESTART,
+    PASTED_IMAGE_DIR, REALTIME_TRANSPORT,
     REALTIME_OUTBOUND_QUEUE_LIMIT, REALTIME_MAX_FRAME_BYTES, REALTIME_HEARTBEAT_SECONDS,
     _USER_CONFIG, _cfg,
     config_revision, config_text, realtime_transport, shore_identity_dir, write_config_text,
@@ -879,13 +880,13 @@ def _codex_bearer_header(token: str) -> Optional[str]:
 
 
 class CmdRequest(BaseModel):
-    command: Literal["stop", "stopall", "deq", "list", "restart", "shutdown", "clear", "stop_msg", "journal"]
+    command: Literal["stop", "stopall", "deq", "list", "restart", "upgrade", "shutdown", "clear", "stop_msg", "journal"]
     topic: str = "default"
     agent: Optional[str] = None
     adhoc: Optional[bool] = None
     pos: Optional[int] = None
     msg_id: Optional[int] = None
-    upgrade: Optional[bool] = None
+    remove_pin: bool = False
     source: Optional[str] = Field(default=None, max_length=64, pattern=r"^[a-z0-9_]+$")
 
 
@@ -921,50 +922,68 @@ def _uv_version_pinned() -> Optional[bool]:
         return None
 
 
-def _upgrade_unavailable_reason(manager: Optional[str], pinned: Optional[bool]) -> Optional[str]:
+def _package_unavailable_reason(manager: Optional[str], pinned: Optional[bool]) -> Optional[str]:
     if SQUID_VERSION == "0+local":
-        return "upgrade is only available for installed agentsquid packages"
+        return "Web update is unavailable for a local source checkout."
     if not manager:
-        return "upgrade on restart requires an agentsquid installation managed by uv or pipx"
+        return "Package management requires an agentsquid installation managed by uv or pipx"
     if pinned is None:
         return "Cannot verify the installed uv tool requirements"
-    if pinned:
-        return "AgentSquid is pinned to an exact version. Change the pin manually before upgrading."
     if not shutil.which(manager):
         return f"{manager} is not installed or not on PATH"
     return None
 
 
-def _upgrade_agentsquid() -> tuple[bool, str]:
+def _upgrade_command(remove_pin=False):
     manager = _upgrade_manager()
-    unavailable = _upgrade_unavailable_reason(manager, manager == "uv" and _uv_version_pinned())
-    if unavailable:
-        return False, unavailable
-    args = ["tool", "upgrade", "agentsquid"] if manager == "uv" else ["upgrade", "agentsquid"]
-    command = " ".join([manager, *args])
+    pinned = manager == "uv" and _uv_version_pinned()
+    if pinned and not remove_pin:
+        raise ValueError("AgentSquid is pinned. Confirm pin removal before upgrading.")
+    reason = _package_unavailable_reason(manager, pinned)
+    if reason:
+        raise ValueError(reason)
+    if pinned:
+        args = ["tool", "install", "--reinstall-package", "agentsquid",
+                "--prerelease", "disallow", "agentsquid@latest"]
+    else:
+        args = ["tool", "upgrade", "agentsquid"] if manager == "uv" else ["upgrade", "agentsquid"]
     # Target the running environment even if the shell selects a different tool home.
-    env = os.environ.copy()
+    from .watch_auth import restart_environment
+    env = restart_environment(os.environ, getattr(app.state, "watch_control_digest", None))
     if manager == "uv":
         env["UV_TOOL_DIR"] = str(Path(sys.prefix).parent)
     else:
         # pipx keeps the app under <PIPX_HOME>/venvs/agentsquid.
         env["PIPX_HOME"] = str(Path(sys.prefix).parent.parent)
+    return [shutil.which(manager), *args], env
+
+
+def _update_state():
     try:
-        result = subprocess.run(
-            [shutil.which(manager), *args],
-            env=env,
-            capture_output=True,
-            text=True,
-            timeout=180,
+        return json.loads((Path.home() / ".squid/logs/update.json").read_text())
+    except (OSError, ValueError):
+        return None
+
+
+def _launch_update(remove_pin):
+    import fcntl
+    command, env = _upgrade_command(remove_pin)
+    logs = _lifecycle_paths()[1].parent
+    job = secrets.token_hex(12)
+    cli = Path(sys.prefix) / "bin/agentsquid"
+    if not os.access(cli, os.X_OK):
+        raise ValueError("Missing AgentSquid executable. Rerun the installer.")
+    with (logs / "update.lock").open("a") as lock, (logs / "update.log").open("a") as output:
+        # The worker inherits this lock across server shutdown.
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        worker = subprocess.Popen(
+            [sys.executable, "-I", str(Path(__file__).with_name("package_update.py")),
+             str(logs / "update.json"), job, str(cli), *command],
+            env=env, cwd=Path.home(), stdin=subprocess.DEVNULL, stdout=output,
+            stderr=subprocess.STDOUT, start_new_session=True, pass_fds=(lock.fileno(),),
         )
-    except subprocess.TimeoutExpired:
-        return False, f"{command} timed out"
-    except OSError as exc:
-        return False, f"{command} failed to start: {exc}"
-    output = "\n".join(part.strip() for part in (result.stdout, result.stderr) if part.strip())
-    if result.returncode != 0:
-        return False, output or f"{command} exited with status {result.returncode}"
-    return True, output or f"{command} completed"
+    threading.Thread(target=worker.wait, daemon=True).start()
+    return job
 
 
 def _validate_config_content(content: str) -> dict:
@@ -2148,7 +2167,7 @@ async def chat(req: ChatRequest, request: Request = None):
 
 @app.post("/instance/restart")
 async def host_restart():
-    return await run_cmd(CmdRequest(command="restart", topic="default", upgrade=False))
+    return await run_cmd(CmdRequest(command="restart", topic="default"))
 
 
 @app.post("/instance/shutdown")
@@ -2214,14 +2233,15 @@ async def run_cmd(req: CmdRequest):
         return JSONResponse({"ok": True, "drained": drained})
     if req.command == "list":
         return JSONResponse({"ok": True, "topics": get_topics_summary()})
+    if req.command == "upgrade":
+        try:
+            job = _launch_update(req.remove_pin)
+        except BlockingIOError:
+            return JSONResponse({"ok": False, "error": "An update is already running."}, status_code=409)
+        except (ValueError, OSError) as exc:
+            return JSONResponse({"ok": False, "error": str(exc)}, status_code=400)
+        return JSONResponse({"ok": True, "job": job})
     if req.command == "restart":
-        if req.upgrade:
-            ok, output = await asyncio.to_thread(_upgrade_agentsquid)
-            if not ok:
-                log.warning("upgrade before restart failed: %s", output)
-                return JSONResponse({"ok": False, "error": output}, status_code=500)
-            log.info("upgrade before restart completed: %s", output)
-
         async def _restart():
             await asyncio.sleep(0.4)
             kill_all_procs()
@@ -2507,16 +2527,17 @@ async def health():
     providers = dict(zip(catalog, provider_info))
     manager = _upgrade_manager()
     pinned = manager == "uv" and _uv_version_pinned()
+    unavailable = _package_unavailable_reason(manager, pinned)
     return JSONResponse({
         "status": "ok",
         "boot_time": BOOT_TIME,
         "version": SQUID_VERSION,
         "squid_home": SQUID_HOME,
         "updates": {
-            "install_on_restart": UPDATES_INSTALL_ON_RESTART,
+            "job": _update_state(),
             "manager": manager if pinned is not None else None,
             "version_pinned": pinned is True,
-            "can_install_on_restart": _upgrade_unavailable_reason(manager, pinned) is None,
+            "can_manage": unavailable is None,
         },
         "harnesses": harnesses,
         "providers": providers,

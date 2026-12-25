@@ -180,11 +180,6 @@ RESPONSE_TIMEOUT: int = _cfg["agent"]["response_timeout"]
 # existing squid.yaml without this key still loads.
 NATIVE_SHELL_TIMEOUT: int = int(_cfg["agent"].get("shell_timeout", 120))
 
-_updates_cfg = _cfg.get("updates", {})
-UPDATES_INSTALL_ON_RESTART: str = str(_updates_cfg.get("install_on_restart", "ask")).lower()
-if UPDATES_INSTALL_ON_RESTART not in {"ask", "always", "never"}:
-    UPDATES_INSTALL_ON_RESTART = "ask"
-
 def find_cli(name: str) -> Optional[str]:
     return shutil.which(name)
 
