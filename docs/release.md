@@ -45,8 +45,10 @@ disabled by default, and production Shore is not ready. The workflow skips
 client publication, or stable-pointer update is required for this release.
 Verify package publication and installation, and confirm the Shore job is skipped.
 
-AgentSquid 0.1.7rc2 and 0.1.7rc3 are also Python-package-only. Verify the PyPI
-package and confirm the Shore job is skipped for both tags. Other tags retain the
+AgentSquid 0.1.7rc2, 0.1.7rc3 and stable 0.1.8 are also Python-only releases.
+Verify the PyPI package and installation, and confirm the Shore job is skipped.
+For 0.1.8, leave the production Shore client and stable pointer unchanged.
+The 0.1.8rc1 preproduction deployment is unaffected. Other tags retain the
 coordinated release behavior described below.
 
 ## Preparation
@@ -59,6 +61,9 @@ coordinated release behavior described below.
    current branch head. Ensure the deployed Worker and bootstrap support it.
 3. Run checks appropriate to the changes. For packaging changes, build and run
    `twine check`; for login/pairing changes, run Shore's Playwright E2E suite.
+   For installer or updater changes, run the [fresh install and web upgrade
+   checks](../tests/e2e/README.md#fresh-install-and-web-upgrade). Use the
+   published RC for the fresh install once available.
    Run `uv sync` in the backing Squid repo after sync and before restarting dev.
 4. Prepare reviewed release notes as described below. Record the previous
    release baseline and the intended source revisions in the release handoff.

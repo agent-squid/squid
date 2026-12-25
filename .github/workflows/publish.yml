@@ -60,7 +60,7 @@ jobs:
   publish-shore-client:
     name: Publish matching Shore browser client
     # These tags are Python-package-only releases.
-    if: ${{ !contains(fromJSON('["v0.1.6", "v0.1.7rc2", "v0.1.7rc3"]'), github.ref_name) }}
+    if: ${{ !contains(fromJSON('["v0.1.6", "v0.1.7rc2", "v0.1.7rc3", "v0.1.8"]'), github.ref_name) }}
     needs: publish
     runs-on: ubuntu-latest
     permissions:

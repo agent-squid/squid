@@ -420,7 +420,8 @@ function setUpdateAvailable(info) {
 
 function renderUpdateButton() {
   const button = document.getElementById('settings-upgrade');
-  button.hidden = !_updateInfo || !_updateManager || _squidVersion === '0+local';
+  button.hidden = document.getElementById('settings-install-status').classList.contains('is-busy')
+    || !_updateInfo || !_updateManager || _squidVersion === '0+local';
   document.getElementById('settings-upgrade-target').textContent =
     button.hidden ? '' : ` to v${_updateInfo.latest}`;
 }
@@ -434,6 +435,19 @@ function renderSettingsVersion(version) {
 function updateSettingsFromHealth(health) {
   _squidVersion = health?.version || null;
   renderSettingsVersion(_squidVersion);
+  try {
+    const installed = sessionStorage.getItem('squid_updated_version');
+    if (installed && _squidVersion) {
+      sessionStorage.removeItem('squid_updated_version');
+      if (installed === _squidVersion) {
+        const status = document.getElementById('settings-install-status');
+        navigateView('settings');
+        status.textContent = `Updated to v${installed}. AgentSquid is running.`;
+        status.classList.add('is-success');
+        status.hidden = false;
+      }
+    }
+  } catch { /* Storage may be disabled. */ }
   const updates = health?.updates || {};
   _updateManager = ['uv', 'pipx'].includes(updates.manager) ? updates.manager : null;
   _versionPinned = _updateManager === 'uv' && updates.version_pinned === true;
@@ -4823,6 +4837,9 @@ async function upgradePackage() {
       confirmLabel: removePin ? 'Remove Pin & Upgrade' : label,
     });
     if (!confirmed) return;
+    status.classList.remove('is-success');
+    status.classList.add('is-busy');
+    renderUpdateButton();
     report('Checking server…');
     const health = async () => {
       const response = await fetch('/health', { cache: 'no-store', signal: AbortSignal.timeout(10000) });
@@ -4856,6 +4873,10 @@ async function upgradePackage() {
         return report(`Expected v${target}, but the server reports v${next.version}. Check ~/.squid/logs/update.log.`);
       }
       report(`AgentSquid v${next.version} is running.`);
+      status.classList.remove('is-busy');
+      status.classList.add('is-success');
+      setUpdateAvailable(null);
+      try { sessionStorage.setItem('squid_updated_version', next.version); } catch {}
       await doRefresh();
       return;
     }
@@ -4863,6 +4884,8 @@ async function upgradePackage() {
   } catch {
     report('Could not verify the installation. Run agentsquid status and check ~/.squid/logs/update.log.');
   } finally {
+    status.classList.remove('is-busy');
+    renderUpdateButton();
     _installBusy = false;
   }
 }

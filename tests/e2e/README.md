@@ -1,7 +1,7 @@
 # Squid — End-to-End Tests
 
-Playwright tests for the Squid UI (`ui/`). All backend endpoints are mocked via
-Playwright route interception — no running Squid server required.
+The default Playwright suite for `ui/` mocks backend endpoints. The separate
+[web upgrade test](#fresh-install-and-web-upgrade) runs a real server in Docker.
 
 ## Setup
 
@@ -59,3 +59,36 @@ npx playwright test --headed -g "does not appear in DOM before done"
 
 `SLOWMO` (ms per action) scales the per-test timeout automatically
 (`SLOWMO * 20`). Use `700` for comfortable viewing, `2000+` to read each step.
+
+## Fresh install and web upgrade
+
+Run both checks for installer or updater changes. The first tests the website
+installer against a published package. The second tests the current Squid UI
+and server together, including changes that have not shipped yet.
+
+From the **agentsquid.ai** repository, choose a version available on PyPI:
+
+```bash
+bash scripts/test-install-linux.sh debian:bookworm-slim 0.1.8rc1
+# Optional installer upgrade from a running older version
+bash scripts/test-install-linux.sh debian:bookworm-slim 0.1.8rc1 0.1.7
+```
+
+From the **Squid** repository root, after the Playwright setup above:
+
+```bash
+bash tests/e2e/web-upgrade.sh
+```
+
+Use a local Docker daemon with a native Linux image, network access, Bash,
+Python 3 and uv. The web test builds two disposable wheels from this checkout
+inside Debian. Their synthetic versions (9999.0.0rc1 and 9999.0.0) keep them
+distinct from published releases. Nothing is uploaded. Chromium intercepts only
+the PyPI latest-version response. The paired browser uses Settings to remove
+the pin and upgrade through the real server and uv.
+
+The test checks the spinner, hidden Update button, automatic reload, green
+confirmation, changed boot time, installed version and removed pin. It prints
+the temporary directory containing screenshots and removes the container on
+exit. This checks the update mechanism, not compatibility between different
+revisions. The shell installer upgrade cannot substitute for the browser test.

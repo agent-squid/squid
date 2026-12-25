@@ -301,6 +301,8 @@ test('Update requires confirmation and handles failure', async ({ page }) => {
   await page.locator('#settings-upgrade').click();
   await page.locator('#restart-modal-confirm').click();
   await expect(page.locator('#settings-install-status')).toHaveText('Installer busy');
+  await expect(page.locator('#settings-upgrade')).toBeVisible();
+  await expect(page.locator('#settings-install-status')).not.toHaveClass(/is-busy/);
   expect(bodies).toEqual([{ command: 'upgrade', remove_pin: true }]);
 });
 
@@ -397,4 +399,35 @@ test('mobile Update sits between Check Updates and Reload', async ({ page }) => 
   expect(box.x + box.width).toBeLessThanOrEqual(reload.x);
   await update.click();
   await expect(page.locator('#restart-modal-title')).toHaveText('Update v0.1.8rc1 to v0.1.8?');
+});
+
+test('upgrade replaces Update with progress and confirms the new version after reload', async ({ page }) => {
+  await mockApp(page, { manager: 'uv', pinned: true });
+  await mockLatestVersion(page, '0.2.0');
+  let done = false;
+  await page.route('**/cmd', async route => {
+    await page.route('**/health', r => r.fulfill({ json: {
+      status: 'ok', version: done ? '0.2.0' : '0.1.0', boot_time: done ? 2 : 1,
+      harnesses: [], providers: {},
+      updates: { manager: 'uv', can_manage: true, job: { id: 'test', phase: done ? 'done' : 'installing' } },
+    } }));
+    await route.fulfill({ json: { ok: true, job: 'test' } });
+  });
+  await page.goto('/');
+  await openSettings(page);
+  const update = page.locator('#settings-upgrade');
+  const status = page.locator('#settings-install-status');
+  await update.click();
+  await page.locator('#restart-modal-confirm').click();
+  await expect(status).toHaveText('Updating AgentSquid…');
+  await expect(status).toHaveClass(/is-busy/);
+  await expect(update).toBeHidden();
+  const reload = page.waitForEvent('domcontentloaded');
+  done = true;
+  await reload;
+  await expect(page.locator('#view-settings')).toBeVisible();
+  await expect(status).toBeVisible();
+  await expect(status).toHaveClass(/is-success/);
+  await expect(status).toContainText('Updated to v0.2.0');
+  await expect(update).toBeHidden();
 });

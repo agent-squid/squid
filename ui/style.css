@@ -2055,6 +2055,9 @@ body {
 
 #view-settings :is(#settings-upgrade, #settings-install-status)[hidden] { display: none; }
 
+#settings-install-status.is-busy { color: var(--accent); }
+#settings-install-status.is-success { color: var(--ok); }
+
 /* ── runtime catalogs (Agents tab) ──────────────────────────────────────── */
 #harnesses-catalog,
 #providers-catalog {
@@ -3395,6 +3398,7 @@ body {
 }
 .fv-upload-status[hidden] { display: none; }
 .fv-upload-status.fv-uploading { color: var(--text); }
+#settings-install-status.is-busy::before,
 .fv-upload-status.fv-uploading::before {
   content: '';
   display: inline-block;
