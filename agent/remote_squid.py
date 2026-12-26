@@ -167,7 +167,7 @@ async def _profile(provider, token, *, meter=False):
 
 async def _start(peer, payload, grant, *, observe_only=False, token=None, recheck=None, sequence=False, name=None):
     from . import server
-    if set(payload) - {"origin_epoch", "agent_uid", "automation", "loop_passes", "loop_prompt", "revision"} != {"agent", "topic", "message", "adhoc", "request_id", "provider"}:
+    if set(payload) - {"attachments", "origin_epoch", "agent_uid", "automation", "loop_passes", "loop_prompt", "revision"} != {"agent", "topic", "message", "adhoc", "request_id", "provider"}:
         raise PermissionError
     agent, message, rid = payload["agent"], payload["message"], payload["request_id"]
     if not isinstance(rid, str) or not re.fullmatch("[0-9a-f]{32}", rid):
@@ -214,6 +214,8 @@ async def _admit(peer, payload, grant, token, recheck, digest, sequence, name):
     agent, message, rid = payload["agent"], payload["message"], payload["request_id"]
     automation = payload.get("automation")
     passes = payload.get("loop_passes")
+    if automation and "attachments" in payload:
+        raise StartRefused("Automated turns cannot send attachments.")
     if "automation" in payload and automation not in ("flow", "watch"):
         raise PermissionError
     if "loop_passes" in payload or "loop_prompt" in payload:
@@ -314,7 +316,26 @@ async def _admit(peer, payload, grant, token, recheck, digest, sequence, name):
             db.mark_assistant_cancelled(mid, "Remote loop registration denied")
             raise StartRefused("Remote loop registration denied") from None
         prepared["effective_message"] += "\n\n" + continuations.LOOP_INSTRUCTIONS
+    directory = None
+    if "attachments" in payload:
+        from .peer_attachments import stage
+        try:
+            directory, paths = await asyncio.to_thread(stage, payload["attachments"])
+        except (OSError, ValueError):
+            db.mark_assistant_cancelled(mid, "Invalid or unavailable remote attachments")
+            raise StartRefused("Unable to stage remote attachments.") from None
+        if recheck:
+            try:
+                recheck()
+            except Exception:
+                directory.cleanup()
+                db.mark_assistant_cancelled(mid, "Peer authorization unavailable before launch")
+                raise
+        prepared["effective_message"] += "\n\nFiles (read-only snapshots for this turn):\n" + "\n".join(
+            f"- {path}" for path in paths)
     task = asyncio.create_task(server._run_realtime_chat(prepared))
+    if directory:
+        task.add_done_callback(lambda _: directory.cleanup())
     server._realtime_chat_tasks.add(task)
     task.add_done_callback(server._realtime_chat_tasks.discard)
     return mid
@@ -380,7 +401,7 @@ async def serve(ws):
             await ws.send_json({"v": 1, "epoch": epoch, "agents": agents, "profiles": discovered})
             await ws.close()
             return
-        await ws.send_json({"v": 1, "epoch": epoch, "sequence": True, "login": True, "root_setup": grant is None, "topic_memory": grant is None, "shared": grant is None, "replay": grant is None})
+        await ws.send_json({"v": 1, "epoch": epoch, "sequence": True, "attachments": True, "login": True, "root_setup": grant is None, "topic_memory": grant is None, "shared": grant is None, "replay": grant is None})
         request = await asyncio.wait_for(ws.receive_json(), 15)
         recheck()
         if "root_setup" in request:
@@ -474,12 +495,14 @@ def shared_chat(conn, record, endpoint, topic, uid, provider):
     return not legacy
 
 
-def register(mid, alias, endpoint, topic, message, adhoc, history, record, *, automation=None, loop=None):
+def register(mid, alias, endpoint, topic, message, adhoc, history, record, *, automation=None, loop=None, attachments=None):
     host, agent = ENDPOINT.fullmatch(endpoint).groups()
     if history:
         message = "\n\n".join([f"{m['role']}: {m['content']}" for m in history] + [message])
     payload = dict(provider=record.get("providers", {}).get(agent), request_id=secrets.token_hex(16),
                    agent=agent, topic=topic, message=message, adhoc=adhoc)
+    if attachments:
+        payload["attachments"] = attachments
     uid = record.get("profiles", {}).get(agent, {}).get("agent_uid")
     if uid:
         payload["agent_uid"] = uid
@@ -574,7 +597,14 @@ async def abandon(mid):
 
 
 async def _track(mid):
-    await _supervise(mid)
+    try:
+        await _supervise(mid)
+    finally:
+        # Keep the original bytes across reconnects, only until tracking ends.
+        with db._connection() as conn:
+            conn.execute("""UPDATE remote_turns SET payload=json_remove(payload,'$.attachments')
+                WHERE msg_id=? AND json_type(payload,'$.attachments') IS NOT NULL
+                AND EXISTS (SELECT 1 FROM chat_messages WHERE id=? AND status!='pending')""", (mid, mid))
     from .peer_orchestration import finish_flow
     try:
         await finish_flow(mid)
@@ -755,6 +785,9 @@ async def observe(mid):
                 # Watch authorization can yield. Read cancellation and pairing again
                 # afterwards, before recording the first send or disclosing the prompt.
                 payload = json.loads(turn["payload"])
+                if "attachments" in payload and hello.get("attachments") is not True:
+                    refused = "Update the remote Squid host to support file attachments."
+                    break
                 if "origin_epoch" in payload and hello.get("shared") is not True:
                     with db._connection() as conn:
                         linked = conn.execute("""SELECT 1 FROM remote_conversations

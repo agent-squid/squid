@@ -76,6 +76,12 @@ from agent import runners, continuations as c
 echo = runners.run_echo
 async def scripted(prompt, **kw):
     token = kw['backend_env'].get('SQUID_CONTINUE_TOKEN')
+    if 'Files (read-only snapshots for this turn):' in prompt:
+        from pathlib import Path
+        snapshot = Path(prompt.split('- ')[-1])
+        assert snapshot.read_bytes() == b'peer snapshot'
+        assert snapshot.stat().st_mode & 0o777 == 0o400
+        (Path.home() / 'snapshot-path').write_text(str(snapshot))
     if prompt.endswith('private-collision'):
         yield 'private-result'
         return
@@ -246,9 +252,17 @@ uvicorn.main()
             inventory = client.get("/config/agents", headers={"X-Squid-Inventory": "1"}).json()
             assert next(a for a in inventory if a["name"] == "echo_remote")["enabled"] is False
             assert client.post("/config/peers/aliases", json=dict(edit, enabled=True)).is_success
+            attachment = tmp_path / "sample.bin"
+            attachment.write_bytes(b"peer snapshot")
             for topic in ("two", "one"):
-                response = client.post("/chat", json=dict(agent="echo_remote", topic=topic, message="next"))
+                response = client.post("/chat", json=dict(agent="echo_remote", topic=topic, message="next",
+                    attached_paths=[str(attachment)] if topic == "two" else []))
                 assert "next" in response.text, response.text
+            staged = Path((tmp_path / str(remote) / "snapshot-path").read_text())
+            assert staged.name == attachment.name and staged != attachment
+            wait_for(lambda: not staged.exists())
+            assert attachment.read_bytes() == b"peer snapshot"
+            wait_for(lambda: not rows(local, "SELECT 1 FROM remote_turns WHERE json_type(payload,'$.attachments') IS NOT NULL"))
             sessions = rows(remote, "SELECT session_id FROM chat_messages WHERE role='assistant' ORDER BY id")
             assert sessions[0] == sessions[2] != sessions[1]
             uid = rows(remote, "SELECT uid FROM peer_agents WHERE name='testecho'")[0][0]
@@ -1613,3 +1627,23 @@ def test_flow_sequence_grant_rejects_changed_agent_settings(tmp_path, monkeypatc
         config["model"] = "original"
         runtime.fingerprint = "second"
         assert peer_sequences.owner(conn, parent) is None
+
+
+def test_peer_attachment_validation(tmp_path, monkeypatch):
+    from agent import peer_attachments as files
+
+    monkeypatch.setattr(files, "MAX_BYTES", 3)
+    path = tmp_path / "data"
+    path.write_bytes(b"ab")
+    with pytest.raises(ValueError):
+        files.snapshot([path, path])
+    snapshot = files.snapshot([path])
+    path.write_bytes(b"c")
+    snapshot.extend(files.snapshot([path]))
+    directory, paths = files.stage(snapshot)
+    with directory:
+        assert [Path(p).read_bytes() for p in paths] == [b"ab", b"c"]
+    for invalid in (snapshot * 2, [{"name": "../escape", "data": ""}],
+                    [{"name": "invalid", "data": "!"}], []):
+        with pytest.raises(ValueError):
+            files.stage(invalid)

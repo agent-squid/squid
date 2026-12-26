@@ -1393,7 +1393,8 @@ async def _prepare_chat_turn(
         watched = source == "watch" and watch_run_id
         if ((source != "human" and not member and not watched) or peer_roots is not None or native_shell
                 or _is_backend_native_chat_command(message) or task_workspace is not None or task_id
-                or override_cwd or attached_paths or (flow_run_id and not flow_route)):
+                or override_cwd or (attached_paths and (source != "human" or watch_run_id or flow_run_id))
+                or (flow_run_id and not flow_route)):
             return JSONResponse({"error": "remote_requires_standalone_prompt"}, status_code=403)
         endpoint = agent_config["destination"]
         try:
@@ -1613,6 +1614,14 @@ async def _prepare_chat_turn(
                 "msg_id": blocked_asst_id,
             }, status_code=409)
 
+    attachments = None
+    if remote and attached_paths:
+        from .peer_attachments import snapshot
+        try:
+            attachments = await asyncio.to_thread(snapshot, attached_paths)
+        except (OSError, RuntimeError, ValueError) as exc:
+            return JSONResponse({"error": "remote_attachment_failed", "detail": str(exc)}, status_code=400)
+
     memory_revision: Optional[str] = None
     memory_data_for_prompt: Optional[dict] = None
     if not remote and not native_backend_command and include_topic_memory:
@@ -1715,7 +1724,7 @@ async def _prepare_chat_turn(
     if prefix_blocks:
         effective_message = "\n\n".join(prefix_blocks + [message])
 
-    if attached_paths and not native_shell:
+    if attached_paths and not native_shell and not remote:
         effective_message = "\n\n".join([
             effective_message,
             "Files:\n" + "\n".join(f"- {path}" for path in attached_paths),
@@ -1736,7 +1745,8 @@ async def _prepare_chat_turn(
         peer_dispatch = (endpoint, revision(endpoint, pairing), "watch" if watch_run_id else "flow")
     elif remote:
         remote_squid.register(asst_msg_id, resolved_agent, endpoint, topic, effective_message, adhoc,
-                              context_history, pairing, loop=(loop_passes, message) if loop_passes else None)
+                              context_history, pairing, attachments=attachments,
+                              loop=(loop_passes, message) if loop_passes else None)
 
     if not remote and loop_passes is not None:
         from . import continuations
