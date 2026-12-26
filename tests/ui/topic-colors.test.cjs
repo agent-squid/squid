@@ -29,8 +29,8 @@ test('topic refresh preserves newer edits and omitted roots, and clears removed 
   } });
   await pending;
   assert.deepEqual(colors(), ['#bbbbbb', '#dddddd', '#cccccc']);
-  rows = [{ name: 'project' }];
+  rows = [{ name: 'project' }, { name: 'peer_' + 'a'.repeat(64) }, { name: 'peer_notes' }];
   ctx.invalidateTopicsCache();
-  await ctx._acTopics();
+  assert.deepEqual(await ctx._acTopics(), [rows[0], rows[2]]);
   assert.deepEqual(colors(), [undefined, undefined, '#cccccc']);
 });

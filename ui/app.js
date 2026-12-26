@@ -1823,6 +1823,7 @@ function parseOriginBroadcast(route) {
 }
 
 function setTopicChip(topic, agent, adhoc = false, lookback = 0, opts = {}) {
+  if (isPeerLane(topic)) return;
   editingExpandedSlug = false;
   expandedSlugEditToken++;
   const chainTarget = opts.chainTarget || null;
@@ -2435,14 +2436,21 @@ function parseInput(text) {
 // ── topic tag helper (colored, clickable) ──────────────────────────────────────
 
 function makeTopicTag(topic, agent, { clickable = false, adhoc = false, lookback = 0, backend = null, loopPasses = null } = {}) {
+  const remote = isPeerLane(topic);
+  if (remote) clickable = false;
   const wrap = document.createElement('span');
   wrap.className = 'topic-tag' + (clickable ? ' clickable' : '');
 
-  const tSpan = document.createElement('span');
-  tSpan.className = 'tag-topic';
-  tSpan.textContent = '#' + topic;
-  applyTopicColor(tSpan);
-  wrap.appendChild(tSpan);
+  if (remote) {
+    wrap.append('Remote\u00a0');
+    wrap.title = 'Reply from the originating Squid';
+  } else {
+    const tSpan = document.createElement('span');
+    tSpan.className = 'tag-topic';
+    tSpan.textContent = '#' + topic;
+    applyTopicColor(tSpan);
+    wrap.appendChild(tSpan);
+  }
 
   if (agent) {
     const aSpan = document.createElement('span');
@@ -4027,6 +4035,8 @@ function promptHistoryAutocompleteItems(entries) {
 }
 
 function parseHistoryRouteTarget(route) {
+  const topic = String(route || '').match(new RegExp(`^#(${TOPIC_SLUG_SRC})`))?.[1];
+  if (isPeerLane(topic?.toLowerCase())) return null;
   const loop = parseLoopRoute(route);
   if (loop) return loop;
   const chain = parseRouteChain(route);
@@ -18383,6 +18393,11 @@ let acPreviewObserver = null;
 
 function invalidateTopicsCache() { _topicsCache = null; }
 
+// Matches remote_squid.peer_lane. Only the originating peer can send here.
+function isPeerLane(topic) {
+  return /^peer_[0-9a-f]{64}$/.test(topic);
+}
+
 async function _acTopics() {
   if (_topicsCache) return _topicsCache;
   try {
@@ -18391,7 +18406,7 @@ async function _acTopics() {
     if (response.ok) {
       const topics = await response.json();
       if (Array.isArray(topics)) {
-        _topicsCache = topics;
+        _topicsCache = topics.filter(row => !isPeerLane(row.name));
         // Autocomplete omits hidden topics. Only update roots in this response,
         // and preserve memory edits made while the request was in flight.
         for (const row of topics) {
@@ -18401,7 +18416,7 @@ async function _acTopics() {
           else topicColors.delete(root);
         }
         refreshTopicColors();
-        return topics;
+        return _topicsCache;
       }
     }
   } catch { /* A later lookup can retry. */ }
@@ -22352,6 +22367,7 @@ function addDeepDiveButton(bubbleEl, topic, agent, adhoc, statsEl, msgId, timest
 }
 
 function addReplyButton(bubbleEl, topic, agent, adhoc) {
+  if (isPeerLane(topic)) return;
   if (bubbleEl.querySelector('.msg-reply-btn')) return;
   bubbleEl.classList.add('has-reply-btn');
   const btn = document.createElement('button');
@@ -25877,7 +25893,7 @@ Promise.all([historyBootstrapSettled, bootBannerSettled]).then(() => {
 }).catch(() => {});
 try {
   const saved = composerDraft ? composerDraft.chip : readHistoryStorage('squid_sticky_chip', null);
-  if (saved?.topic) {
+  if (saved?.topic && !isPeerLane(saved.topic)) {
     setTopicChip(saved.topic, saved.agent || null, saved.adhoc || false, saved.lookback || 0, {
       loopRoute: saved.loopRoute,
       route: saved.route,
