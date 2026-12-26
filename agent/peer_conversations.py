@@ -1,9 +1,46 @@
 """Execution-host identity and explicit transcript membership for shared chats."""
+import hashlib
+import json
 import re
 import secrets
 
 from . import stats_db as db
 from .topics import normalize_topic_slug
+
+
+def label_suffix(label):
+    return re.sub("[^a-z0-9_]+", "_", label.lower()).strip("_") or "remote"
+
+
+def opaque_lane(peer, agent, topic, uid=None):
+    key = [peer, agent, topic]
+    if uid:
+        key.append(uid)
+    return "peer_" + hashlib.sha256(json.dumps(key).encode()).hexdigest()
+
+
+def display_topic(conn, peer, agent, topic, uid, label):
+    # Isolated requests have no origin epoch. Only reuse a reserved name
+    # when the conversation is unambiguous across origin resets.
+    rows = conn.execute("""SELECT topic FROM peer_conversations
+        WHERE peer=? AND agent=? AND origin_topic=? AND agent_uid=? LIMIT 2""",
+        (peer, agent, topic, uid)).fetchall()
+    return rows[0]["topic"] if len(rows) == 1 else f"{topic}.{label_suffix(label)}"
+
+
+def backfill_labels(conn):
+    # Older isolated turns kept only the hash. Match known shared origins
+    # using the same agent incarnation rules as admission.
+    for row in conn.execute("""SELECT c.*, a.legacy_lane FROM peer_conversations c
+            JOIN peer_agents a ON a.uid=c.agent_uid AND a.name=c.agent
+            GROUP BY c.peer,c.agent,c.origin_topic,c.agent_uid HAVING count(*)=1"""):
+        lane = opaque_lane(row["peer"], row["agent"], row["origin_topic"],
+                           None if row["legacy_lane"] else row["agent_uid"])
+        conn.execute("""INSERT INTO peer_lane_labels
+            SELECT ?, ? WHERE EXISTS (SELECT 1 FROM chat_messages WHERE topic=?)
+            ON CONFLICT(lane) DO UPDATE SET display_topic=excluded.display_topic
+            WHERE display_topic<>excluded.display_topic""",
+            (lane, row["topic"], lane))
 
 
 def reserve(peer, origin_epoch, origin_topic, agent, agent_uid, label):
@@ -12,7 +49,7 @@ def reserve(peer, origin_epoch, origin_topic, agent, agent_uid, label):
             r"[0-9a-f]{64}", origin_epoch):
         raise PermissionError
     topic = normalize_topic_slug(origin_topic)
-    suffix = re.sub("[^a-z0-9_]+", "_", label.lower()).strip("_") or "remote"
+    suffix = label_suffix(label)
     with db._connection() as conn:
         conn.execute("BEGIN IMMEDIATE")
         row = conn.execute("""SELECT * FROM peer_conversations WHERE peer=? AND origin_epoch=?

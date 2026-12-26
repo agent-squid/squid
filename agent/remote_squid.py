@@ -256,10 +256,7 @@ async def _admit(peer, payload, grant, token, recheck, digest, sequence, name):
                             (peer, rid, digest)).rowcount:
             raise PermissionError
     # Reserve before admission. Ambiguous starts require reconciliation.
-    lane_key = [peer, agent, topic]
-    if uid and not incarnation["legacy_lane"]:
-        lane_key.append(uid)
-    lane = "peer_" + hashlib.sha256(json.dumps(lane_key).encode()).hexdigest()
+    lane = shared.opaque_lane(peer, agent, topic, None if incarnation.get("legacy_lane") else uid)
     roots = (grant or {}).get("roots", {}).get(agent, [])
     if sharing:
         from .memory import topic_memory_squid_config
@@ -268,6 +265,12 @@ async def _admit(peer, payload, grant, token, recheck, digest, sequence, name):
         link = shared.reserve(peer, payload["origin_epoch"], topic, agent, uid, shared.peer_label(peer))
         lane = link["topic"]
         roots = shared.execution_roots(lane, agent)
+    elif token and (grant is None or name):
+        label = shared.peer_label(peer) if grant is None else name
+        with db._connection() as conn:
+            conn.execute("""INSERT INTO peer_lane_labels VALUES (?,?)
+                            ON CONFLICT(lane) DO UPDATE SET display_topic=excluded.display_topic""",
+                         (lane, shared.display_topic(conn, peer, agent, topic, uid, label)))
     prepared = await server._prepare_chat_turn(message=message, topic=lane, agent=agent,
                                                include_topic_memory=sharing,
                                                adhoc=payload["adhoc"], source="peer", peer_provider=payload["provider"],

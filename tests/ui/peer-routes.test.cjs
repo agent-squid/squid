@@ -27,6 +27,7 @@ test('remote messages show the agent without a selectable topic or reply button'
       appendChild(child) { this.children.push(child.textContent); },
     }) },
     setAgentSlugColor() {},
+    applyTopicColor() {},
   });
   vm.runInContext(section('function isPeerLane(', 'async function _acTopics(') +
     section('function makeTopicTag(', 'function makeBroadcastRouteTag(') +
@@ -34,5 +35,10 @@ test('remote messages show the agent without a selectable topic or reply button'
   const tag = ctx.makeTopicTag(lane, 'codex', { clickable: true });
   assert.equal(tag.className, 'topic-tag');
   assert.equal(tag.children.join('').replace(/\s/g, ' '), 'Remote @codex');
+  const loop = ctx.makeTopicTag(lane, 'cope', {
+    displayTopic: 'squid.tribe_mbp', clickable: true, loopPasses: 2,
+  });
+  assert.equal(loop.className, 'topic-tag');
+  assert.equal(loop.children.join(''), '#squid.tribe_mbp@cope*2');
   ctx.addReplyButton({}, lane, 'codex', false);
 });

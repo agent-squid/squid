@@ -186,6 +186,9 @@ _TABLES = [
         remote_topic TEXT NOT NULL, PRIMARY KEY(epoch,id),
         UNIQUE(principal,agent_uid,topic)
     )""",
+    """CREATE TABLE IF NOT EXISTS peer_lane_labels (
+        lane TEXT PRIMARY KEY, display_topic TEXT NOT NULL
+    )""",
     """CREATE TABLE IF NOT EXISTS peer_conversations (
         id TEXT PRIMARY KEY, peer TEXT NOT NULL, origin_epoch TEXT NOT NULL,
         origin_topic TEXT NOT NULL, agent TEXT NOT NULL, agent_uid TEXT NOT NULL,
@@ -1284,6 +1287,8 @@ def init_db() -> None:
         conn.execute("""INSERT INTO peer_agents(name,uid,legacy_lane)
             SELECT name,lower(hex(randomblob(16))),1 FROM agents
             WHERE name NOT IN (SELECT name FROM peer_agents)""")
+        from .peer_conversations import backfill_labels
+        backfill_labels(conn)
         if "flow_pin" not in _table_columns(conn, "peer_sequence_grants"):
             conn.execute("ALTER TABLE peer_sequence_grants ADD COLUMN flow_pin TEXT")
         if "agent_uid" not in _table_columns(conn, "remote_turns"):
@@ -2077,6 +2082,15 @@ def _flow_route_filter_clause(flow_route: str, msg_alias: str = "m") -> tuple[st
 def _route_from_handoff_prompt(prompt: Optional[str]) -> Optional[str]:
     match = re.search(r"(?:^|\n)Route:\s*(#\w+@\w+!?>@\w+!?)(?:\s|$)", prompt or "")
     return match.group(1) if match else None
+
+
+def _attach_history_routes(conn, row):
+    row["flow_route"] = _infer_origin_flow_route(conn, row)
+    if (row["topic"] or "").startswith("peer_"):
+        label = conn.execute("SELECT display_topic FROM peer_lane_labels WHERE lane=?",
+                             (row["topic"],)).fetchone()
+        if label:
+            row["display_topic"] = label[0]
 
 
 def _infer_origin_flow_route(conn: sqlite3.Connection, row: dict) -> Optional[str]:
@@ -2913,7 +2927,7 @@ def get_messages_flat(topic: Optional[str] = None, agent: Optional[str] = None,
         )
         raw_items = [dict(r) for r in rows]
         for row in raw_items:
-            row["flow_route"] = _infer_origin_flow_route(conn, row)
+            _attach_history_routes(conn, row)
 
     items = []
     for row in raw_items:
@@ -2987,7 +3001,7 @@ def _history_rows(conn: sqlite3.Connection, where: str, params: list,
     items = []
     for r in rows:
         row = dict(r)
-        row["flow_route"] = _infer_origin_flow_route(conn, row)
+        _attach_history_routes(conn, row)
         _attach_turn_stats(row)
         items.append(row)
     return items
@@ -3169,7 +3183,7 @@ def get_history_items_by_ids(ids: list[int], bookmarked: bool = False, marked_ba
         items = []
         for r in rows:
             row = dict(r)
-            row["flow_route"] = _infer_origin_flow_route(conn, row)
+            _attach_history_routes(conn, row)
             _attach_turn_stats(row)
             items.append(row)
         return items

@@ -2435,19 +2435,19 @@ function parseInput(text) {
 
 // ── topic tag helper (colored, clickable) ──────────────────────────────────────
 
-function makeTopicTag(topic, agent, { clickable = false, adhoc = false, lookback = 0, backend = null, loopPasses = null } = {}) {
+function makeTopicTag(topic, agent, { displayTopic = null, clickable = false, adhoc = false, lookback = 0, backend = null, loopPasses = null } = {}) {
   const remote = isPeerLane(topic);
   if (remote) clickable = false;
   const wrap = document.createElement('span');
   wrap.className = 'topic-tag' + (clickable ? ' clickable' : '');
 
-  if (remote) {
+  if (remote) wrap.title = 'Reply from the originating Squid';
+  if (remote && !displayTopic) {
     wrap.append('Remote\u00a0');
-    wrap.title = 'Reply from the originating Squid';
   } else {
     const tSpan = document.createElement('span');
     tSpan.className = 'tag-topic';
-    tSpan.textContent = '#' + topic;
+    tSpan.textContent = '#' + (remote ? displayTopic : topic);
     applyTopicColor(tSpan);
     wrap.appendChild(tSpan);
   }
@@ -7135,7 +7135,7 @@ async function sendMessage(text, opts = {}) {
   thinkingHeader.className = 'response-header';
   const thinkingHeaderText = document.createElement('span');
   thinkingHeaderText.className = 'response-header-text';
-  let thinkingHeaderTag = makeTopicTag(topic, agent, { clickable: true, adhoc, lookback });
+  let thinkingHeaderTag = makeTopicTag(topic, agent, { clickable: true, adhoc, lookback, loopPasses: parsed.loopPasses });
   thinkingHeaderText.appendChild(thinkingHeaderTag);
   thinkingHeaderText.appendChild(document.createTextNode('  '));
   const { promptToggle: thinkingPromptToggle, promptFullDiv: thinkingPromptFullDiv } = makeHistoryPromptToggle(message);
@@ -7370,7 +7370,7 @@ async function sendMessage(text, opts = {}) {
   if (agent) bubble.dataset.agent = agent;
   const responseHeader = document.createElement('div');
   responseHeader.className = 'response-header';
-  let responseHeaderTag = makeTopicTag(topic, agent, { clickable: true, adhoc, lookback });
+  let responseHeaderTag = makeTopicTag(topic, agent, { clickable: true, adhoc, lookback, loopPasses: parsed.loopPasses });
   const headerText = document.createElement('span');
   headerText.className = 'response-header-text';
   headerText.appendChild(responseHeaderTag);
@@ -8327,10 +8327,10 @@ async function sendMessage(text, opts = {}) {
               const metaRuntime = runtimeRef(meta.harness || '', meta.provider || null);
               applyResolvedQuotaProvider(meta);
               const resolvedAdhoc = adhoc; // server echoes back what we sent; use closure as reliable source
-              const newTag = makeTopicTag(topic, resolvedAgent, { adhoc: resolvedAdhoc, clickable: true, lookback, backend: metaRuntime || null });
+              const newTag = makeTopicTag(topic, resolvedAgent, { adhoc: resolvedAdhoc, clickable: true, lookback, backend: metaRuntime || null, loopPasses: parsed.loopPasses });
               responseHeaderTag.replaceWith(newTag);
               responseHeaderTag = newTag;
-              const newThinkingTag = makeTopicTag(topic, resolvedAgent, { adhoc: resolvedAdhoc, clickable: true, lookback, backend: metaRuntime || null });
+              const newThinkingTag = makeTopicTag(topic, resolvedAgent, { adhoc: resolvedAdhoc, clickable: true, lookback, backend: metaRuntime || null, loopPasses: parsed.loopPasses });
               thinkingHeaderTag.replaceWith(newThinkingTag);
               thinkingHeaderTag = newThinkingTag;
               // Flow/broadcast user bubbles show the full live route, not
@@ -10351,7 +10351,7 @@ function appendHistoryItem(item, container) {
   const asstHeader = document.createElement('div');
   asstHeader.className = 'response-header';
   const asstLabel = item.agent || item.backend;
-  const asstTag = makeTopicTag(item.topic || 'default', asstLabel, { clickable: true, adhoc: !!item.adhoc, lookback: lb, backend: item.backend || null, loopPasses: item.loop_passes });
+  const asstTag = makeTopicTag(item.topic || 'default', asstLabel, { displayTopic: item.display_topic, clickable: true, adhoc: !!item.adhoc, lookback: lb, backend: item.backend || null, loopPasses: item.loop_passes });
   const asstHeaderText = document.createElement('span');
   asstHeaderText.className = 'response-header-text';
   asstHeaderText.appendChild(asstTag);
@@ -10609,6 +10609,7 @@ function makeWipBubble(item) {
   content.className = 'thinking-live';
   const asstLabel = item.agent || item.backend || '';
   headerText.appendChild(makeTopicTag(item.topic || 'default', asstLabel, {
+    displayTopic: item.display_topic,
     clickable: true,
     adhoc: !!item.adhoc,
     lookback: item.stats?.lookback ?? 0,

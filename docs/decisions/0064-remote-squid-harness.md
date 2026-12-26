@@ -217,6 +217,16 @@ UID. Reserve an execution topic using the normalized key label as suffix,
 inserting a numeric component before it on collision. Persist the opaque
 conversation ID on both hosts. Keep pre-upgrade sessions on their old lanes.
 
+For isolated turns (including loops, their continuations and ad hoc
+requests), keep the opaque execution lane private. In execution-host chat
+headers show the origin topic and normalized peer label, for example
+`#squid.tribe_mbp@cope*2`. Preserve pass and ad hoc markers. Preserve the
+reserved numeric component when a single shared conversation matches.
+Multiple origin epochs make historical recovery ambiguous. This label
+does not confer shared conversation membership, local reply access, or
+session reuse. Never use it as a composer target. Older turns without a
+recoverable origin display `Remote @agent`.
+
 The execution host queues both authors through the same topic and agent
 FIFO. It evaluates desktop memory, code roots and provider policy at the
 dotted topic. The initiating host independently authorizes its own outbound

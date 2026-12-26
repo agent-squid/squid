@@ -241,3 +241,30 @@ async def test_remote_root_decision(tmp_path, monkeypatch):
         await setup("memory_write", content="invalid")
     with pytest.raises(PermissionError):
         await setup("check")
+
+
+@pytest.mark.parametrize("collision", [False, True])
+def test_opaque_history_recovers_display_only_route(tmp_path, monkeypatch, collision):
+    monkeypatch.setattr(db, "_DB_PATH", tmp_path / "test.db")
+    db.init_db()
+    with db._connection() as conn:
+        conn.execute("INSERT INTO agents(name,harness) VALUES ('cope','pi')")
+    uid = db.peer_agent("cope")["uid"]
+    if collision:
+        with db._connection() as conn:
+            conn.execute("INSERT INTO topics(topic) VALUES ('squid.tribe_mbp')")
+    shared.reserve("key", "a" * 64, "squid", "cope", uid, "Tribe MBP")
+    expected = "squid.1.tribe_mbp" if collision else "squid.tribe_mbp"
+    with db._connection() as conn:
+        assert shared.display_topic(conn, "key", "cope", "squid", uid, "Tribe MBP") == expected
+    lane = shared.opaque_lane("key", "cope", "squid", uid)
+    with db._connection() as conn:
+        if collision:
+            conn.execute("INSERT INTO peer_lane_labels VALUES (?, 'squid.tribe_mbp')", (lane,))
+        mid = conn.execute("""INSERT INTO chat_messages(topic,agent,role)
+            VALUES (?,'cope','assistant')""", (lane,)).lastrowid
+    db.init_db()
+    item = db.get_history_items_by_ids([mid])[0]
+    assert item["topic"] == lane
+    assert item["display_topic"] == expected
+    assert shared.lookup(lane) is None

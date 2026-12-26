@@ -5587,10 +5587,12 @@ test('the original loop prompt keeps its pass count in live chat and history', a
   await chat.intercepted;
   const original = page.locator('.msg.user .topic-tag');
   await expect(original).toContainText('#squid@claude*3');
+  await expect(page.locator('.msg-thinking .response-header-text .topic-tag')).toContainText('#squid@claude*3');
   await chat.fulfill(sse(META, { data: 'Reviewed.' }, STATS, DONE));
   await expect(page.getByText('Reviewed.', { exact: true })).toBeVisible();
   await expect(original).toContainText('#squid@claude*3');
 
+  await expect(page.locator('.msg.assistant:not(.msg-thinking) .response-header-text .topic-tag')).toContainText('#squid@claude*3');
   await page.route('**/history**', route => route.fulfill({ json: {
     items: [{
       id: 1, topic: 'squid', agent: 'claude', prompt: 'review this', content: 'Reviewed.',
