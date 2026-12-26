@@ -5641,7 +5641,9 @@ button[data-btn] {
   padding: 0.35rem 0.7rem;
 }
 button[data-btn="primary"] { background: var(--accent-fill); color: var(--on-accent, var(--bg)); }
-button[data-btn="primary"]:enabled:hover { background: var(--accent-fill-hover); }
+@media (hover: hover) {
+  button[data-btn="primary"]:enabled:hover { background: var(--accent-fill-hover); }
+}
 button[data-btn="secondary"] { background: var(--surface-2); color: var(--text); }
 button[data-btn="secondary"]:enabled:hover { background: var(--raised); }
 button[data-btn="neutral"]:enabled:hover { color: var(--text); background: var(--surface-2); }
