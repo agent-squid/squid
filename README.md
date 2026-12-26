@@ -553,6 +553,16 @@ again before each step. Peer credentials cannot schedule future runs,
 request host Git or publication steps, route work or search host history.
 The initiating host only records the transcript.
 
+### Sequential prompt loops
+
+Use `#squid@cope*2 review and fix` for up to two passes in the regular
+session. Use `#squid@cope!*2 review and fix` for a fresh review on each
+pass. Each pass waits for the previous pass to succeed and sync, so the
+next review sees the updated files. Fresh passes receive the original
+prompt and any selected starting context without the previous answers.
+The same rules apply to remote aliases. A failure, cancellation, or explicit
+early stop ends the loop.
+
 ### Remote loops, Flows and Watches
 
 Prompt loops, Flow members and Watch agents can use remote aliases. The

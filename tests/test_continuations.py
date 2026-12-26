@@ -2311,7 +2311,7 @@ def test_prompt_loop_sync_failure_overrides_completion(setup):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize('runner_error', [None, 'Runner is unavailable'])
-async def test_adhoc_prompt_loop_replays_frozen_context_on_fallback(setup, monkeypatch, runner_error):
+async def test_adhoc_prompt_loop_starts_fresh_with_only_frozen_context(setup, monkeypatch, runner_error):
     from types import SimpleNamespace
     from agent import server
 
@@ -2336,7 +2336,7 @@ async def test_adhoc_prompt_loop_replays_frozen_context_on_fallback(setup, monke
     assert db.get_message(origin)['loop_passes'] == 2
     assert db.get_history_items_by_ids([origin])[0]['loop_passes'] == 2
     token = store.mint(origin)
-    db.update_assistant_message(origin, 'Pass one', None, 'done')
+    db.update_assistant_message(origin, 'Pass one', 'must-not-resume', 'done')
     store.complete(origin, True, 'completed_and_synced')
     db.update_assistant_message(selected, 'Edited after submission', None, 'done')
 
@@ -2345,11 +2345,13 @@ async def test_adhoc_prompt_loop_replays_frozen_context_on_fallback(setup, monke
             assert kwargs['resume_session_id'] is None
             assert kwargs['adhoc'] is True
             assert [entry['content'] for entry in kwargs['context_history']] == [
-                'Selected history', 'Original selection', 'Fix the bug', 'Pass one',
+                'Selected history', 'Original selection',
             ]
             assert store.LOOP_INSTRUCTIONS in kwargs['prompt']
             child = kwargs['msg_id']
             assert db.get_message(child)['loop_passes'] is None
+            item = db.get_history_items_by_ids([child])[0]
+            assert (item['loop_pass'], item['loop_passes'], item['loop_adhoc']) == (2, 2, True)
             out = asyncio.Queue()
             if runner_error:
                 out.put_nowait({'_error': runner_error})

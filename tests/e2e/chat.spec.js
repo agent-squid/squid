@@ -5587,21 +5587,26 @@ test('the original loop prompt keeps its pass count in live chat and history', a
   await chat.intercepted;
   const original = page.locator('.msg.user .topic-tag');
   await expect(original).toContainText('#squid@claude*3');
-  await expect(page.locator('.msg-thinking .response-header-text .topic-tag')).toContainText('#squid@claude*3');
+  await expect(page.locator('.msg-thinking .response-header-text .topic-tag')).toContainText('#squid@claude*3 · 1/3');
   await chat.fulfill(sse(META, { data: 'Reviewed.' }, STATS, DONE));
   await expect(page.getByText('Reviewed.', { exact: true })).toBeVisible();
   await expect(original).toContainText('#squid@claude*3');
 
-  await expect(page.locator('.msg.assistant:not(.msg-thinking) .response-header-text .topic-tag')).toContainText('#squid@claude*3');
+  await expect(page.locator('.msg.assistant:not(.msg-thinking) .response-header-text .topic-tag')).toContainText('#squid@claude*3 · 1/3');
   await page.route('**/history**', route => route.fulfill({ json: {
     items: [{
+      id: 2, topic: 'squid', agent: 'claude', prompt: 'review this', content: 'Second review.',
+      status: 'done', timestamp: '2026-12-10T12:01:00Z', loop_passes: 3, loop_pass: 2,
+      source: 'continuation', adhoc: true, loop_adhoc: false,
+    }, {
       id: 1, topic: 'squid', agent: 'claude', prompt: 'review this', content: 'Reviewed.',
       status: 'done', timestamp: '2026-12-10T12:00:00Z', loop_passes: 3,
     }],
     has_more: false,
   } }));
   await page.reload();
-  await expect(page.locator('.history-item .response-header-text .topic-tag')).toContainText('#squid@claude*3');
+  await expect(page.locator('.history-item[data-msg-id="1"] .response-header-text .topic-tag')).toContainText('#squid@claude*3 · 1/3');
+  await expect(page.locator('.history-item[data-msg-id="2"] .response-header-text .topic-tag')).toContainText('#squid@claude*3 · 2/3');
 });
 
 test('remote Claude login uses the selected alias for slash command and retry', async ({ page }) => {

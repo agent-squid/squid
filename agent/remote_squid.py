@@ -311,7 +311,13 @@ async def _admit(peer, payload, grant, token, recheck, digest, sequence, name):
         try:
             scope = continuations.capture_scope(prepared["code_roots"], prepared["configured_cwd"])
             scope["peer_loop"] = loop_pin(config, runtime)
-            continuations.register_loop(mid, payload["loop_prompt"], passes, scope, [])
+            # The sender flattens selected context before the original prompt.
+            # Freeze that prefix only, never a previous pass's answer.
+            frozen = []
+            suffix = "\n\n" + payload["loop_prompt"]
+            if payload["adhoc"] and message.endswith(suffix):
+                frozen = [dict(role="user", content=message[:-len(suffix)])]
+            continuations.register_loop(mid, payload["loop_prompt"], passes, scope, frozen)
         except PermissionError:
             db.mark_assistant_cancelled(mid, "Remote loop registration denied")
             raise StartRefused("Remote loop registration denied") from None

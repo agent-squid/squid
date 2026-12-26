@@ -189,7 +189,11 @@ changes during admission. The worker checks the admitted runtime fingerprint
 when it dequeues the request and again before launch, even without a topic
 provider policy. Loops require a sequence-capable peer and a
 one-shot agent. The execution host runs the passes under the peer owner.
-Each pass inherits a local digest of the admitted settings and the runtime
+Peer ownership preserves the submitted loop mode. Regular passes use
+the peer lane's normal session and queue. Each explicit ad hoc pass starts
+fresh with the original selected context. Passes always wait for successful
+completion and sync. Both hosts show the requested loop suffix and pass
+position on each response. Each pass inherits a local digest of the admitted settings and the runtime
 fingerprint. A changed or missing pin blocks further passes, including
 after restart.
 

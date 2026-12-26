@@ -117,10 +117,12 @@ def mirror(parent, step):
                 'SELECT 1 FROM remote_turns WHERE epoch=? AND remote_id=?', (row['epoch'], step['id'])).fetchone()):
             raise PermissionError
         lane = row['topic'], row['agent']
-        uid = conn.execute("""INSERT INTO chat_messages(topic,agent,role,source,content,status,reply_to)
-            VALUES(?,?,'user','continuation',?,'done',?)""", (*lane, step['prompt'], parent)).lastrowid
+        payload = json.loads(row['payload'])
+        adhoc = payload['adhoc'] if payload.get('loop_passes') else True
+        uid = conn.execute("""INSERT INTO chat_messages(topic,agent,role,source,content,status,reply_to,adhoc)
+            VALUES(?,?,'user','continuation',?,'done',?,?)""", (*lane, step['prompt'], parent, adhoc)).lastrowid
         mid = conn.execute("""INSERT INTO chat_messages(topic,agent,role,source,status,reply_to,adhoc)
-            VALUES(?,?,'assistant','continuation','pending',?,1)""", (*lane, uid)).lastrowid
+            VALUES(?,?,'assistant','continuation','pending',?,?)""", (*lane, uid, adhoc)).lastrowid
         conn.execute("""INSERT INTO remote_turns(msg_id,endpoint,principal,payload,remote_id,epoch,
             reporting_prefix,parent_id,depth,cancel,agent_uid) SELECT ?,endpoint,principal,payload,?,epoch,
             reporting_prefix,msg_id,depth+1,cancel,agent_uid FROM remote_turns WHERE msg_id=?""", (mid, step['id'], parent))

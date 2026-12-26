@@ -1040,8 +1040,10 @@ async def dispatch(row, dispatcher):
     prompt += '\nReport completed actions and any failures.'
     if row['mode'] == 'backing_git':
         prompt += ' If commit succeeds and push fails, report both.'
-    island = bool(origin['adhoc']) or owner['kind'] != 'human'
-    history = await asyncio.to_thread(_sequence_history, row) if island else None
+    # Loop passes inherit the requested mode even under a peer owner.
+    loop = bool(row['loop_passes'])
+    island = bool(origin['adhoc']) or (not loop and owner['kind'] != 'human')
+    history = await asyncio.to_thread(_sequence_history, row) if island and not loop else None
     from .task_workspaces import for_turn
     task = await asyncio.to_thread(for_turn, row['parent_id'])
     if task and row['mode'] == 'backing_git':
@@ -1074,13 +1076,13 @@ async def dispatch(row, dispatcher):
         await asyncio.to_thread(begin_review, row, prepared['asst_msg_id'])
     if island:
         # Ad hoc dispatch skips both regular-session lookup and publication.
-        # Resume only the immediately preceding turn in this sequence.
-        prepared['resume_session_id'] = parent.get('session_id')
+        # Only non-loop sequences resume their private predecessor.
+        prepared['resume_session_id'] = None if loop else parent.get('session_id')
         if row['loop_passes']:
             with _connection() as conn:
                 root = conn.execute('SELECT loop_history_json FROM continuations WHERE parent_id=?',
                                     (row['origin_parent_id'],)).fetchone()
-            history = json.loads(root['loop_history_json']) + history
+            history = json.loads(root['loop_history_json'])
         prepared['context_history'] = history
     actual = capture_scope(prepared['code_roots'], prepared['configured_cwd'])
     if not await asyncio.to_thread(scope_matches, row, actual):

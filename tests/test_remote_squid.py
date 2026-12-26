@@ -106,10 +106,16 @@ async def scripted(prompt, **kw):
         return
     if 'loop-check' in prompt:
         assert token
+        fresh = 'fresh-loop-check' in prompt
+        assert kw['adhoc'] == fresh
         if 'Continuation of response #' in prompt:
+            if fresh:
+                assert not kw.get('resume_session_id') and not kw['history']
+            else:
+                assert kw.get('resume_session_id') == 'loop-session'
             c.result(token, {'success': True, 'continue': False})
         yield 'loop answer'
-        yield {'_stats': {'input_tokens': 17, 'output_tokens': 8}}
+        yield {'_stats': {'session_id': 'loop-session', 'input_tokens': 17, 'output_tokens': 8}}
         return
     if 'flow-check' in prompt and 'Continuation of response #' not in prompt:
         assert token
@@ -313,6 +319,17 @@ uvicorn.main()
                                          "AND role='assistant' AND status='done'") == [(2,)])
             assert rows(remote, "SELECT reason FROM continuations WHERE loop_passes>0") == [('loop_complete',)]
             assert rows(local, "SELECT count(*) FROM continuations") == [(0,)]
+            assert rows(local, "SELECT adhoc FROM chat_messages WHERE topic='passes' AND role='assistant'") == [(0,), (0,)]
+            assert rows(remote, "SELECT m.adhoc FROM chat_messages m JOIN continuations c ON c.child_id=m.id WHERE c.loop_passes>0") == [(0,)]
+            response = client.post("/chat", json=dict(agent="echo_remote", topic="freshpasses",
+                                                       message="fresh-loop-check", adhoc=True, lookback=4, loop_passes=2))
+            assert "loop answer" in response.text
+            wait_for(lambda: rows(local, "SELECT adhoc FROM chat_messages WHERE topic='freshpasses' "
+                                         "AND role='assistant' AND status='done'") == [(1,), (1,)])
+            child = rows(local, "SELECT id FROM chat_messages WHERE topic='freshpasses' "
+                                "AND role='assistant' AND source='continuation'")[0][0]
+            item = client.get("/history/by-ids", params={"ids": child}).json()["items"][0]
+            assert (item["loop_pass"], item["loop_passes"], item["loop_lookback"]) == (2, 2, 4)
             route = "#handoff@echo_remote>@desk_testreview"
             response = client.post("/chat", json=dict(agent="echo_remote", topic="handoff", message="flow-check",
                                                        flow_route=route))

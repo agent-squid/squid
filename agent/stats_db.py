@@ -2086,6 +2086,28 @@ def _route_from_handoff_prompt(prompt: Optional[str]) -> Optional[str]:
 
 def _attach_history_routes(conn, row):
     row["flow_route"] = _infer_origin_flow_route(conn, row)
+    if row.get("source") == "continuation":
+        # The remaining steps are cleared on early stop. Count linked passes
+        # instead so completed headers retain their original position.
+        loop = conn.execute("""WITH RECURSIVE lineage(msg_id, parent_id) AS (
+                SELECT msg_id, parent_id FROM remote_turns WHERE msg_id=?
+                UNION
+                SELECT r.msg_id, r.parent_id FROM remote_turns r JOIN lineage l ON r.msg_id=l.parent_id
+            )
+            SELECT c.loop_passes,
+                1+(SELECT count(*) FROM continuations x WHERE x.origin_parent_id=c.origin_parent_id
+                   AND x.child_id<=c.child_id), origin.adhoc, u.lookback
+            FROM continuations c JOIN chat_messages origin ON origin.id=c.origin_parent_id
+            LEFT JOIN chat_messages u ON u.id=origin.reply_to
+            WHERE c.child_id=? AND c.loop_passes>0
+            UNION ALL
+            SELECT json_extract(payload,'$.loop_passes'), depth+1, json_extract(payload,'$.adhoc'),
+                (SELECT u.lookback FROM lineage l JOIN chat_messages a ON a.id=l.msg_id
+                 JOIN chat_messages u ON u.id=a.reply_to WHERE l.parent_id IS NULL)
+            FROM remote_turns WHERE msg_id=? AND json_extract(payload,'$.loop_passes')>0""",
+            (row["id"], row["id"], row["id"])).fetchone()
+        if loop:
+            row.update(loop_passes=loop[0], loop_pass=loop[1], loop_adhoc=bool(loop[2]), loop_lookback=loop[3])
     if (row["topic"] or "").startswith("peer_"):
         label = conn.execute("SELECT display_topic FROM peer_lane_labels WHERE lane=?",
                              (row["topic"],)).fetchone()

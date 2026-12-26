@@ -39,10 +39,11 @@ exact set can select it in the cart before sending.
 
 Register the resolved context with the loop and use it on the first pass.
 Changing the cart, filters, or search after submission affects future sends.
-Later passes pick up work from the loop's existing session and never
-recompute the lookback. Ad hoc loops start a private session and keep it
-across passes, with the loop's own history as a fallback if native resumption
-is unavailable. Regular loops follow regular session behavior. See
+Every ad hoc pass starts a fresh session with the frozen starting context.
+Never resume a prior pass or append its transcript. A bare `!` requests no
+automatic lookback. Regular loops follow regular session behavior on both
+hosts. The `*` operator always orders passes sequentially, including when
+`!` allows the loop to run alongside unrelated work. See
 [ADR-0001](0001-resumable-sessions-as-primary-flow.md),
 [ADR-0006](0006-adhoc-notation.md), and
 [ADR-0054](0054-agent-callable-squid-capabilities-and-continuations.md).
@@ -78,7 +79,7 @@ is TBD.
   malformed counts before starting a pass.
 - Submit from filtered or searched history, then change the cart and
   filters. Confirm the loop uses the original selection.
-- Verify ad hoc session continuity across passes and isolation from the
+- Verify each ad hoc pass starts fresh and remains isolated from the
   route's regular session.
 - Verify the total pass limit, failure, cancellation,
   and restart between passes.
