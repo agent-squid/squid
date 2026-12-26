@@ -30,7 +30,7 @@ def server():
     @app.list_tools()
     async def list_tools():
         return [Tool(name=item['name'], description=(
-            'Schedule a one-time local prompt or sequence. Requires the issuing human turn to succeed and sync. '
+            'Schedule a one-time prompt or sequence on the execution host. Requires the issuing human turn to succeed and sync. '
             'Use continuation_list, continuation_show, and continuation_cancel to manage it.'
             if item['name'] == 'schedule_create' else 'Squid turn-scoped ' + item['name'].replace('_', ' ')),
                      inputSchema=item['input_schema']) for item in shared_tools.catalog()]

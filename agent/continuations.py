@@ -193,6 +193,15 @@ def check_execution_scope(msg_id, code_roots, configured_cwd, *, protocol='onesh
         return reason is None
 
 
+def _peer_mode_allowed(owner, mode):
+    # Watch has no sequence grant. Flow grants always pin their runtime.
+    if 'task_id' in owner:
+        return 'flow_runtime' not in owner and mode in {'isolated', 'task_review', 'task_publication'}
+    return mode == 'isolated' or (
+        mode in {'backing_git', 'dependency_sync'} and 'flow_runtime' not in owner and bool(owner.get('roots'))
+    )
+
+
 def authorization_error(conn, row, actual=None):
     row = dict(row)
     if row.get('cancel_requested', 0):
@@ -204,9 +213,9 @@ def authorization_error(conn, row, actual=None):
     clock = owners._service.clock if owner.get('kind') == 'watch' and owners._service else time.time
     if deadline is not None and clock() >= deadline:
         return 'sequence_deadline'
-    if owner['kind'] == 'peer' and row.get('mode') != 'isolated':
+    if owner['kind'] == 'peer' and not _peer_mode_allowed(owner, row.get('mode')):
         return 'owner_mode_not_authorized'
-    if owner['kind'] != 'human' and row.get('mode', 'isolated') not in {'isolated','task_review','task_publication'}:
+    if owner['kind'] not in {'human', 'peer'} and row.get('mode', 'isolated') not in {'isolated','task_review','task_publication'}:
         return 'owner_mode_not_authorized'
     if row.get('mode') == 'dependency_sync':
         from .dependency_sync import validate_scope
@@ -503,11 +512,15 @@ def create(token, body):
         if not owners.valid(conn, credential['owner_json'], topic=parent['topic'], agent=parent['agent']):
             raise PermissionError('continuation_not_authorized')
         owner = json.loads(credential['owner_json'])
-        if owner['kind'] == 'peer' and any(step['mode'] != 'isolated' for step in steps):
+        if owner['kind'] == 'peer' and any(not _peer_mode_allowed(owner, step['mode']) for step in steps):
             raise PermissionError('continuation_not_authorized')
-        if run_at is not None and (owner['kind'] != 'human' or any(step['mode'] != 'isolated' for step in steps)):
+        direct = owner['kind'] == 'human' or (owner['kind'] == 'peer' and 'flow_runtime' not in owner)
+        if run_at is not None and (not direct or any(step['mode'] != 'isolated' for step in steps)):
             raise PermissionError('continuation_not_authorized')
-        if owner['kind'] != 'human' and any(step['mode'] == 'dependency_sync' for step in steps):
+        if (owner['kind'] == 'peer' and steps[-1]['mode'] == 'task_publication'
+                and (len(steps) < 2 or steps[-2]['mode'] != 'task_review')):
+            raise PermissionError('continuation_not_authorized')
+        if not direct and any(step['mode'] == 'dependency_sync' for step in steps):
             raise PermissionError('continuation_not_authorized')
         if any(step['mode'] in {'backing_git','dependency_sync','task_review','task_publication'} for step in steps):
             from . import task_workspaces, task_publication
@@ -626,6 +639,9 @@ def cancel_pending(identifier):
     """Do not stop a child that started after the browser rendered its row."""
     with _connection() as conn:
         conn.execute('BEGIN IMMEDIATE')
+        if identifier.startswith('remote-'):
+            from .peer_sequences import request_schedule_cancel
+            return request_schedule_cancel(conn, identifier)
         row = conn.execute("""SELECT COALESCE(origin_parent_id,parent_id) AS origin
             FROM continuations WHERE id=? AND state IN ('waiting','eligible')
             AND cancel_requested=0""", (identifier,)).fetchone()
@@ -691,6 +707,19 @@ def inspect(token, identifier=None, cancel=False):
         topic = conn.execute('SELECT topic FROM chat_messages WHERE id=?', (parent_id,)).fetchone()
         if topic is None:
             raise PermissionError('continuation_not_authorized')
+        from .peer_sequences import schedules, request_schedule_cancel
+        credential = conn.execute('SELECT owner_json FROM continuation_credentials WHERE digest=?',
+                                  (hashlib.sha256(token.encode()).hexdigest(),)).fetchone()
+        remote = []
+        if credential and json.loads(credential['owner_json'] or '{}').get('kind') == 'human':
+            remote = schedules(conn, topic['topic'])
+        if identifier and identifier.startswith('remote-'):
+            item = next((r for r in remote if r['id'] == identifier), None)
+            if not item or (cancel and not request_schedule_cancel(conn, identifier)):
+                raise ValueError('continuation_not_found')
+            if cancel:
+                item['cancel_requested'] = 1
+            return [item]
         if identifier:
             rows = conn.execute('SELECT * FROM continuations WHERE topic=? AND id=?', (topic['topic'], identifier)).fetchall()
             if not rows:
@@ -700,8 +729,6 @@ def inspect(token, identifier=None, cancel=False):
         from .remote_squid import peer_lane
         if peer_lane(topic['topic']) or conn.execute(
                 'SELECT 1 FROM peer_conversation_turns WHERE msg_id=?', (parent_id,)).fetchone():
-            credential = conn.execute('SELECT owner_json FROM continuation_credentials WHERE digest=?',
-                                      (hashlib.sha256(token.encode()).hexdigest(),)).fetchone()
             rows = [r for r in rows if r['owner_json'] == credential['owner_json']]
             if identifier and not rows:
                 raise ValueError('continuation_not_found')
@@ -710,7 +737,8 @@ def inspect(token, identifier=None, cancel=False):
             # Persist the freeze before queue/process cancellation outside this transaction.
             cancel_sequence(conn, origin, 'cancelled_by_parent')
             rows = conn.execute('SELECT * FROM continuations WHERE COALESCE(origin_parent_id,parent_id)=? ORDER BY created', (origin,))
-        return [{key: row[key] for key in row.keys() if key != 'loop_history_json'} for row in rows]
+        return ([] if identifier else remote) + [
+            {key: row[key] for key in row.keys() if key != 'loop_history_json'} for row in rows]
 
 
 def inspect_result(conn, parent_id):
@@ -1046,12 +1074,15 @@ async def dispatch(row, dispatcher):
     history = await asyncio.to_thread(_sequence_history, row) if island and not loop else None
     from .task_workspaces import for_turn
     task = await asyncio.to_thread(for_turn, row['parent_id'])
+    if owner['kind'] == 'peer' and owner.get('task_id') != (task['id'] if task else None):
+        await asyncio.to_thread(fail, row['id'], 'task_destination_changed')
+        return
     if task and row['mode'] == 'backing_git':
         await asyncio.to_thread(fail, row['id'], 'task_workspace_requires_publication_mode')
         return
     task_kwargs = {'task_id': task['id']} if task else {}
     if owner['kind'] == 'peer':
-        task_kwargs = dict(peer_roots=owner['roots'], peer_provider=owner['provider'])
+        task_kwargs.update(peer_roots=owner['roots'], peer_provider=owner['provider'])
     prepared = await _prepare_chat_turn(message=prompt, topic=row['topic'], agent=row['agent'],
                                        adhoc=island, source='continuation', **task_kwargs)
     if isinstance(prepared, JSONResponse):

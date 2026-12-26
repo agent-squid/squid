@@ -35,6 +35,43 @@ corresponding `/publication-revoke` endpoint.
 }
 ```
 
+## Direct remote tasks
+
+Use a named peer key and updated Squid instances on both hosts. Configure
+the repository on the execution host and enable worktree isolation there.
+Send a direct chat to the remote alias with a workspace specification such
+as `"task_workspace": {"repository": "/srv/project", "base_ref": "main"}`.
+The path and base refer to the execution host. Keep the `remote-…` handle
+from `X-Squid-Task-Id` or the realtime acknowledgement. After admission,
+pass it as `task_id` in the same topic with the same destination to resume
+the saved workspace. The handle identifies a request and does not grant
+access. The host checks the peer, origin database, conversation and agent
+before resolving it. Task turns use fresh sessions.
+
+For a review without publication, omit publication fields and request a
+`task_review` step. To publish, include the publication fields above in the
+authenticated HTTP request. The initiating host sends only the intent.
+The execution host waits for its own human approval before launching the
+agent. Never send a host-control secret across the peer connection.
+
+1. On the execution host, use its host-control bearer to read
+   `GET /task-workspaces/peer-approvals`. Verify the message, topic, agent,
+   task, repository, remote, base branch and expiration.
+2. To approve, use the execution host's returned task ID in
+   `POST /task-workspaces/{task_id}/publication-grant`. Send the returned
+   `request_id`, `publication` and `expires_at` fields unchanged. Cancel the
+   turn to decline. An expired or cancelled request cannot launch.
+3. The agent must place a separate `task_review` immediately before the
+   terminal `task_publication`. The execution host checks the grant and
+   reviewed tree before publishing. The originating host mirrors both
+   steps and their results. Use the execution host's IDs for revocation
+   and reconciliation.
+
+Remote Watch, Flow and loop turns cannot select a task workspace. A
+remote task cannot switch to backing Git or dependency maintenance.
+
+## Publication sequence
+
 Watch execution grants must additionally include `enable_publication: true`
 through the authenticated human grant path. Omitting it records intent only.
 Old intent-only grants migrate with activation off; enabling publication requires

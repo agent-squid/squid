@@ -228,6 +228,11 @@ _TABLES = [
         endpoint TEXT NOT NULL, principal TEXT NOT NULL, payload TEXT NOT NULL,
         remote_id INTEGER, epoch TEXT, cancel INTEGER NOT NULL DEFAULT 0
     )""",
+    """CREATE TABLE IF NOT EXISTS remote_schedules (
+        msg_id INTEGER PRIMARY KEY REFERENCES remote_turns(msg_id) ON DELETE CASCADE,
+        run_at REAL NOT NULL, prompt TEXT NOT NULL, total INTEGER NOT NULL,
+        cancel INTEGER NOT NULL DEFAULT 0
+    )""",
     """CREATE INDEX IF NOT EXISTS remote_execution_lookup ON remote_turns(epoch,remote_id)""",
     """CREATE TABLE IF NOT EXISTS run_events (
         id         INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -1263,6 +1268,12 @@ def active_flow_status(*, browser=False) -> dict[str, list[dict]]:
                 status.setdefault("attention", []).append(item)
             else:
                 status["schedules" if row["run_at"] is not None else "continuations"].append(item)
+        from .peer_sequences import schedules
+        for item in schedules(conn):
+            if not browser:
+                item.pop("id")
+                item.pop("jump_msg_id")
+            status["schedules"].append(item)
         return status
 
 

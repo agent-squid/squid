@@ -52,16 +52,34 @@ def encode(value):
     return json.dumps(value, sort_keys=True)
 
 
+def _check_peer_approval(conn, task_id, request_id, content, publication, expires_at):
+    from .peer_conversations import peer_label
+    approval = conn.execute("""SELECT a.*,r.peer FROM peer_task_approvals a
+        JOIN peer_requests r USING(msg_id)
+        JOIN chat_messages m ON m.id=a.msg_id
+        JOIN chat_messages u ON u.id=a.request_id
+        WHERE a.request_id=? AND a.task_id=? AND m.status='pending'
+        AND m.reply_to=a.request_id AND u.status='done' AND u.content=?""",
+        (request_id, task_id, content)).fetchone()
+    if (not approval or approval['publication'] != encode(publication)
+            or approval['expires'] != expires_at or expires_at <= time.time()):
+        raise PermissionError('publication_grant_not_authorized')
+    peer_label(approval['peer'])
+
+
 def record_grant(task_id, *, request_id, publication, expires_at, audit):
     """Trusted host-control path only; never called by continuation transport."""
     from .watch_publication import capture
     task = tasks.get(task_id)
     request = db.get_message(request_id)
-    if (not request or request['source'] != 'human' or request['role'] != 'user'
+    if (not request or request['source'] not in {'human', 'peer'} or request['role'] != 'user'
             or request['status'] != 'done' or request['topic'] != task['topic']
             or type(expires_at) not in (float, int) or not math.isfinite(expires_at)
             or not time.time() < expires_at <= time.time() + 86400 or not audit):
         raise PermissionError('publication_grant_not_authorized')
+    if request['source'] == 'peer':
+        with db._connection() as conn:
+            _check_peer_approval(conn, task_id, request_id, request['content'], publication, expires_at)
     tasks.validate(task, agent=request['agent'])
     scope = capture(publication, task['topic'], request['agent'])
     if scope['repository'] != task['repo_root']:
@@ -69,6 +87,11 @@ def record_grant(task_id, *, request_id, publication, expires_at, audit):
     values = (request['agent'], hashlib.sha256(request['content'].encode()).hexdigest(),
               encode(tasks.identity(task)), encode(scope), expires_at, audit)
     with db._connection() as conn:
+        if request['source'] == 'peer':
+            # Git scope capture can outlast a cancellation. Serialize the final
+            # pending-request check with insertion, keeping Git outside the lock.
+            conn.execute('BEGIN IMMEDIATE')
+            _check_peer_approval(conn, task_id, request_id, request['content'], publication, expires_at)
         existing = conn.execute('SELECT * FROM task_publication_grants WHERE task_id=? AND request_id=?', (task_id, request_id)).fetchone()
         if existing:
             if tuple(existing[k] for k in ('agent','request_digest','destination_json','scope_json','expires','audit')) != values:
@@ -84,6 +107,8 @@ def scope_for(conn, owner_json, task):
     tasks.validate(task, agent=owner['agent'])
     if not owners.valid(conn, owner_json, topic=task['topic'], agent=owner['agent']):
         raise PublicationBlocked('publication_owner_changed')
+    if owner['kind'] == 'peer' and owner.get('task_id') != task['id']:
+        raise PublicationBlocked('publication_destination_changed')
     if owner['kind'] == 'watch':
         grant = conn.execute('SELECT * FROM watch_execution_grants WHERE id=?', (owner['grant_id'],)).fetchone()
         bound = conn.execute('SELECT task_id FROM watch_task_workspaces WHERE run_id=?', (owner['run_id'],)).fetchone()

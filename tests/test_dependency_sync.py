@@ -374,3 +374,16 @@ async def test_chat_stop_between_command_exit_and_outcome_save_blocks_next_step(
     assert result['reason'] == 'dependency_authorization_changed'
     assert db.get_message(result['child_id'])['status'] == 'cancelled'
     assert c.claim(set()) is None
+
+
+def test_peer_install_requires_both_captured_and_granted_root(setup, tmp_path):
+    repo, parent, _ = setup
+    step = dict(parent_id=parent, prompt=body(repo)['steps'][0]['prompt'],
+                owner_json=json.dumps(dict(kind='peer', roots=[str(tmp_path)])),
+                scope_json=json.dumps(c.capture_scope([str(repo)], None)))
+    with pytest.raises(ValueError, match='dependency_scope_changed'):
+        deps.validate_scope(step)
+    step['owner_json'] = json.dumps(dict(kind='peer', roots=[str(repo)]))
+    step['scope_json'] = json.dumps(c.capture_scope([], str(repo)))
+    with pytest.raises(ValueError, match='dependency_scope_changed'):
+        deps.validate_scope(step)

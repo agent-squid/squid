@@ -30,7 +30,7 @@ def main(argv, *, command='continue'):
         'The host records exit status/output and stops successors on failure or interruption; report maintenance as queued until then. A requested restart must follow successful maintenance. '
         'task_review requires a separate read-only review and positive result. task_publication must be last and requires a recorded human grant for the saved task branch; the host commits, pushes that branch and creates/updates its PR. This records future work; it does not wait for completion. No automatic retry after uncertain execution.')
     schedule_help = (
-        'Schedule a one-time local prompt or sequence after the current human turn succeeds and syncs. '
+        'Schedule a one-time prompt or sequence on the execution host after the current human turn succeeds and syncs. '
         'Create input: {"request_key":"local-check","run_at":"2030-04-01T09:00:00-07:00",'
         '"mode":"isolated","prompt":"Check the test results"}. '
         'For multiple prompts use steps containing isolated mode and prompt. '

@@ -910,3 +910,28 @@ test('queue snapshots update restored loop, continuation, Flow and Watch progres
   await expect(loop.locator('.thinking-queue')).toHaveCount(0);
   await expect(loop.locator('.continuation-note')).toHaveText('1/3 · Running');
 });
+
+test('remote schedule cancellation stays pending until the host responds', async ({ page }) => {
+  await mockBackend(page);
+  const item = { id: 'remote-42', parent_id: 42, topic: 'squid', agent: 'desk',
+    state: 'eligible', current_step: 1, total_steps: 2, run_at: Date.now()/1000 + 3600 };
+  await page.route('**/flow-status', r => r.fulfill({ json: {
+    flows: [], routes: [], schedules: [item], continuations: [],
+  } }));
+  await page.route('**/flow-status/remote-42/cancel', r => {
+    item.cancel_requested = 1;
+    return r.fulfill({ json: { ok: true } });
+  });
+  await page.goto('/');
+  await page.fill('#input', '/flows');
+  await page.press('#input', 'Enter');
+  const popup = page.locator('#proc-status-popup');
+  await popup.getByRole('button', { name: 'Cancel' }).click();
+  await expect(page.locator('#restart-modal')).toContainText('before the first step starts');
+  await page.locator('#restart-modal-confirm').click();
+  await expect.poll(() => item.cancel_requested).toBe(1);
+  await page.fill('#input', '/flows');
+  await page.press('#input', 'Enter');
+  await expect(popup).toContainText('Cancellation requested');
+  await expect(popup.getByRole('button', { name: 'Cancel' })).toHaveCount(0);
+});

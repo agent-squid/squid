@@ -22,6 +22,16 @@ def human(request):
     return 'host-control:' + expected.hex()[:16]
 
 
+@router.get('/task-workspaces/peer-approvals')
+async def peer_approvals(request: Request):
+    from .peer_tasks import pending
+    try:
+        human(request)
+        return JSONResponse(await call(pending), headers={'Cache-Control': 'no-store'})
+    except (PermissionError, WatchDenied):
+        return JSONResponse({'error':'publication_not_authorized'}, status_code=403)
+
+
 @router.post('/task-workspaces/{task_id}/publication-grant')
 async def grant(request: Request, task_id: str):
     try:

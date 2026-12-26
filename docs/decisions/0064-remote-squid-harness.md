@@ -155,9 +155,25 @@ request. Only an admitted root with this capability can receive a peer
 continuation credential. The execution host retains the original peer
 identity, provider and any file-based grant digest. Recheck the live key
 or file grant, agent, provider and repository scope at child admission
-and launch. Only bounded isolated steps are allowed. Keep the peer owner
+and launch. Direct peer requests with configured execution roots can also queue
+`backing_git` steps after sync. Apply the same original-request and
+current-branch push limits as local turns. Flow grants allow only isolated
+steps and Watch receives no sequence grant. Keep the peer owner
 separate from human, Watch and Flow authority. Do not grant history,
-routing, scheduling, publication or backing-repository operations.
+routing or implicit publication rights. A direct named peer may select a
+[remote task workspace](../task-publication.md#direct-remote-tasks). Bind
+the task to the shared conversation and pin its ID and request digest in
+the continuation owner. Require execution-host human approval, a separate
+read-only review and terminal host publication. Mirror their results
+through the same authenticated root. Direct requests can use the fixed dependency commands
+only in configured execution roots. The execution host runs them after sync
+and mirrors the outcome like other children.
+
+Direct requests can schedule isolated steps on the execution host. Its
+durable queue runs independently of the observer and rechecks authorization
+when due. Mirror the time, first prompt preview and step count while pending.
+The originating host queues pending-only cancellation on the authenticated
+root poll. Offline cancellation takes effect only if received before claim.
 
 Poll the original authenticated request until its completion gate resolves
 and a successor is linked or the sequence ends. Send only the declared

@@ -55,8 +55,17 @@ def validate_scope(step):
     value = specification(step['prompt'])
     scope = json.loads(step['scope_json'])
     roots = scope['code_roots'] or [scope['configured_cwd']]
-    if (json.loads(step['owner_json'])['kind'] != 'human'
-            or value['repository'] not in roots
+    owner = json.loads(step['owner_json'])
+    if owner['kind'] == 'peer':
+        # Never fall back to the host's configured working directory for a peer.
+        from .continuations import capture_scope
+        roots = scope['code_roots']
+        granted = capture_scope(owner.get('roots'), None)['code_roots']
+        if 'flow_runtime' in owner or value['repository'] not in granted:
+            raise ValueError('dependency_scope_changed')
+    elif owner['kind'] != 'human':
+        raise ValueError('dependency_scope_changed')
+    if (value['repository'] not in roots
             or not Path(value['repository']).is_dir()
             or for_turn(step['parent_id'])):
         raise ValueError('dependency_scope_changed')

@@ -568,7 +568,7 @@ _SCOPED_ENDPOINTS = {
         r"/(?:capabilities|routes(?:/[^/]+)?|continuations(?:/[^/]+)?"
         r"|tools|watch-tools|watches(?:/[^/]+(?:/runs)?)?"
         r"|watch-control/[^/]+/(?:tools|watch-tools|watches(?:/[^/]+(?:/runs)?)?)"
-        r"|task-publications/[^/]+)"
+        r"|task-workspaces/peer-approvals|task-publications/[^/]+)"
     ),
     "POST": re.compile(
         r"/(?:routes(?:/validate|/dispatch|/[^/]+/cancel)?|agent-history/[^/]+"
@@ -1320,6 +1320,7 @@ async def _prepare_chat_turn(
     watch_run_id: Optional[str] = None,
     task_workspace: Optional[dict] = None,
     task_id: Optional[str] = None,
+    remote_publication: Optional[dict] = None,
     peer_roots: Optional[list[str]] = None,
     peer_provider: Optional[str] = None,
     provider_confirmation: Optional[tuple[str, str, Optional[str]]] = None,
@@ -1330,7 +1331,8 @@ async def _prepare_chat_turn(
     if shared_link:
         agent = agent or shared_link["agent"]
         if (agent != shared_link["agent"] or source not in {"human", "peer", "continuation"}
-                or flow_run_id or watch_run_id or task_id or task_workspace or override_cwd
+                or flow_run_id or watch_run_id or override_cwd
+                or ((task_id is not None or task_workspace is not None) and peer_roots is None)
                 or (source == "human" and (adhoc or loop_passes or message.lstrip().startswith("!")
                     or _is_backend_native_chat_command(message)))):
             return JSONResponse({"error": "shared_topic_requires_direct_chat"}, status_code=403)
@@ -1388,11 +1390,26 @@ async def _prepare_chat_turn(
         }, status_code=409 if decision == "provider_approval_required" else 403)
 
     remote = agent_config.get("harness") == "squid"
+    remote_task = None
+    if remote and (task_workspace is not None or task_id is not None):
+        from . import peer_tasks
+        if (source != "human" or flow_run_id or flow_route or watch_run_id or loop_passes
+                or (task_workspace is not None and task_id is not None)):
+            return JSONResponse({"error": "remote_task_requires_direct_turn"}, status_code=403)
+        remote_task = dict(workspace=task_workspace) if task_workspace is not None else dict(id=task_id)
+        if remote_publication:
+            remote_task.update(remote_publication)
+        try:
+            peer_tasks.validate(remote_task)
+        except ValueError as exc:
+            return JSONResponse({"error": str(exc)}, status_code=400)
+        task_workspace = task_id = None
+        adhoc = True
     if remote:
         member = source == "workflow" and flow_run_id and flow_step_id
         watched = source == "watch" and watch_run_id
         if ((source != "human" and not member and not watched) or peer_roots is not None or native_shell
-                or _is_backend_native_chat_command(message) or task_workspace is not None or task_id
+                or _is_backend_native_chat_command(message)
                 or override_cwd or (attached_paths and (source != "human" or watch_run_id or flow_run_id))
                 or (flow_run_id and not flow_route)):
             return JSONResponse({"error": "remote_requires_standalone_prompt"}, status_code=403)
@@ -1570,7 +1587,8 @@ async def _prepare_chat_turn(
         if task_targeted:
             if remote or not WORKTREE_ISOLATION_ENABLED or native_shell or native_backend_command or override_cwd or harness == 'echo':
                 raise ValueError('task workspace requires isolated editing turn')
-            if task_workspace is not None and (source != 'human' or task_id or
+            if task_workspace is not None and ((source != 'human' and not (
+                    source == 'peer' and shared_link and peer_roots is not None)) or task_id or
                     set(task_workspace) != {'repository', 'base_ref'}):
                 raise ValueError('invalid task workspace request')
             if task_id:
@@ -1668,7 +1686,7 @@ async def _prepare_chat_turn(
         try:
             if task_workspace is not None:
                 task = await asyncio.to_thread(task_workspaces.create, topic=topic, agent=resolved_agent,
-                    request_id=user_msg_id, **task_workspace)
+                    request_id=user_msg_id, peer=source == 'peer', **task_workspace)
                 task_id = task['id']
             task = await asyncio.to_thread(task_workspaces.bind, asst_msg_id, task_id)
             cwd = source_cwd = task['worktree_path']
@@ -1744,9 +1762,13 @@ async def _prepare_chat_turn(
         # The owning scheduler must commit its claim and links before any disclosure.
         peer_dispatch = (endpoint, revision(endpoint, pairing), "watch" if watch_run_id else "flow")
     elif remote:
-        remote_squid.register(asst_msg_id, resolved_agent, endpoint, topic, effective_message, adhoc,
-                              context_history, pairing, attachments=attachments,
-                              loop=(loop_passes, message) if loop_passes else None)
+        handle = remote_squid.register(
+            asst_msg_id, resolved_agent, endpoint, topic, effective_message, adhoc,
+            context_history, pairing, attachments=attachments, task=remote_task,
+            loop=(loop_passes, message) if loop_passes else None)
+
+        if remote_task:
+            task_id = handle
 
     if not remote and loop_passes is not None:
         from . import continuations
@@ -2119,6 +2141,8 @@ async def chat(req: ChatRequest, request: Request = None):
         flow_run_id=flow_run_id,
         flow_route=flow_route,
         task_workspace=req.task_workspace, task_id=req.task_id,
+        remote_publication=(dict(publication=req.publication, expires=req.publication_expires_at)
+                            if publication_audit else None),
         provider_confirmation=_provider_confirmation(
             req, getattr(request.state, "browser_session_id", None) if request else None),
     )
@@ -2131,7 +2155,7 @@ async def chat(req: ChatRequest, request: Request = None):
              "msg_id": prepared["asst_msg_id"]},
             status_code=500,
         )
-    if publication_audit:
+    if publication_audit and prepared["harness"] != "squid":
         from . import task_publication, task_workspaces
         try:
             task = await asyncio.to_thread(task_workspaces.for_turn, prepared['asst_msg_id'])

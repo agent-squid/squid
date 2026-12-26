@@ -17,6 +17,10 @@ IDENTITY_FIELDS = ('id', 'topic', 'repo_root', 'git_common_dir', 'worktree_path'
 
 
 def initialize(conn):
+    conn.execute('''CREATE TABLE IF NOT EXISTS peer_task_approvals (
+        msg_id INTEGER PRIMARY KEY REFERENCES chat_messages(id) ON DELETE CASCADE,
+        request_id INTEGER NOT NULL UNIQUE, task_id TEXT NOT NULL, publication TEXT NOT NULL,
+        expires REAL NOT NULL)''')
     conn.execute('''CREATE TABLE IF NOT EXISTS task_workspaces (
         id TEXT PRIMARY KEY, identity_key TEXT NOT NULL UNIQUE, topic TEXT NOT NULL,
         repo_root TEXT NOT NULL, git_common_dir TEXT NOT NULL, worktree_path TEXT NOT NULL UNIQUE,
@@ -82,7 +86,7 @@ def validate(task, *, agent=None):
     return task
 
 
-def create(*, topic, agent, repository, base_ref, request_id=None, watch_id=None, issue_key=None):
+def create(*, topic, agent, repository, base_ref, request_id=None, watch_id=None, issue_key=None, peer=False):
     """Trusted request/grant path; pin committed Git objects, never backing files."""
     from .continuations import current_scope
     from .worktree import repo_root_for, _lock_for
@@ -97,10 +101,10 @@ def create(*, topic, agent, repository, base_ref, request_id=None, watch_id=None
         raise ValueError('task requires one originating owner')
     if request_id is not None:
         request = db.get_message(request_id)
-        if (not request or request['role'] != 'user' or request['source'] != 'human'
+        if (not request or request['role'] != 'user' or request['source'] != ('peer' if peer else 'human')
                 or request['topic'] != topic or request['status'] != 'done'):
             raise PermissionError('task requires original human request')
-        key = f'human:{request_id}:{repo}'
+        key = f"{request['source']}:{request_id}:{repo}"
     else:
         if not issue_key:
             raise ValueError('task requires issue identity')

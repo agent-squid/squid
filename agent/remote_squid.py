@@ -16,7 +16,7 @@ from starlette.websockets import WebSocketDisconnect
 from websockets.asyncio.client import connect
 from websockets.exceptions import WebSocketException
 
-from . import peer_conversations as shared, peer_replay, peer_sequences, peer_settings, stats_db as db
+from . import peer_conversations as shared, peer_replay, peer_sequences, peer_settings, peer_tasks, stats_db as db
 from .config import _cfg
 from .topics import normalize_topic_slug
 
@@ -167,7 +167,7 @@ async def _profile(provider, token, *, meter=False):
 
 async def _start(peer, payload, grant, *, observe_only=False, token=None, recheck=None, sequence=False, name=None):
     from . import server
-    if set(payload) - {"attachments", "origin_epoch", "agent_uid", "automation", "loop_passes", "loop_prompt", "revision"} != {"agent", "topic", "message", "adhoc", "request_id", "provider"}:
+    if set(payload) - {"task", "attachments", "origin_epoch", "agent_uid", "automation", "loop_passes", "loop_prompt", "revision"} != {"agent", "topic", "message", "adhoc", "request_id", "provider"}:
         raise PermissionError
     agent, message, rid = payload["agent"], payload["message"], payload["request_id"]
     if not isinstance(rid, str) or not re.fullmatch("[0-9a-f]{32}", rid):
@@ -231,7 +231,9 @@ async def _admit(peer, payload, grant, token, recheck, digest, sequence, name):
         raise StartRefused("Agent replaced. Refresh the host in Settings.")
     topic = normalize_topic_slug(payload["topic"])
     sharing = "origin_epoch" in payload
-    if sharing and (grant is not None or not sequence or automation or passes or payload["adhoc"]
+    if "task" in payload and (not sharing or not payload["adhoc"]):
+        raise PermissionError
+    if sharing and (grant is not None or not sequence or automation or passes or (payload["adhoc"] and "task" not in payload)
                     or not token or not payload.get("agent_uid") or not payload["provider"]):
         raise PermissionError
     profile = {}
@@ -273,10 +275,22 @@ async def _admit(peer, payload, grant, token, recheck, digest, sequence, name):
             conn.execute("""INSERT INTO peer_lane_labels VALUES (?,?)
                             ON CONFLICT(lane) DO UPDATE SET display_topic=excluded.display_topic""",
                          (lane, shared.display_topic(conn, peer, agent, topic, uid, label)))
+    task_args = {}
+    if "task" in payload:
+        try:
+            task_args = peer_tasks.target(payload["task"], link)
+            if "publication" in payload["task"]:
+                if getattr(server.app.state, "watch_control_digest", None) is None:
+                    raise StartRefused("Configure host control on the execution host before requesting publication.")
+                await asyncio.to_thread(peer_tasks.check_destination, payload["task"], task_args, lane, agent)
+        except (ValueError, RuntimeError) as exc:
+            raise StartRefused(str(exc)) from None
+        if recheck:
+            recheck()
     prepared = await server._prepare_chat_turn(message=message, topic=lane, agent=agent,
                                                include_topic_memory=sharing,
                                                adhoc=payload["adhoc"], source="peer", peer_provider=payload["provider"],
-                                               peer_roots=roots)
+                                               peer_roots=roots, **task_args)
     if not isinstance(prepared, dict):
         try:
             reason = json.loads(prepared.body)["error"]
@@ -339,7 +353,11 @@ async def _admit(peer, payload, grant, token, recheck, digest, sequence, name):
                 raise
         prepared["effective_message"] += "\n\nFiles (read-only snapshots for this turn):\n" + "\n".join(
             f"- {path}" for path in paths)
-    task = asyncio.create_task(server._run_realtime_chat(prepared))
+    if "task" in payload:
+        prepared["peer_runtime_fingerprint"] = runtime.fingerprint
+        task = asyncio.create_task(peer_tasks.run(prepared, payload["task"], server._run_realtime_chat))
+    else:
+        task = asyncio.create_task(server._run_realtime_chat(prepared))
     if directory:
         task.add_done_callback(lambda _: directory.cleanup())
     server._realtime_chat_tasks.add(task)
@@ -407,7 +425,7 @@ async def serve(ws):
             await ws.send_json({"v": 1, "epoch": epoch, "agents": agents, "profiles": discovered})
             await ws.close()
             return
-        await ws.send_json({"v": 1, "epoch": epoch, "sequence": True, "attachments": True, "login": True, "root_setup": grant is None, "topic_memory": grant is None, "shared": grant is None, "replay": grant is None})
+        await ws.send_json({"v": 1, "epoch": epoch, "sequence": True, "tasks": grant is None, "attachments": True, "login": True, "root_setup": grant is None, "topic_memory": grant is None, "shared": grant is None, "replay": grant is None})
         request = await asyncio.wait_for(ws.receive_json(), 15)
         recheck()
         if "root_setup" in request:
@@ -447,6 +465,8 @@ async def serve(ws):
             recheck()
             if reverse:
                 peer_replay.authorize(principal, request)
+            if frame.get("cancel_schedule") is True and not reverse and mid == root:
+                peer_sequences.cancel_scheduled_root(root)
             if frame["cancel"] is True:
                 if not reverse:
                     peer_sequences.cancel(root)
@@ -501,12 +521,14 @@ def shared_chat(conn, record, endpoint, topic, uid, provider):
     return not legacy
 
 
-def register(mid, alias, endpoint, topic, message, adhoc, history, record, *, automation=None, loop=None, attachments=None):
+def register(mid, alias, endpoint, topic, message, adhoc, history, record, *, automation=None, loop=None, attachments=None, task=None):
     host, agent = ENDPOINT.fullmatch(endpoint).groups()
     if history:
         message = "\n\n".join([f"{m['role']}: {m['content']}" for m in history] + [message])
     payload = dict(provider=record.get("providers", {}).get(agent), request_id=secrets.token_hex(16),
                    agent=agent, topic=topic, message=message, adhoc=adhoc)
+    if task:
+        payload["task"] = task
     if attachments:
         payload["attachments"] = attachments
     uid = record.get("profiles", {}).get(agent, {}).get("agent_uid")
@@ -519,13 +541,18 @@ def register(mid, alias, endpoint, topic, message, adhoc, history, record, *, au
     if loop:
         payload["loop_passes"], payload["loop_prompt"] = loop
     with db._connection() as conn:
-        if not (automation or loop or adhoc) and shared_chat(conn, record, endpoint, topic, uid, payload["provider"]):
+        if task or (not (automation or loop or adhoc)
+                    and shared_chat(conn, record, endpoint, topic, uid, payload["provider"])):
             payload["origin_epoch"] = shared.epoch(conn)
         conn.execute("INSERT INTO remote_turns(msg_id,endpoint,principal,payload,reporting_prefix) VALUES(?,?,?,?,?)",
                      (mid, endpoint, identity(record), json.dumps(payload), record.get("prefix", host)))
     db.insert_run_event(mid, 0, "meta", json.dumps(dict(msg_id=mid, harness="squid", agent=alias,
                                                        destination=endpoint, adhoc=adhoc)))
+    if task and "publication" in task:
+        db.insert_run_event(mid, 1, "status", "Publication requires approval on the execution host.\n")
     launch(mid)
+    if task:
+        return task.get("id", "remote-" + payload["request_id"])
 
 
 def cancel(mid):
@@ -714,6 +741,15 @@ def _validate_snapshot(result, cursor):
         for tool in final["context"]:
             _check_tool(tool)
         _check_time(final.get("completed_at"))
+    if "schedule" in result:
+        from .continuations import MAX_STEPS
+        schedule = result["schedule"]
+        if ("final" in result or not isinstance(schedule, dict)
+                or type(schedule.get("run_at")) not in (int, float)
+                or not -62135596800 <= schedule["run_at"] <= 253402300800
+                or type(schedule.get("total")) is not int or not 1 <= schedule["total"] <= MAX_STEPS
+                or not isinstance(schedule.get("prompt"), str) or len(schedule["prompt"]) > 200):
+            raise ValueError
     if "next" in result:
         if result.get("final", {}).get("status") != "done":
             raise ValueError
@@ -791,6 +827,10 @@ async def observe(mid):
                 # Watch authorization can yield. Read cancellation and pairing again
                 # afterwards, before recording the first send or disclosing the prompt.
                 payload = json.loads(turn["payload"])
+                if "task" in payload and (hello.get("tasks") is not True or hello.get("shared") is not True
+                                          or hello.get("sequence") is not True):
+                    refused = "Remote tasks require an updated host and a named peer key."
+                    break
                 if "attachments" in payload and hello.get("attachments") is not True:
                     refused = "Update the remote Squid host to support file attachments."
                     break
@@ -846,11 +886,15 @@ async def observe(mid):
                 while True:
                     record = current_pairing()
                     with db._connection() as conn:
-                        state = conn.execute("SELECT cancel FROM remote_turns WHERE msg_id=?", (mid,)).fetchone()
+                        state = conn.execute("""SELECT r.cancel,s.cancel FROM remote_turns r
+                            LEFT JOIN remote_schedules s USING(msg_id) WHERE r.msg_id=?""", (mid,)).fetchone()
                     if not state:
                         return
                     cancel_requested = state[0]
-                    await ws.send(json.dumps(dict(after=cursor, cancel=bool(cancel_requested))))
+                    poll = dict(after=cursor, cancel=bool(cancel_requested))
+                    if state[1]:
+                        poll["cancel_schedule"] = True
+                    await ws.send(json.dumps(poll))
                     result = json.loads(await asyncio.wait_for(ws.recv(), 20))
                     _validate_snapshot(result, cursor)
                     current_pairing()
@@ -884,6 +928,14 @@ async def observe(mid):
                         turn["remote_id"] = result["remote_id"]
                     if result["remote_id"] != turn["remote_id"]:
                         raise PermissionError
+                    if "schedule" in result:
+                        if turn["parent_id"] or payload.get("automation") or "reverse" in payload:
+                            raise PermissionError
+                        if state[1] is None:
+                            peer_sequences.remember_schedule(mid, result["schedule"])
+                    elif state[1] is not None:
+                        with db._connection() as conn:
+                            conn.execute("DELETE FROM remote_schedules WHERE msg_id=?", (mid,))
                     delay = 1
                     if offline:
                         append("status", "Remote Squid reconnected.\n")

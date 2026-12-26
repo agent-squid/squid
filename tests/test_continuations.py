@@ -2653,3 +2653,26 @@ def test_browser_shows_frozen_sequence_until_history_deleted(setup, started):
     with db._connection() as conn:
         conn.execute('DELETE FROM chat_messages WHERE id=?', (parent,))
     assert not db.active_flow_status(browser=True).get('attention')
+
+
+def test_remote_schedule_inspection_and_cancel_survive_restart(setup):
+    from agent import peer_sequences
+    _, token = setup
+    user = db.insert_user_message('test', 'desk', 'check later')
+    mid = db.insert_assistant_message('test', 'desk', user)
+    with db._connection() as conn:
+        conn.execute("""INSERT INTO remote_turns(msg_id,endpoint,principal,payload)
+            VALUES(?,'host:443/a','owner','{}')""", (mid,))
+    schedule = dict(run_at=2000000000, prompt='check later', total=2)
+    peer_sequences.remember_schedule(mid, schedule)
+    item, = store.inspect(token)
+    assert item['run_at'] == schedule['run_at']
+    assert store.inspect(token, item['id']) == [item]
+    other = db.insert_assistant_message('other', 'codex', db.insert_user_message('other', 'codex', 'read'))
+    with pytest.raises(ValueError, match='continuation_not_found'):
+        store.inspect(store.mint(other), item['id'], cancel=True)
+    assert store.inspect(token, item['id'], cancel=True)[0]['cancel_requested']
+    db.init_db()
+    peer_sequences.remember_schedule(mid, schedule)
+    assert store.inspect(token, item['id'])[0]['cancel_requested']
+    assert not store.cancel_pending(item['id'])

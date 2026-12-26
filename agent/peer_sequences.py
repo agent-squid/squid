@@ -47,6 +47,15 @@ def owner(conn, parent):
         return None
     result = dict(kind='peer', parent_id=parent['id'], topic=parent['topic'], agent=agent,
                   provider=row['provider'], roots=roots, peer=row['peer'])
+    task = conn.execute("SELECT task_id FROM turn_task_workspaces WHERE msg_id=?", (parent['id'],)).fetchone()
+    if task:
+        request = conn.execute("SELECT * FROM chat_messages WHERE id=?", (parent['reply_to'],)).fetchone()
+        if (not shared or not request or request['source'] != 'peer' or request['status'] != 'done'
+                or request['role'] != 'user' or request['topic'] != parent['topic']
+                or request['agent'] != agent or row['flow_pin'] or row['name'] is not None):
+            return None
+        result.update(task_id=task['task_id'], request_id=request['id'],
+                      request_digest=hashlib.sha256(request['content'].encode()).hexdigest())
     if row['flow_pin']:
         result['flow_runtime'] = runtime.fingerprint
     return result
@@ -59,7 +68,7 @@ def select_turn(root, child):
         raise PermissionError
     with db._connection() as conn:
         if not conn.execute("""SELECT 1 FROM continuations WHERE origin_parent_id=? AND child_id=?
-                AND mode='isolated' AND json_extract(owner_json,'$.kind')='peer'""", (root, child)).fetchone():
+                AND mode IN ('isolated','backing_git','dependency_sync','task_review','task_publication') AND json_extract(owner_json,'$.kind')='peer'""", (root, child)).fetchone():
             raise PermissionError
     return child
 
@@ -75,8 +84,9 @@ def advance(root, mid, result):
     if 'final' not in result:
         return
     with db._connection() as conn:
-        rows = conn.execute("""SELECT parent_id,child_id,state,prompt,cancel_requested FROM continuations
-            WHERE origin_parent_id=? AND mode='isolated' AND json_extract(owner_json,'$.kind')='peer'
+        rows = conn.execute("""SELECT parent_id,child_id,state,prompt,cancel_requested,reason,run_at,
+            1+json_array_length(remaining_json) AS total FROM continuations
+            WHERE origin_parent_id=? AND mode IN ('isolated','backing_git','dependency_sync','task_review','task_publication') AND json_extract(owner_json,'$.kind')='peer'
             AND (parent_id=? OR child_id=?)""", (root, mid, mid)).fetchall()
     previous = next((r for r in rows if r['child_id'] == mid), None)
     successor = next((r for r in rows if r['parent_id'] == mid), None)
@@ -86,6 +96,14 @@ def advance(root, mid, result):
         result['next'] = dict(id=successor['child_id'], prompt=successor['prompt'])
     elif successor and successor['state'] in ('waiting', 'eligible', 'claimed'):
         result.pop('final')
+        if successor['run_at'] is not None and successor['state'] in ('waiting', 'eligible'):
+            result['schedule'] = dict(run_at=successor['run_at'], prompt=successor['prompt'][:200],
+                                      total=successor['total'])
+    elif (successor and successor['run_at'] is not None and successor['state'] == 'cancelled'
+          and successor['reason'] == 'cancelled_by_parent'):
+        # Cancelling future work leaves the already completed answer intact.
+        if result['final']['status'] == 'done':
+            result['final']['content'] += '\nRemote schedule cancelled.'
     elif (previous and previous['state'] != 'successful') or (successor and successor['state'] != 'successful'):
         failed = successor or previous
         if result['final']['status'] == 'done':
@@ -134,3 +152,35 @@ def mirror(parent, step):
                 dict(id=message, role=role, status=status, reply_to=reply, content=content, source='continuation'))
     db._notify_realtime_commit(event)
     return mid
+
+
+def schedules(conn, topic=None):
+    return [dict(row) for row in conn.execute("""SELECT 'remote-' || s.msg_id AS id,
+        s.msg_id AS parent_id, s.msg_id AS jump_msg_id, m.topic, m.agent, s.run_at,
+        'eligible' AS state, s.prompt AS prompt_preview, 1 AS current_step, s.total AS total_steps,
+        s.cancel AS cancel_requested, NULL AS child_id
+        FROM remote_schedules s JOIN chat_messages m ON m.id=s.msg_id
+        WHERE m.status='pending' AND (? IS NULL OR m.topic=?) ORDER BY s.run_at""", (topic, topic))]
+
+
+def request_schedule_cancel(conn, identifier):
+    return bool(conn.execute("""UPDATE remote_schedules SET cancel=1
+        WHERE 'remote-' || msg_id=? AND cancel=0 AND EXISTS
+        (SELECT 1 FROM chat_messages WHERE id=remote_schedules.msg_id AND status='pending')""",
+        (identifier,)).rowcount)
+
+
+def cancel_scheduled_root(root):
+    from .continuations import cancel_sequence
+    with db._connection() as conn:
+        conn.execute('BEGIN IMMEDIATE')
+        if conn.execute("""SELECT 1 FROM continuations WHERE parent_id=? AND origin_parent_id=?
+                AND run_at IS NOT NULL AND state IN ('waiting','eligible')
+                AND json_extract(owner_json,'$.kind')='peer'""", (root, root)).fetchone():
+            cancel_sequence(conn, root, 'cancelled_by_parent')
+
+
+def remember_schedule(mid, schedule):
+    with db._connection() as conn:
+        conn.execute("""INSERT OR IGNORE INTO remote_schedules(msg_id,run_at,prompt,total)
+            VALUES(?,?,?,?)""", (mid, schedule['run_at'], schedule['prompt'], schedule['total']))

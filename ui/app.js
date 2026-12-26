@@ -15763,7 +15763,7 @@ function renderProcFlows() {
         <td class="proc-queue-preview" title="${escapeHtml(preview)}">${escapeHtml(preview)}
           ${when ? `<br><small>${escapeHtml(when.toLocaleString())}</small>` : ''}</td>
         <td title="${status}">${escapeHtml(progress)}${queued ? `<br><small>${status}</small>` : ''}</td>
-        <td>${flowStatusStale ? '' : stoppable
+        <td>${item.cancel_requested ? 'Cancellation requested' : flowStatusStale ? '' : stoppable
           ? `<button type="button" class="proc-stop-btn" data-btn="danger" data-flow-stop="${escapeHtml(flowKey)}">Stop</button>`
           : item.id && ['waiting','eligible'].includes(item.state)
             ? `<button type="button" class="proc-deq-btn" data-btn="neutral" data-step="${escapeHtml(item.id)}">Cancel</button>` : ''}</td></tr>`;
@@ -15812,7 +15812,9 @@ function renderProcPopup(processes, queued) {
       const item = [...cachedFlowStatus.continuations, ...cachedFlowStatus.schedules].find(row => row.id === id);
       if (!item || !await confirmRestartWithRunningPrompts([], {
         header: 'Continuation', title: 'Cancel remaining steps?',
-        copy: `#${item.topic} · Step ${item.current_step} of ${item.total_steps} and all later steps will be cancelled.`,
+        copy: id.startsWith('remote-')
+          ? `#${item.topic} · The remote host can cancel this schedule only if it receives the request before the first step starts.`
+          : `#${item.topic} · Step ${item.current_step} of ${item.total_steps} and all later steps will be cancelled.`,
         confirmLabel: 'Cancel steps',
       })) return;
       try {

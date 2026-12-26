@@ -132,6 +132,13 @@ async def scripted(prompt, **kw):
             dict(mode='isolated', prompt='desktop child'), dict(mode='isolated', prompt='fail child')]))
         yield 'desktop root'
         return
+    if prompt.endswith('schedule-check'):
+        from datetime import datetime, timedelta, timezone
+        delay = 3600 if prompt.endswith('cancel-schedule-check') else 4
+        c.create(token, dict(request_key='later', steps=[dict(mode='isolated', prompt='scheduled child')],
+                             run_at=(datetime.now(timezone.utc) + timedelta(seconds=delay)).isoformat()))
+        yield 'scheduled'
+        return
     if prompt.endswith('sequence-test'):
         from agent import routes, stats_db
         with stats_db._connection() as conn:
@@ -146,7 +153,7 @@ async def scripted(prompt, **kw):
         except PermissionError:
             pass
         else:
-            raise AssertionError('peer received Git permission')
+            raise AssertionError('peer without roots received Git permission')
         first = 'hold child' if prompt.endswith('cancel-sequence-test') else (
             'fail child' if prompt.endswith('fail-sequence-test') else 'child one')
         c.create(token, dict(request_key='order', steps=[
@@ -232,7 +239,7 @@ uvicorn.main()
             assert client.get("/topics/notes/memory").json()["content"] == ""
             assert setup("one", "save", code_roots=[str(tmp_path)]) == {"missing": False}
             assert setup("one.feature", "check") == {"missing": False}
-            for name in ("two", "sequence", "fail", "cancel"):
+            for name in ("two", "sequence", "fail", "cancel", "later", "offline"):
                 assert setup(name, "skip") == {"missing": False}
             assert not rows(remote, "SELECT msg_id FROM peer_requests")
             assert client.post("/chat", json=dict(agent="desk_testecho", message="!pwd")).status_code == 403
@@ -312,6 +319,28 @@ uvicorn.main()
                 wait_for(lambda: rows(local, f"SELECT status FROM chat_messages WHERE id={child}") == [(expected,)])
                 assert rows(local, f"SELECT count(*) FROM chat_messages WHERE topic='{action}'") == [(4,)]
             assert rows(remote, "SELECT count(*) FROM continuations WHERE prompt='child two'") == [(1,)]
+            for topic, message in (("later", "cancel-schedule-check"), ("offline", "schedule-check")):
+                with client.stream("POST", "/chat", json=dict(agent="echo_remote", topic=topic,
+                                                               message=message)) as response:
+                    assert response.is_success
+                    item = wait_for(lambda: next((r for r in client.get("/flow-status").json()["schedules"]
+                                                  if r["topic"] == topic), None))
+                    assert item["prompt_preview"] == "scheduled child"
+                    if topic == "later":
+                        assert client.post("/flow-status/" + item["id"] + "/cancel",
+                                           headers={"x-squid-action": "cancel"}).is_success
+                        wait_for(lambda: rows(remote, "SELECT state FROM continuations WHERE prompt='scheduled child'")
+                                 == [("cancelled",)])
+                    else:
+                        processes[-1].kill()
+                        processes[-1].wait()
+            client.close()
+            wait_for(lambda: rows(remote, "SELECT count(*) FROM continuations WHERE prompt='scheduled child' "
+                                         "AND state='successful'") == [(1,)])
+            client = start(local)
+            wait_for(lambda: rows(local, "SELECT count(*) FROM chat_messages WHERE topic='offline' "
+                                        "AND role='assistant' AND status='done'") == [(2,)])
+            assert not client.get("/flow-status").json()["schedules"]
             response = client.post("/chat", json=dict(agent="echo_remote", topic="passes",
                                                        message="loop-check", loop_passes=3))
             assert "loop answer" in response.text, response.text
@@ -1195,7 +1224,8 @@ def test_execution_claim_and_usage_survive_restart(tmp_path, monkeypatch, mapped
     assert all(usage[0][key] == value for key, value in stats.items())
 
 
-def test_peer_sequence_replay_scope_and_expiry(tmp_path, monkeypatch):
+@pytest.mark.parametrize("mode", ["isolated", "backing_git", "dependency_sync"])
+def test_peer_sequence_replay_scope_and_expiry(tmp_path, monkeypatch, mode):
     from agent import peer_sequences as sequence, remote_squid as peer, stats_db as db
 
     monkeypatch.setattr(db, "_DB_PATH", tmp_path / "db")
@@ -1209,8 +1239,8 @@ def test_peer_sequence_replay_scope_and_expiry(tmp_path, monkeypatch):
         conn.execute("INSERT INTO peer_sequence_grants(msg_id,provider) VALUES (?,'provider')", (root,))
         conn.execute("""INSERT INTO continuations(id,parent_id,origin_parent_id,child_id,request_key,
             mode,topic,agent,state,created,prompt,owner_json)
-            VALUES('step',?,?,?,'k','isolated','topic','a','successful',0,'follow up',?)""",
-            (root, root, child, json.dumps(dict(kind='peer', parent_id=root))))
+            VALUES('step',?,?,?,'k',?,'topic','a','successful',0,'follow up',?)""",
+            (root, root, child, mode, json.dumps(dict(kind='peer', parent_id=root))))
         conn.execute("""INSERT INTO remote_turns(msg_id,endpoint,principal,payload,epoch,remote_id)
             VALUES(?,'host:443/a','owner','{}','db',?)""", (mirror, root))
         conn.execute("INSERT INTO remote_progress VALUES(?,7,NULL,'personal')", (mirror,))
@@ -1664,3 +1694,85 @@ def test_peer_attachment_validation(tmp_path, monkeypatch):
                     [{"name": "invalid", "data": "!"}], []):
         with pytest.raises(ValueError):
             files.stage(invalid)
+
+
+@pytest.mark.parametrize("flow", [False, True])
+@pytest.mark.parametrize("kind", ["git", "dependencies", "schedule", "install", "failed_install"])
+def test_peer_sequence_authority(tmp_path, monkeypatch, flow, kind):
+    from types import SimpleNamespace
+    from agent import continuations as c, peer_sequences, remote_squid, server, stats_db as db
+
+    monkeypatch.setattr(db, "_DB_PATH", tmp_path / "db")
+    monkeypatch.setattr(c, "_enabled", True)
+    db.init_db()
+    topic = "peer_" + "a" * 64
+    uid = db.insert_user_message(topic, "worker", "commit and push", source="peer")
+    mid = db.insert_assistant_message(topic, "worker", uid, source="peer")
+    config = dict(harness="codex", model="original")
+    runtime = SimpleNamespace(fingerprint="first", provider=SimpleNamespace(id="provider"))
+    roots = [str(tmp_path)]
+    grant = dict(agents=["worker"], roots={"worker": roots})
+    monkeypatch.setattr(remote_squid, "pairing", lambda *_: grant)
+    monkeypatch.setattr(remote_squid, "aliases", lambda: {})
+    monkeypatch.setattr(db, "get_agent", lambda _: config)
+    monkeypatch.setattr(server, "_resolve_agent_runtime", lambda _: (None, None, None, runtime))
+    pin = json.dumps(remote_squid.loop_pin(config, runtime)) if flow else None
+    with db._connection() as conn:
+        conn.execute("INSERT INTO peer_requests VALUES('peer','request','digest',?)", (mid,))
+        conn.execute("INSERT INTO peer_sequence_grants VALUES (?,'desk',?,'provider',?)",
+                     (mid, peer_sequences.grant_digest(grant), pin))
+    token = c.mint(mid, c.capture_scope(roots, None))
+    assert token
+    body = dict(request_key="git", steps=[dict(mode="backing_git", prompt="commit and push"),
+                                          dict(mode="isolated", prompt="verify")])
+    if kind in {"dependencies", "install", "failed_install"}:
+        body["steps"][0] = dict(mode="dependency_sync", prompt=json.dumps(
+            dict(repository=str(tmp_path), operation="uv_sync")))
+    elif kind == "schedule":
+        body = dict(request_key="later", run_at="2099-01-01T00:00:00Z", mode="isolated", prompt="verify")
+    if flow:
+        with pytest.raises(PermissionError):
+            c.create(token, body)
+        return
+    row = c.create(token, body)
+    if kind in {"install", "failed_install"}:
+        import asyncio
+        from agent import dependency_sync as deps
+        code = 0 if kind == "install" else 1
+        monkeypatch.setitem(deps.COMMANDS, "uv_sync", (sys.executable, "-c", f"print('test install'); exit({code})"))
+        db.update_assistant_message(mid, "edited", None, "done")
+        c.complete(mid, True, "completed_and_synced")
+        asyncio.run(c.dispatch(c.claim(set()), None))
+        frame = dict(final=dict(status="done"))
+        peer_sequences.advance(mid, mid, frame)
+        child = peer_sequences.select_turn(mid, frame["next"]["id"])
+        assert "test install" in remote_squid.snapshot(child, 0)["final"]["content"]
+        assert bool(c.claim(set())) == (code == 0)
+        return
+    with db._connection() as conn:
+        assert c.authorization_error(conn, row) is None
+        roots.clear()
+        assert c.authorization_error(conn, row) == "owner_authorization_changed"
+
+
+@pytest.mark.parametrize("state", ["eligible", "claimed"])
+def test_peer_schedule_cancel_preserves_completed_answer(tmp_path, monkeypatch, state):
+    from agent import peer_sequences, stats_db as db
+
+    monkeypatch.setattr(db, "_DB_PATH", tmp_path / "db")
+    db.init_db()
+    root = db.insert_assistant_message("topic", "a", db.insert_user_message("topic", "a", "schedule"))
+    with db._connection() as conn:
+        conn.execute("""INSERT INTO continuations(id,parent_id,origin_parent_id,request_key,
+            mode,topic,agent,state,created,prompt,owner_json,run_at)
+            VALUES('later',?,?,'key','isolated','topic','a',?,0,'check',?,100)""",
+            (root, root, state, json.dumps(dict(kind='peer', parent_id=root))))
+    peer_sequences.cancel_scheduled_root(root)
+    frame = dict(final=dict(status='done', content='Original answer'))
+    peer_sequences.advance(root, root, frame)
+    if state == "eligible":
+        assert frame["final"] == dict(status="done", content="Original answer\nRemote schedule cancelled.")
+    else:
+        assert "final" not in frame
+        with db._connection() as conn:
+            assert conn.execute("SELECT cancel_requested FROM continuations WHERE id='later'").fetchone()[0] == 0

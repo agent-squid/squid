@@ -170,5 +170,8 @@ def check_launch(topic, agent, mid, roots):
         except PermissionError:
             raise ValueError("Shared peer key revoked") from None
         from .memory import topic_memory_squid_config
-        if topic_memory_squid_config(topic)["code_roots_missing"] or execution_roots(topic, agent) != (roots or []):
+        from .task_workspaces import for_turn
+        task = for_turn(mid)
+        expected = [task['worktree_path']] if task else execution_roots(topic, agent)
+        if topic_memory_squid_config(topic)["code_roots_missing"] or expected != (roots or []):
             raise ValueError("Shared repository scope changed")
