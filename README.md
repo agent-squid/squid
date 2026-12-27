@@ -139,6 +139,28 @@ You can also ask the current agent to delegate one local task. For example, “R
 
 Tags are created dynamically. If you send `#release@claude ...`, Squid creates or updates the `release` topic and remembers `claude` as its sticky agent. Later, `#release ...` continues that lane without retyping the agent. Topic autocomplete lets you browse existing tags, and old topics can be hidden or deleted when they are no longer useful.
 
+### Git identity for local repositories
+
+When you first add local code roots through chat, Squid asks for any missing
+Git commit name or email in each repository. You can skip setup and still edit
+and sync files. Squid uses its own identity for internal snapshots and merges.
+
+Saving fills only missing fields in that repository's local Git configuration.
+Topics using the same repository share those settings. Squid respects existing
+Git defaults and conditional includes (`includeIf`), so work and personal
+repositories can use different identities.
+
+For an existing topic, run these commands in the relevant repository on the
+Squid host to set or change your commit identity.
+
+```sh
+git config --local user.name "Your Name"
+git config --local user.email "you@example.com"
+```
+
+Git authentication remains separate. Use your SSH keys or credential helper
+for pushes. Switching topics leaves the active GitHub CLI account unchanged.
+
 ### Edit or stop a prompt
 
 Tap the pencil on a queued or running turn to cancel it. Once Squid confirms cancellation, it restores the prompt and attachments in the regular composer and stashes any existing draft. You can change the route, text, or attachments before pressing **Send**.

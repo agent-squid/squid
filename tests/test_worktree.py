@@ -349,6 +349,29 @@ def test_sync_after_turn_commits_and_merges(tmp_path):
     assert (repo / "new.txt").exists()
 
 
+def test_sync_ignores_inherited_checkout_and_index(tmp_path, monkeypatch):
+    repo = init_repo(tmp_path / "selected")
+    other = init_repo(tmp_path / "other")
+    (other / "file.txt").write_text("unrelated staged edit\n")
+    git(other, "add", "file.txt")
+    before = git(other, "write-tree").stdout
+
+    with monkeypatch.context() as env:
+        env.setenv("GIT_DIR", str(other / ".git"))
+        env.setenv("GIT_WORK_TREE", str(other))
+        env.setenv("GIT_INDEX_FILE", str(other / ".git/index"))
+        env.setenv("GIT_OBJECT_DIRECTORY", str(other / ".git/objects"))
+        assert worktree_mod.repo_root_for(str(repo)) == repo.resolve()
+        wt = ensure_worktree(repo, "t", "403")
+        assert (wt / "file.txt").read_text() == "base\n"
+        (wt / "file.txt").write_text("selected edit\n")
+        assert sync_after_turn(repo, "t", "403", msg_id=403) == []
+
+    assert (repo / "file.txt").read_text() == "selected edit\n"
+    assert (other / "file.txt").read_text() == "unrelated staged edit\n"
+    assert git(other, "write-tree").stdout == before
+
+
 def test_sync_after_turn_is_noop_when_no_worktree(tmp_path):
     repo = init_repo(tmp_path / "repo")
     conflicts = sync_after_turn(repo, "t", "999", msg_id=999)

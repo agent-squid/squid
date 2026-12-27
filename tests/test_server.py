@@ -3687,8 +3687,7 @@ def test_detached_update_serializes_and_runs_installed_cli(tmp_path, monkeypatch
     assert (tmp_path / "actions").read_text().splitlines() == ["install", "stop", "start"]
 
 
-@pytest.mark.parametrize("global_scope", [False, True])
-def test_optional_git_identity_setup(tmp_path, monkeypatch, global_scope):
+def test_optional_git_identity_setup(tmp_path, monkeypatch):
     repo = tmp_path / "repo"
     repo.mkdir()
     monkeypatch.setenv("GIT_CONFIG_GLOBAL", str(tmp_path / "global"))
@@ -3704,7 +3703,7 @@ def test_optional_git_identity_setup(tmp_path, monkeypatch, global_scope):
     git("init")
     pending = [{"repo": str(repo), "missing": ["name", "email"]}]
     assert client.get(url).json() == {"pending": pending}
-    data = {"repo": str(repo), "name": "Example", "email": "test@example.org", "global_scope": global_scope}
+    data = {"repo": str(repo), "name": "Example", "email": "test@example.org"}
     assert client.put(url, json={**data, "repo": str(tmp_path)}).status_code == 400
     assert client.put(url, json={**data, "email": "invalid"}).status_code == 400
     assert client.get(url).json() == {"pending": pending}
@@ -3712,11 +3711,11 @@ def test_optional_git_identity_setup(tmp_path, monkeypatch, global_scope):
     assert client.get(url).json()["pending"][0]["missing"] == ["email"]
     assert client.put(url, json=data).json() == {"pending": []}
     assert git("config", "--get", "user.name") == "Existing"
-    assert git("config", "--global" if global_scope else "--local", "--get", "user.email") == data["email"]
-    assert (tmp_path / "global").exists() == global_scope
+    assert git("config", "--local", "--get", "user.email") == data["email"]
+    assert not (tmp_path / "global").exists()
 
 
-def test_git_identity_masked_global_save_leaves_defaults_untouched(tmp_path, monkeypatch):
+def test_git_identity_rejects_global_save(tmp_path, monkeypatch):
     repo = tmp_path / "repo"
     repo.mkdir()
     defaults = tmp_path / "global"
@@ -3728,7 +3727,51 @@ def test_git_identity_masked_global_save_leaves_defaults_untouched(tmp_path, mon
     client = PairedBrowserClient(server.app)
     url = "/topics/squid/git-identity"
     data = {"repo": str(repo), "name": "Example", "email": "test@example.org"}
-    assert client.put(url, json={**data, "global_scope": True}).status_code == 400
+    assert client.put(url, json={**data, "global_scope": True}).status_code == 422
     assert not defaults.exists()
     assert client.put(url, json=data).json() == {"pending": []}
     assert not defaults.exists()
+
+
+def test_git_identity_respects_conditional_includes(tmp_path, monkeypatch):
+    work = tmp_path / "work"
+    personal = tmp_path / "personal"
+    for repo in (work, personal):
+        subprocess.run(["git", "init", "-q", str(repo)], check=True)
+    defaults = tmp_path / "global"
+    defaults.write_text(f'[includeIf "gitdir:{work}/"]\n    path = work.gitconfig\n')
+    (tmp_path / "work.gitconfig").write_text("[user]\n    name = Work\n    email = work@example.org\n")
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", str(defaults))
+    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
+    monkeypatch.setattr(server, "topic_memory_squid_config",
+                        lambda topic: {"code_roots": [str(work), str(personal)]})
+    client = PairedBrowserClient(server.app)
+    url = "/topics/squid/git-identity"
+    pending = [{"repo": str(personal), "missing": ["name", "email"]}]
+    assert client.get(url).json()["pending"] == pending
+    before = (work / ".git/config").read_bytes()
+    data = {"repo": str(work), "name": "Personal", "email": "personal@example.org"}
+    assert client.put(url, json=data).json()["pending"] == pending
+    assert (work / ".git/config").read_bytes() == before
+    assert client.put(url, json={**data, "repo": str(personal)}).json()["pending"] == []
+
+
+def test_git_identity_ignores_inherited_checkout(tmp_path, monkeypatch):
+    selected, other = tmp_path / "selected", tmp_path / "other"
+    for repo in (selected, other):
+        subprocess.run(["git", "init", "-q", str(repo)], check=True)
+    before = (other / ".git/config").read_bytes()
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", str(tmp_path / "global"))
+    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
+    monkeypatch.setenv("GIT_DIR", str(other / ".git"))
+    monkeypatch.setenv("GIT_COMMON_DIR", str(other / ".git"))
+    monkeypatch.setenv("GIT_WORK_TREE", str(other))
+    monkeypatch.setenv("GIT_CONFIG", str(other / ".git/config"))
+    monkeypatch.setattr(server, "topic_memory_squid_config", lambda topic: {"code_roots": [str(selected)]})
+    client = PairedBrowserClient(server.app)
+    url = "/topics/squid/git-identity"
+    assert client.get(url).json()["pending"] == [{"repo": str(selected), "missing": ["name", "email"]}]
+    data = {"repo": str(selected), "name": "Example", "email": "test@example.org"}
+    assert client.put(url, json=data).json() == {"pending": []}
+    assert data["email"] in (selected / ".git/config").read_text()
+    assert (other / ".git/config").read_bytes() == before

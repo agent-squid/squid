@@ -174,6 +174,18 @@ def _promote_new_ignored_files(repo_root: Path, wt: Path) -> None:
             os.unlink(tmp)
 
 
+def repository_git_env() -> dict[str, str]:
+    """Resolve repositories from cwd even when Squid was launched by Git."""
+    env = os.environ.copy()
+    for key in (
+        "GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_CONFIG", "GIT_IMPLICIT_WORK_TREE",
+        "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+        "GIT_QUARANTINE_PATH", "GIT_NAMESPACE", "GIT_SHALLOW_FILE", "GIT_PREFIX",
+    ):
+        env.pop(key, None)
+    return env
+
+
 def _run_git(
     cwd: Path,
     *args: str,
@@ -189,7 +201,7 @@ def _run_git(
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         check=check,
-        env=env,
+        env=repository_git_env() if env is None else env,
         input=input,
     )
 
@@ -209,7 +221,7 @@ def blocker_message(blockers: list[dict]) -> str:
 
 
 def _internal_commit_env() -> dict[str, str]:
-    env = os.environ.copy()
+    env = repository_git_env()
     # Hidden snapshots and integration merges must not inherit a partial identity.
     for role in ("AUTHOR", "COMMITTER"):
         env[f"GIT_{role}_NAME"] = "Squid"
@@ -222,7 +234,7 @@ def _snapshot_tree(repo_root: Path) -> str:
     os.close(fd)
     os.unlink(index_path)
     try:
-        env = os.environ.copy()
+        env = repository_git_env()
         env["GIT_INDEX_FILE"] = index_path
         _run_git(repo_root, "read-tree", "HEAD", env=env)
         _run_git(repo_root, "add", "-A", "--", ".", env=env)
@@ -272,7 +284,7 @@ def _snapshot_dir(repo_root: Path, work_tree: Path, base_commit: Optional[str]) 
     os.close(fd)
     os.unlink(index_path)
     try:
-        env = os.environ.copy()
+        env = repository_git_env()
         env["GIT_INDEX_FILE"] = index_path
         env["GIT_WORK_TREE"] = str(work_tree)
         if base_commit is not None:

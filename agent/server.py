@@ -733,11 +733,10 @@ class TopicMemoryCodeRootsRequest(BaseModel):
     code_roots_skipped: bool = False
 
 
-class GitIdentityRequest(BaseModel):
+class GitIdentityRequest(BaseModel, extra="forbid"):
     repo: str
     name: str = Field("", max_length=256)
     email: str = Field("", max_length=320)
-    global_scope: bool = False
 
 
 class TopicHiddenRequest(BaseModel):
@@ -3187,13 +3186,21 @@ async def put_topic_memory_code_roots_route(topic: str, req: TopicMemoryCodeRoot
         return JSONResponse({"error": str(exc)}, status_code=400)
 
 
+def _identity_config(repo: Path, *args: str, check: bool = False) -> subprocess.CompletedProcess:
+    from .worktree import repository_git_env
+
+    # An explicit Git directory prevents falling back to a parent checkout
+    # if the selected repository disappears between discovery and save.
+    return subprocess.run(
+        ["git", "--git-dir", str(repo / ".git"), "config", *args],
+        cwd=repo, env=repository_git_env(), capture_output=True, check=check, timeout=5,
+    )
+
+
 def _missing_git_identity(repo: Path) -> list[str]:
     missing = []
     for field in ("name", "email"):
-        result = subprocess.run(
-            ["git", "config", "--get", f"user.{field}"], cwd=repo,
-            capture_output=True, timeout=5,
-        )
+        result = _identity_config(repo, "--get", f"user.{field}")
         if result.returncode not in (0, 1):
             raise RuntimeError("Cannot read Git configuration")
         if not result.stdout.strip():
@@ -3201,7 +3208,7 @@ def _missing_git_identity(repo: Path) -> list[str]:
     return missing
 
 
-# A global save can affect the effective identity in every other repository.
+# Serialize the identity check and writes across simultaneous setup forms.
 _git_identity_lock = threading.Lock()
 
 
@@ -3221,22 +3228,10 @@ def _write_missing_git_identity(repo: Path, req: GitIdentityRequest) -> None:
         if field == "email" and not re.fullmatch(r"[^@\s]+@[^@\s]+", value):
             raise ValueError("Enter a valid Git email address.")
         values[field] = value
-    scope = "--global" if req.global_scope else "--local"
-    if req.global_scope:
-        # An explicitly empty local value still masks a global default.
-        # Check every field before writing either one.
-        for field in values:
-            existing = subprocess.run(
-                ["git", "config", "--get", f"user.{field}"], cwd=repo,
-                capture_output=True, timeout=5,
-            )
-            if existing.returncode != 1:
-                raise ValueError("An empty Git setting already exists. Save locally instead.")
     for field, value in values.items():
-        subprocess.run(["git", "config", scope, f"user.{field}", value], cwd=repo,
-                       capture_output=True, check=True, timeout=5)
+        _identity_config(repo, "--local", f"user.{field}", value, check=True)
     if _missing_git_identity(repo):
-        raise ValueError("Repository settings override the global identity. Save locally instead.")
+        raise ValueError("Git still reports a missing identity. Check the repository configuration.")
 
 
 @app.get("/topics/{topic}/git-identity")

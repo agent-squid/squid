@@ -663,6 +663,32 @@ Updates the `squid.code_roots` list in the topic's memory frontmatter (see the
 
 ---
 
+### GET /topics/{topic}/git-identity
+
+Returns local Git repositories in the topic's code roots with missing commit
+identity fields. The check uses effective Git settings, including conditional
+includes. Regular folders and unreadable repositories are skipped.
+
+```json
+{"pending": [{"repo": "/home/me/project", "missing": ["name", "email"]}]}
+```
+
+### PUT /topics/{topic}/git-identity
+
+Send the repository path returned by GET and the missing fields.
+
+```json
+{"repo": "/home/me/project", "name": "Your Name", "email": "you@example.com"}
+```
+
+Squid rechecks the topic's repositories and writes only missing fields with
+`git config --local`. The response has the same shape as GET. An empty
+`pending` list means no readable repository needs setup. Invalid repository
+paths or identity values return 400. Unsupported fields such as `global_scope`
+return 422. Git access failures during a save return 409.
+
+---
+
 ### GET /topics/{topic}/sessions
 
 Returns all agents with active sessions for a topic.

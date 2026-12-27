@@ -18303,13 +18303,16 @@ function showCodeRootsSetup(topic, parsed, submissionScope, submissionSearch, re
         try {
           const res = await fetch(identityUrl, {
             method: 'PUT', headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ repo, ...Object.fromEntries(fields), global_scope: fields.has('global_scope') }),
+            signal: AbortSignal.timeout?.(30000),
+            body: JSON.stringify({ repo, ...Object.fromEntries(fields) }),
           });
           const data = await res.json();
           if (!res.ok) throw new Error(data.error || 'Unable to save Git identity.');
           showIdentity(data.pending);
         } catch (err) {
-          alert.textContent = err.message;
+          alert.textContent = err.name === 'TimeoutError'
+            ? 'Save timed out. Check your Git settings, retry, or skip setup.'
+            : err.message;
         } finally {
           for (const control of setupForm.elements) control.disabled = false;
         }
