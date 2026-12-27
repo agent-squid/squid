@@ -73,7 +73,7 @@ from .resolve import agent_ref_for_storage, remove_pi_models_store, resolve_agen
 from .runners import list_active_procs, kill_all_procs, kill_procs_by_topic, kill_proc_by_msg_id, get_active_agent_for_topic, set_process_change_listener
 from .history import list_history, list_history_by_ids, list_history_around
 from .stats_db import get_usage_stats, is_squid_worktree_path
-from .topic_queue import TopicDispatcher
+from .topic_queue import TopicDispatcher, worktree_blocker_tools
 from .context_sync import sync_now, maybe_sync
 from .topics import memory_root_slug, normalize_topic_slug
 from . import remote_squid, peer_settings, peer_conversations
@@ -265,7 +265,7 @@ async def _active_worktree_blockers(topic: str, code_roots: list[str]) -> list[d
     for rec in await asyncio.to_thread(get_all_worktrees_for_topic, topic):
         if rec.get("repo_root") not in repo_roots:
             continue
-        if rec.get("status") in {"conflict", "promotion_failed"}:
+        if rec.get("status") in {"conflict", "git_identity_missing", "promotion_failed"}:
             blockers.append({
                 "repo_root": rec.get("repo_root"),
                 "worktree_path": rec.get("worktree_path"),
@@ -291,33 +291,6 @@ async def _repo_roots_for_code_roots(code_roots: list[str]) -> list[Path]:
         seen.add(key)
         repo_roots.append(repo_root)
     return repo_roots
-
-
-def _worktree_blocker_tools(blockers: list[dict]) -> list[dict]:
-    tools: list[dict] = []
-    for blocker in blockers:
-        conflicts = blocker.get("conflicts") if isinstance(blocker.get("conflicts"), list) else []
-        files = (
-            [{"status": "U", "path": path} for path in conflicts if isinstance(path, str) and path]
-            or [{"status": "M", "path": "worktree changes"}]
-        )
-        tools.append({
-            "name": "GitDiff",
-            "repo": blocker.get("repo_root"),
-            "source": blocker.get("repo_root"),
-            "worktree_repo": blocker.get("worktree_path"),
-            "worktree_status": blocker.get("status") or "pending",
-            "worktree_conflicts": conflicts,
-            "integration_worktree_path": blocker.get("integration_worktree_path") or "",
-            "worktree_blocker": True,
-            "worktree_msg_id": blocker.get("msg_id"),
-            "files": files,
-            "file_count": len(files),
-            "additions": 0,
-            "deletions": 0,
-            "diff": "",
-        })
-    return tools
 
 
 def _resolve_agent_runtime(agent_config: dict) -> tuple[str, Optional[str], str, object]:
@@ -758,6 +731,13 @@ class TopicMemoryRequest(BaseModel):
 class TopicMemoryCodeRootsRequest(BaseModel):
     code_roots: Optional[list[str]] = None
     code_roots_skipped: bool = False
+
+
+class GitIdentityRequest(BaseModel):
+    repo: str
+    name: str = Field("", max_length=256)
+    email: str = Field("", max_length=320)
+    global_scope: bool = False
 
 
 class TopicHiddenRequest(BaseModel):
@@ -1601,7 +1581,7 @@ async def _prepare_chat_turn(
     if WORKTREE_ISOLATION_ENABLED and code_roots and not task_targeted:
         repo_roots = await _repo_roots_for_code_roots(code_roots)
         if repo_roots:
-            from .worktree import settle_worktrees_before_turn
+            from .worktree import blocker_message, settle_worktrees_before_turn
             blockers = await settle_worktrees_before_turn(topic, repo_roots)
         else:
             blockers = []
@@ -1623,11 +1603,11 @@ async def _prepare_chat_turn(
                                                          adhoc=adhoc, flow_run_id=flow_run_id, flow_route=flow_route)
             update_assistant_message(
                 blocked_asst_id,
-                f"Blocked: worktree sync requires attention before starting another turn — {blocker_desc}",
-                None, status="error", context=json.dumps(_worktree_blocker_tools(blockers)),
+                f"Blocked: {blocker_message(blockers)} — {blocker_desc}",
+                None, status="error", context=json.dumps(worktree_blocker_tools(blockers)),
             )
             return JSONResponse({
-                "error": "worktree sync requires attention before starting another turn",
+                "error": blocker_message(blockers),
                 "worktrees": blockers,
                 "msg_id": blocked_asst_id,
             }, status_code=409)
@@ -3207,6 +3187,95 @@ async def put_topic_memory_code_roots_route(topic: str, req: TopicMemoryCodeRoot
         return JSONResponse({"error": str(exc)}, status_code=400)
 
 
+def _missing_git_identity(repo: Path) -> list[str]:
+    missing = []
+    for field in ("name", "email"):
+        result = subprocess.run(
+            ["git", "config", "--get", f"user.{field}"], cwd=repo,
+            capture_output=True, timeout=5,
+        )
+        if result.returncode not in (0, 1):
+            raise RuntimeError("Cannot read Git configuration")
+        if not result.stdout.strip():
+            missing.append(field)
+    return missing
+
+
+# A global save can affect the effective identity in every other repository.
+_git_identity_lock = threading.Lock()
+
+
+def _save_git_identity(repo: Path, req: GitIdentityRequest) -> None:
+    with _git_identity_lock:
+        _write_missing_git_identity(repo, req)
+
+
+def _write_missing_git_identity(repo: Path, req: GitIdentityRequest) -> None:
+    # Recheck at save time so stale forms cannot overwrite an existing identity.
+    missing = _missing_git_identity(repo)
+    values = {}
+    for field in missing:
+        value = getattr(req, field).strip()
+        if not value or any(c in value for c in "\r\n\0<>"):
+            raise ValueError(f"Enter a valid Git {field}.")
+        if field == "email" and not re.fullmatch(r"[^@\s]+@[^@\s]+", value):
+            raise ValueError("Enter a valid Git email address.")
+        values[field] = value
+    scope = "--global" if req.global_scope else "--local"
+    if req.global_scope:
+        # An explicitly empty local value still masks a global default.
+        # Check every field before writing either one.
+        for field in values:
+            existing = subprocess.run(
+                ["git", "config", "--get", f"user.{field}"], cwd=repo,
+                capture_output=True, timeout=5,
+            )
+            if existing.returncode != 1:
+                raise ValueError("An empty Git setting already exists. Save locally instead.")
+    for field, value in values.items():
+        subprocess.run(["git", "config", scope, f"user.{field}", value], cwd=repo,
+                       capture_output=True, check=True, timeout=5)
+    if _missing_git_identity(repo):
+        raise ValueError("Repository settings override the global identity. Save locally instead.")
+
+
+@app.get("/topics/{topic}/git-identity")
+async def get_topic_git_identity(topic: str):
+    return await _topic_git_identity(topic)
+
+
+@app.put("/topics/{topic}/git-identity")
+async def put_topic_git_identity(topic: str, req: GitIdentityRequest):
+    return await _topic_git_identity(topic, req)
+
+
+async def _topic_git_identity(topic: str, req: Optional[GitIdentityRequest] = None):
+    topic = _normalize_topic_response(topic)
+    if isinstance(topic, JSONResponse):
+        return topic
+    roots = topic_memory_squid_config(topic).get("code_roots") or []
+    repos = await _repo_roots_for_code_roots(roots)
+    try:
+        if req is not None:
+            if Path(req.repo) not in repos:
+                return JSONResponse({"error": "Repository is no longer a topic code root."}, status_code=400)
+            await asyncio.to_thread(_save_git_identity, Path(req.repo), req)
+        pending = []
+        for repo in repos:
+            try:
+                missing = await asyncio.to_thread(_missing_git_identity, repo)
+            except (OSError, RuntimeError, subprocess.SubprocessError):
+                # An unrelated unreadable root must not obscure a successful save.
+                continue
+            if missing:
+                pending.append({"repo": str(repo), "missing": missing})
+        return JSONResponse({"pending": pending})
+    except ValueError as exc:
+        return JSONResponse({"error": str(exc)}, status_code=400)
+    except (OSError, RuntimeError, subprocess.SubprocessError):
+        return JSONResponse({"error": "Check Git configuration and file permissions, or skip setup."}, status_code=409)
+
+
 @app.put("/topics/{topic}/hidden")
 async def set_topic_hidden_route(topic: str, req: TopicHiddenRequest):
     topic = _normalize_topic_response(topic)
@@ -3751,19 +3820,26 @@ async def retry_worktree_resolution(msg_id: int, req: WorktreeDiscardRequest):
     if msg_id in get_active_msg_ids():
         return JSONResponse({"error": "worktree is still running"}, status_code=409)
 
-    from .worktree import ConflictMarkersRemainError, promote_resolved_integration_worktree, remove_worktree, sync_after_turn
-    if rec.get("status") in {"pending", "active"}:
+    from .worktree import (
+        ConflictMarkersRemainError, integration_worktree_path, promote_resolved_integration_worktree,
+        remove_worktree, sync_after_turn, sync_failure_status, worktree_path,
+    )
+    if rec.get("status") == "git_identity_missing" and not worktree_path(repo_root, topic, wt_key).is_dir():
+        return JSONResponse({"error": "Saved turn directory is missing. Restore it before retrying."}, status_code=409)
+    if rec.get("status") in {"pending", "active", "git_identity_missing"}:
         try:
             conflict_files = await asyncio.to_thread(sync_after_turn, repo_root, topic, wt_key, msg_id)
         except RuntimeError as exc:
-            await asyncio.to_thread(mark_worktree_status, topic, wt_key, str(repo_root), "promotion_failed")
-            return JSONResponse({"error": str(exc), "status": "promotion_failed"}, status_code=409)
+            status = sync_failure_status(exc)
+            await asyncio.to_thread(mark_worktree_status, topic, wt_key, str(repo_root), status)
+            return JSONResponse({"error": str(exc), "status": status}, status_code=409)
         if conflict_files:
             await asyncio.to_thread(mark_worktree_status, topic, wt_key, str(repo_root), "conflict")
             return JSONResponse({
                 "error": "worktree sync conflict",
                 "status": "conflict",
                 "conflicts": conflict_files,
+                "integration_worktree_path": str(integration_worktree_path(repo_root, topic, wt_key)),
             }, status_code=409)
         await asyncio.to_thread(remove_worktree, repo_root, topic, wt_key)
         await asyncio.to_thread(delete_worktree, topic, wt_key, str(repo_root))

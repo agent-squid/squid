@@ -919,3 +919,77 @@ def test_full_per_turn_lifecycle(tmp_path):
     # All three turns' files should now be on main
     for msg_id in (701, 702, 703):
         assert (repo / f"turn_{msg_id}.txt").exists()
+
+
+@pytest.mark.parametrize("empty_env", [False, True])
+def test_sync_without_git_identity(tmp_path, monkeypatch, empty_env):
+    repo = init_repo(tmp_path / "repo")
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", os.devnull)
+    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
+    for role in ("AUTHOR", "COMMITTER"):
+        for field in ("NAME", "EMAIL"):
+            if empty_env:
+                monkeypatch.setenv(f"GIT_{role}_{field}", "")
+            else:
+                monkeypatch.delenv(f"GIT_{role}_{field}", raising=False)
+    git(repo, "config", "user.useConfigOnly", "true")
+    git(repo, "config", "--unset", "user.email")
+    git(repo, "config", "--unset", "user.name")
+    wt = ensure_worktree(repo, "t", "402")
+    (wt / "new.txt").write_text("saved edit")
+    assert sync_after_turn(repo, "t", "402", 402) == []
+    assert (repo / "new.txt").read_text() == "saved edit"
+
+
+def test_missing_git_identity_blocks_until_retry(tmp_path, monkeypatch):
+    # Reproduce the old server's merge environment until the final retry.
+    run_git = worktree_mod._run_git
+
+    def legacy_merge(cwd, *args, **kwargs):
+        if args[0] == "merge":
+            kwargs.pop("env", None)
+        return run_git(cwd, *args, **kwargs)
+
+    monkeypatch.setattr(worktree_mod, "_run_git", legacy_merge)
+    import json
+    from agent import server
+    from agent.topic_queue import worktree_blocker_tools
+
+    monkeypatch.setattr(stats_db, "_DB_PATH", tmp_path / "retry.db")
+    stats_db.init_db()
+    repo = init_repo(tmp_path / "repo")
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", os.devnull)
+    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
+    for role in ("AUTHOR", "COMMITTER"):
+        for field in ("NAME", "EMAIL"):
+            monkeypatch.delenv(f"GIT_{role}_{field}", raising=False)
+    git(repo, "config", "user.useConfigOnly", "true")
+    git(repo, "config", "--unset", "user.email")
+    wt = ensure_worktree(repo, "t", "401")
+    (wt / "new.txt").write_text("saved edit")
+    stats_db.save_worktree("t", "401", str(repo), str(wt), "")
+    rec = stats_db.get_worktrees("t", "401")[0]
+    status, _ = worktree_mod._settle_record("t", rec, admission=True)
+    assert status == "git_identity_missing"
+    assert stats_db.get_worktrees("t", "401")[0]["status"] == status
+    assert worktree_mod.sync_failure_status(RuntimeError("other failure")) == "promotion_failed"
+    assert "Retry Sync" in worktree_mod.blocker_message([{"status": status}])
+    assert not (repo / "new.txt").exists()
+    blockers = asyncio.run(worktree_mod.settle_worktrees_before_turn("t", [repo]))
+    assert worktree_blocker_tools(blockers)[0]["worktree_msg_id"] == "401"
+
+    def retry():
+        request = server.WorktreeDiscardRequest(topic="t", repo=str(repo))
+        return asyncio.run(server.retry_worktree_resolution(401, request))
+
+    failed = retry()
+    assert failed.status_code == 409
+    assert json.loads(failed.body)["status"] == status
+    moved = wt.rename(tmp_path / "saved")
+    assert retry().status_code == 409
+    assert stats_db.get_worktrees("t", "401")[0]["status"] == status
+    moved.rename(wt)
+    monkeypatch.setattr(worktree_mod, "_run_git", run_git)
+    assert retry().status_code == 200
+    assert not stats_db.get_worktrees("t", "401")
+    assert (repo / "new.txt").read_text() == "saved edit"

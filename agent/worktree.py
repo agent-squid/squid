@@ -194,12 +194,26 @@ def _run_git(
     )
 
 
+class MissingGitIdentity(RuntimeError):
+    """Git stopped before merging, so the saved turn can be retried safely."""
+
+
+def sync_failure_status(exc: Exception) -> str:
+    return "git_identity_missing" if isinstance(exc, MissingGitIdentity) else "promotion_failed"
+
+
+def blocker_message(blockers: list[dict]) -> str:
+    if any(b.get("status") == "git_identity_missing" for b in blockers):
+        return "Git needs a name and email. Set user.name and user.email in the affected repository, then select Retry Sync."
+    return "worktree sync requires attention before starting another turn"
+
+
 def _internal_commit_env() -> dict[str, str]:
     env = os.environ.copy()
-    env.setdefault("GIT_AUTHOR_NAME", "Squid")
-    env.setdefault("GIT_AUTHOR_EMAIL", "squid@example.invalid")
-    env.setdefault("GIT_COMMITTER_NAME", env["GIT_AUTHOR_NAME"])
-    env.setdefault("GIT_COMMITTER_EMAIL", env["GIT_AUTHOR_EMAIL"])
+    # Hidden snapshots and integration merges must not inherit a partial identity.
+    for role in ("AUTHOR", "COMMITTER"):
+        env[f"GIT_{role}_NAME"] = "Squid"
+        env[f"GIT_{role}_EMAIL"] = "squid@example.invalid"
     return env
 
 
@@ -579,7 +593,11 @@ def sync_after_turn(
             if task:
                 from .task_workspaces import save_integration
                 save_integration(task, topic, agent, integration_wt, current_commit)
-            result = _run_git(integration_wt, "merge", "--no-commit", "--no-ff", turn_commit, check=False)
+            # Git checks committer identity even for a no-commit merge.
+            result = _run_git(
+                integration_wt, "merge", "--no-commit", "--no-ff", turn_commit,
+                check=False, env=_internal_commit_env(),
+            )
             if result.returncode != 0:
                 conflicts = [
                     f for f in (
@@ -593,6 +611,14 @@ def sync_after_turn(
                     keep_integration_wt = True
                     log.warning("integration merge conflicts in %s: %s file(s)", repo_root, len(conflicts))
                     return conflicts
+                # Task recovery retains its integration directory and has a separate workflow.
+                if not task and any(marker in result.stderr.lower() for marker in (
+                    "identity unknown", "unable to auto-detect email address",
+                    "auto-detection is disabled", "empty ident name",
+                )):
+                    raise MissingGitIdentity(
+                        "Set Git user.name and user.email in the repository, then select Retry Sync."
+                    )
                 raise RuntimeError(
                     f"git merge {turn_commit} failed in integration worktree without "
                     f"conflict markers (exit {result.returncode}, stderr: {result.stderr.strip()!r})"
@@ -808,7 +834,7 @@ def _settle_record(topic: str, rec: dict, *, admission: bool) -> tuple[str, list
         if current is None:
             return "removed", []
         status = current.get("status") or "pending"
-        if status in {"conflict", "promotion_failed", "discarded", "resolved"}:
+        if status in {"conflict", "git_identity_missing", "promotion_failed", "discarded", "resolved"}:
             return status, []
         if admission and status == "synced":
             return status, []
@@ -822,10 +848,11 @@ def _settle_record(topic: str, rec: dict, *, admission: bool) -> tuple[str, list
             remove_worktree(repo, topic, key)
             delete_worktree(topic, key, root)
             return "removed", []
-        except Exception:
-            mark_worktree_status(topic, key, root, "promotion_failed")
+        except Exception as exc:
+            status = sync_failure_status(exc)
+            mark_worktree_status(topic, key, root, status)
             log.exception("worktree settlement failed for %s topic=%s key=%s", root, topic, key)
-            return "promotion_failed", []
+            return status, []
 
 
 async def cleanup_worktrees(topic: str) -> dict[str, list[str]]:
@@ -847,7 +874,7 @@ async def cleanup_worktrees(topic: str) -> dict[str, list[str]]:
 
     for rec in records:
         wt_key = rec["agent"]
-        if rec.get("status") in {"conflict", "promotion_failed", "discarded", "resolved"}:
+        if rec.get("status") in {"conflict", "git_identity_missing", "promotion_failed", "discarded", "resolved"}:
             log.debug(
                 "worktree skip — requires manual attention: topic=%s key=%s status=%s",
                 topic, wt_key, rec.get("status"),
@@ -922,7 +949,7 @@ async def settle_worktrees_before_turn(topic: str, repo_roots: list[Path]) -> li
             continue
 
         status, files = await asyncio.to_thread(_settle_record, topic, rec, admission=True)
-        if status in {"conflict", "promotion_failed"}:
+        if status in {"conflict", "git_identity_missing", "promotion_failed"}:
             blocker["status"] = status
             if files:
                 blocker["conflicts"] = files

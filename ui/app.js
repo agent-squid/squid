@@ -9091,7 +9091,7 @@ function markVisibleWorktreeResolved(msgId, sourceRepo, message) {
     }
     const toggle = block.querySelector('.tool-toggle');
     if (toggle) {
-      toggle.textContent = toggle.textContent.replace(/ · (conflict|promotion_failed|pending|active)\b/, ` · ${toggleLabel}`);
+      toggle.textContent = toggle.textContent.replace(/ · (conflict|Git identity required|promotion_failed|pending|active)\b/, ` · ${toggleLabel}`);
     }
   });
 }
@@ -9294,7 +9294,8 @@ function makeToolBlock(tool, msgId, timestamp, messageTopic = null) {
       : null;
     const worktreeBlocked = !!worktreeStatus && worktreeStatus !== 'synced';
     if (worktreeStatus) block.dataset.worktreeStatus = worktreeStatus;
-    const statusLabel = worktreeStatus === 'resolved' ? 'Conflict Resolved' : worktreeStatus;
+    const statusLabel = worktreeStatus === 'git_identity_missing' ? 'Git identity required'
+      : worktreeStatus === 'resolved' ? 'Conflict Resolved' : worktreeStatus;
     const statusSuffix = worktreeBlocked ? ` · ${statusLabel}` : '';
     toggle.textContent = `Changed files: ${count} file${count !== 1 ? 's' : ''}, +${additions} -${deletions}${statusSuffix}`;
 
@@ -9316,7 +9317,12 @@ function makeToolBlock(tool, msgId, timestamp, messageTopic = null) {
       notice.className = 'gitdiff-sync-notice';
       const conflicts = Array.isArray(tool.worktree_conflicts) ? tool.worktree_conflicts : [];
       const conflictText = conflicts.length ? conflicts.join(', ') : 'changed files';
-      notice.textContent = worktreeStatus === 'conflict'
+      if (worktreeStatus === 'git_identity_missing') {
+        notice.append(`Git needs your name and email to sync. In ${sourceRepo || 'the affected repository'} on the Squid host, run these commands with your details:`);
+        const commands = document.createElement('pre');
+        commands.textContent = 'git config user.name "Your Name"\ngit config user.email "you@example.com"';
+        notice.append(commands, "Then select Retry Sync to unblock this topic.");
+      } else notice.textContent = worktreeStatus === 'conflict'
         ? `Worktree sync conflict: ${conflictText}. New turns for this topic are blocked until the integration worktree is resolved or discarded.`
         : worktreeStatus === 'promotion_failed'
           ? `Worktree sync failed. New turns for this topic are blocked until this worktree is resolved or discarded.`
@@ -9397,6 +9403,17 @@ function makeToolBlock(tool, msgId, timestamp, messageTopic = null) {
               }
               ({ res, data } = await postRetry(true));
             }
+            if (!res.ok && data.status && data.status !== worktreeStatus
+                && ['conflict', 'git_identity_missing', 'promotion_failed'].includes(data.status)) {
+              realtimeWorktreeStates.set(_realtimeWorktreeKey(msgId, sourceRepo), data.status);
+              const updated = makeToolBlock({
+                ...tool, worktree_status: data.status, worktree_conflicts: data.conflicts || [],
+                integration_worktree_path: data.integration_worktree_path || '',
+              }, msgId, timestamp, messageTopic);
+              updated.classList.add('tool-expanded');
+              block.replaceWith(updated);
+              return;
+            }
             if (!res.ok || !data.ok) throw new Error(data.error || 'Resolve failed');
             const resolvedMessage = data.already_resolved
               ? 'Worktree was already resolved. Future turns for this topic can start normally.'
@@ -9409,7 +9426,14 @@ function makeToolBlock(tool, msgId, timestamp, messageTopic = null) {
             retryBtn.disabled = false;
             retryBtn.textContent = retryLabel;
             retryBtn.title = msg;
-            notice.textContent = `${retryLabel} failed: ${msg}`;
+            if (worktreeStatus === 'git_identity_missing' && notice.querySelector('pre')) {
+              const error = notice.querySelector('[role="alert"]') || document.createElement('div');
+              error.setAttribute('role', 'alert');
+              error.textContent = msg;
+              notice.appendChild(error);
+            } else {
+              notice.textContent = `${retryLabel} failed: ${msg}`;
+            }
           }
         });
         actions.appendChild(retryBtn);
@@ -9679,7 +9703,7 @@ function makeToolBlock(tool, msgId, timestamp, messageTopic = null) {
         body.appendChild(actions);
       }
 
-      if (tool.integration_worktree_path) {
+      if (tool.integration_worktree_path && worktreeStatus !== 'git_identity_missing') {
         const pathLine = document.createElement('div');
         pathLine.className = 'gitdiff-sync-path';
         pathLine.textContent = tool.integration_worktree_path;
@@ -18250,6 +18274,49 @@ function showCodeRootsSetup(topic, parsed, submissionScope, submissionSearch, re
       resolve(ready);
     }
 
+    const identityUrl = `/topics/${encodeURIComponent(topic)}/git-identity`;
+    const skippedRepos = new Set();
+    function showIdentity(pending) {
+      const remaining = pending.filter(entry => !skippedRepos.has(entry.repo));
+      if (!remaining.length) return close(true);
+      const { repo, missing } = remaining[0];
+      setupForm.replaceChildren(document.getElementById('git-identity-template').content.cloneNode(true));
+      setupForm.setAttribute('aria-label', `Git identity for #${topic}`);
+      setupForm.querySelector('[data-repo]').textContent = repo;
+      for (const field of ['name', 'email']) {
+        if (!missing.includes(field)) setupForm.elements.namedItem(field).closest('label').remove();
+      }
+      setupForm.querySelector('[data-cancel]').onclick = () => close(false);
+      const skipRepo = setupForm.querySelector('[data-skip]');
+      if (remaining.length > 1) skipRepo.textContent = 'Skip this repository';
+      else setupForm.querySelector('[type="submit"]').textContent = 'Save and send';
+      skipRepo.onclick = () => {
+        skippedRepos.add(repo);
+        showIdentity(remaining);
+      };
+      setupForm.onsubmit = async event => {
+        event.preventDefault();
+        const fields = new FormData(setupForm);
+        const alert = setupForm.querySelector('[role="alert"]');
+        alert.textContent = '';
+        for (const control of setupForm.elements) control.disabled = true;
+        try {
+          const res = await fetch(identityUrl, {
+            method: 'PUT', headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ repo, ...Object.fromEntries(fields), global_scope: fields.has('global_scope') }),
+          });
+          const data = await res.json();
+          if (!res.ok) throw new Error(data.error || 'Unable to save Git identity.');
+          showIdentity(data.pending);
+        } catch (err) {
+          alert.textContent = err.message;
+        } finally {
+          for (const control of setupForm.elements) control.disabled = false;
+        }
+      };
+      if (shouldShowCodeRootsSetup(setupForm)) scrollToBottom(true);
+    }
+
     async function persist(payload) {
       error.textContent = '';
       for (const control of setupForm.elements) control.disabled = true;
@@ -18258,6 +18325,12 @@ function showCodeRootsSetup(topic, parsed, submissionScope, submissionSearch, re
           await remoteTopicRequest(remote, topic, { action: payload.code_roots ? 'save' : 'skip', ...payload });
         } else {
           await saveCodeRootsDecision(topic, payload);
+          if (payload.code_roots) {
+            // Optional setup must never prevent sending when Git is unavailable.
+            const identity = await fetch(identityUrl, { signal: AbortSignal.timeout?.(5000), cache: 'no-store' })
+              .then(res => res.ok ? res.json() : null).catch(() => null);
+            if (identity?.pending?.length) return showIdentity(identity.pending);
+          }
         }
         close(true);
       } catch (err) {
@@ -18270,7 +18343,7 @@ function showCodeRootsSetup(topic, parsed, submissionScope, submissionSearch, re
     setupForm.addEventListener('keydown', event => {
       if (event.key !== 'Escape') return;
       event.preventDefault();
-      cancel.click();
+      setupForm.querySelector('[data-cancel]').click();
     });
     cancel.onclick = () => close(false);
     if (offline) {

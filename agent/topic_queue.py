@@ -72,7 +72,7 @@ class _StreamingWorktreePathRemapper:
         return remap_worktree_paths(pending, self._sources)
 
 
-def _worktree_blocker_tools(blockers: list[dict]) -> list[dict]:
+def worktree_blocker_tools(blockers: list[dict]) -> list[dict]:
     tools: list[dict] = []
     for blocker in blockers:
         conflicts = blocker.get("conflicts") if isinstance(blocker.get("conflicts"), list) else []
@@ -89,6 +89,7 @@ def _worktree_blocker_tools(blockers: list[dict]) -> list[dict]:
             "worktree_conflicts": conflicts,
             "integration_worktree_path": blocker.get("integration_worktree_path") or "",
             "worktree_blocker": True,
+            "worktree_msg_id": blocker.get("msg_id"),
             "files": files,
             "file_count": len(files),
             "additions": 0,
@@ -674,16 +675,16 @@ class TopicWorker:
         if WORKTREE_ISOLATION_ENABLED and item.agent and item.msg_id and item.code_roots and not item.worktree_isolated:
             repo_roots = await _repo_roots_for_code_roots(item.code_roots)
             if repo_roots:
-                from .worktree import settle_worktrees_before_turn
+                from .worktree import blocker_message, settle_worktrees_before_turn
 
                 blockers = await settle_worktrees_before_turn(item.topic, repo_roots)
                 if blockers:
-                    for tool in _worktree_blocker_tools(blockers):
+                    for tool in worktree_blocker_tools(blockers):
                         await _emit_tool(tool)
                     blocker_desc = "; ".join(
                         f"{b.get('worktree_path') or b.get('repo_root')} ({b.get('status')})" for b in blockers
                     )
-                    err_text = f"Blocked: worktree sync requires attention before starting another turn — {blocker_desc}"
+                    err_text = f"Blocked: {blocker_message(blockers)} — {blocker_desc}"
                     update_assistant_message(
                         item.msg_id, err_text, None, "error",
                         context=json.dumps(tool_events) if tool_events else None,
@@ -1035,7 +1036,7 @@ class TopicWorker:
             if item.agent and item.msg_id and item.worktree_isolated:
                 wt_key = str(item.msg_id)
                 from .stats_db import mark_worktree_synced, mark_worktree_status
-                from .worktree import sync_after_turn
+                from .worktree import sync_after_turn, sync_failure_status
                 sync_started_at = time.perf_counter() if item.worktree_setup_elapsed_ms is not None else None
                 try:
                     wt_records = await asyncio.to_thread(get_worktrees, item.topic, wt_key)
@@ -1086,8 +1087,8 @@ class TopicWorker:
                                 "repo": repo_root,
                                 "worktree_repo": worktree_repo,
                             })
-                    except Exception:
-                        sync_status = "promotion_failed"
+                    except Exception as exc:
+                        sync_status = sync_failure_status(exc)
                         await asyncio.to_thread(mark_worktree_status, item.topic, wt_key, repo_root, sync_status)
                         await _emit_tool({
                             "name": "WorktreeSync",

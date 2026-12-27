@@ -1036,13 +1036,13 @@ body {
 }
 
 .creds-key-hint {
-  color: #3a3a52;
+  color: var(--text-muted);
   white-space: normal;
 }
 
 .creds-key-hint code {
-  color: #555570;
-  background: #1a1a28;
+  color: var(--code-text);
+  background: var(--code-bg);
   padding: 0 0.3em;
   border-radius: var(--radius-xs);
 }
@@ -1379,7 +1379,7 @@ body {
 
 .msg.user.user-system-generated {
   border: 1px solid var(--raised);
-  background: #23232e;
+  background: var(--surface-2);
   flex-shrink: 0;
   max-height: 6em;
   overflow-y: auto;
@@ -1728,11 +1728,13 @@ body {
 .gitdiff-sync-notice {
   padding: 0.45rem 0.7rem;
   background: rgba(180, 40, 40, 0.14);
-  color: #c87878;
+  color: var(--text);
   border-top: 1px solid rgba(180, 40, 40, 0.24);
   white-space: normal;
   word-break: break-word;
 }
+
+.gitdiff-sync-notice pre { white-space: pre-wrap; overflow-wrap: anywhere; }
 
 .gitdiff-sync-notice-discarded {
   background: var(--surface-3);
@@ -2031,8 +2033,8 @@ body {
 
 .no-agent-cmd {
   font-size: var(--text-sm);
-  color: #a0a0c0;
-  background: #1a1a2c;
+  color: var(--code-text);
+  background: var(--code-bg);
   padding: 0.2rem 0.5rem;
   border-radius: var(--radius-sm);
   flex: 1;
@@ -2043,12 +2045,12 @@ body {
 .no-agent-copy { flex-shrink: 0; }
 .no-agent-restart {
   font-size: var(--text-xs);
-  color: #44445a;
+  color: var(--text-muted);
 }
 
 .no-agent-restart code {
-  color: #666680;
-  background: #1a1a2c;
+  color: var(--code-text);
+  background: var(--code-bg);
   padding: 0 0.35em;
   border-radius: var(--radius-xs);
 }
@@ -2100,7 +2102,7 @@ body {
 }
 .bcat-status-ok   { color: #4a7a4a; }
 .bcat-status-miss { color: #7a4a4a; }
-.bcat-hint { color: #40405a; }
+.bcat-hint { color: var(--text-muted); }
 .bcat-link,
 .bcat-link:visited { color: var(--text-dim); text-decoration: none; }
 .bcat-link:hover { color: var(--accent); text-decoration: underline; }
@@ -2112,8 +2114,8 @@ body {
 }
 
 .bcat-cmd {
-  color: #9090b8;
-  background: #14141e;
+  color: var(--code-text);
+  background: var(--code-bg);
   padding: 0.15rem 0.4rem;
   border-radius: var(--radius-xs);
   white-space: pre-wrap;
@@ -6839,8 +6841,8 @@ button:focus-visible, select:focus-visible, :is(.agent-filter, .fv-filter, #topi
 }
 #search-bar-clear:hover { color: var(--text-muted); background: var(--context-hover); }
 mark.search-kw-highlight {
-  background: #5a4010;
-  color: #f0b060;
+  background: color-mix(in srgb, var(--accent) 30%, var(--surface));
+  color: var(--text);
   border-radius: 2px;
   padding: 0 0.1em;
   font-style: normal;
@@ -6849,13 +6851,13 @@ mark.search-kw-highlight {
 /* Inline alias creation prompt */
 .agent-create-prompt {
   background: var(--list-hover);
-  border: 1px solid #3a2a10;
+  border: 1px solid var(--border);
   border-radius: var(--radius-lg);
   padding: 0.75rem 1rem;
   margin: 0.5rem 0;
   font-size: var(--text-body);
 }
-.acp-title { margin-bottom: 0.5rem; color: #bbb; }
+.acp-title { margin-bottom: 0.5rem; color: var(--text); }
 .acp-row {
   display: flex;
   gap: var(--space-sm);
@@ -6864,18 +6866,19 @@ mark.search-kw-highlight {
 }
 
 .acp-row select, .acp-row input {
-  background: #222230;
-  border: 1px solid #3a3a50;
+  background: var(--surface);
+  border: 1px solid var(--border);
   border-radius: var(--radius-sm);
-  color: inherit;
+  color: var(--text);
   padding: 0.3rem 0.5rem;
   font: inherit;
   font-size: var(--text-lg);
 }
 
+.acp-row input::placeholder { color: var(--text-muted); }
+
 .acp-row select:focus-visible, .acp-row input:focus-visible {
-  outline: none;
-  border-color: var(--text-dim);
+  outline: 2px solid var(--accent);
 }
 .acp-row input { flex: 1; min-width: 120px; }
 .acp-actions { display: flex; gap: var(--space-sm); }

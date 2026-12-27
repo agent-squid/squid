@@ -749,6 +749,20 @@
       </form>
     </template>
 
+    <template id="git-identity-template">
+      <div class="acp-title">Set up your Git identity</div>
+      <p class="code-roots-description">Git uses these details to credit your commits in <strong data-repo></strong>. You can edit and sync without them.</p>
+      <label>Name<span class="acp-row"><input name="name" required maxlength="256" autocomplete="name"></span></label>
+      <label>Email<span class="acp-row"><input name="email" type="email" required maxlength="320" autocomplete="email"></span></label>
+      <label><input type="checkbox" name="global_scope"> Set these fields as Git defaults for this user on the Squid host</label>
+      <div class="code-roots-error" role="alert"></div>
+      <div class="acp-actions">
+        <button type="button" data-cancel data-btn="neutral">Cancel</button>
+        <button type="button" data-skip data-btn="neutral">Skip and send</button>
+        <button type="submit" data-btn="primary">Save and continue</button>
+      </div>
+    </template>
+
     <!-- ── FILES VIEW ─────────────────────────────────────────────────────── -->
     <div id="view-files" class="view"></div>
 
