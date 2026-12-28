@@ -266,7 +266,9 @@ async def _active_worktree_blockers(topic: str, code_roots: list[str]) -> list[d
         if rec.get("repo_root") not in repo_roots:
             continue
         if rec.get("status") in {"conflict", "git_identity_missing", "promotion_failed"}:
+            from .worktree import base_failure_reason
             blockers.append({
+                "reason": await asyncio.to_thread(base_failure_reason, rec),
                 "repo_root": rec.get("repo_root"),
                 "worktree_path": rec.get("worktree_path"),
                 "integration_worktree_path": rec.get("integration_worktree_path"),

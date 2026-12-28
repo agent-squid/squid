@@ -78,7 +78,6 @@ def worktree_blocker_tools(blockers: list[dict]) -> list[dict]:
         conflicts = blocker.get("conflicts") if isinstance(blocker.get("conflicts"), list) else []
         files = (
             [{"status": "U", "path": path} for path in conflicts if isinstance(path, str) and path]
-            or [{"status": "M", "path": "worktree changes"}]
         )
         tools.append({
             "name": "GitDiff",
@@ -89,6 +88,7 @@ def worktree_blocker_tools(blockers: list[dict]) -> list[dict]:
             "worktree_conflicts": conflicts,
             "integration_worktree_path": blocker.get("integration_worktree_path") or "",
             "worktree_blocker": True,
+            "worktree_reason": blocker.get("reason", ""),
             "worktree_msg_id": blocker.get("msg_id"),
             "files": files,
             "file_count": len(files),
@@ -1036,7 +1036,7 @@ class TopicWorker:
             if item.agent and item.msg_id and item.worktree_isolated:
                 wt_key = str(item.msg_id)
                 from .stats_db import mark_worktree_synced, mark_worktree_status
-                from .worktree import sync_after_turn, sync_failure_status
+                from .worktree import base_failure_reason, sync_after_turn, sync_failure_status
                 sync_started_at = time.perf_counter() if item.worktree_setup_elapsed_ms is not None else None
                 try:
                     wt_records = await asyncio.to_thread(get_worktrees, item.topic, wt_key)
@@ -1052,6 +1052,7 @@ class TopicWorker:
                     repo_root = rec["repo_root"]
                     worktree_repo = rec["worktree_path"]
                     sync_status = "pending"
+                    sync_reason = ""
                     try:
                         turn_tree = worktree_turn_trees.get(
                             (str(Path(repo_root).resolve()), str(Path(worktree_repo).resolve()))
@@ -1090,8 +1091,17 @@ class TopicWorker:
                     except Exception as exc:
                         sync_status = sync_failure_status(exc)
                         await asyncio.to_thread(mark_worktree_status, item.topic, wt_key, repo_root, sync_status)
+                        failed = dict(rec, status=sync_status, agent=wt_key)
+                        sync_reason = await asyncio.to_thread(base_failure_reason, failed)
+                        if sync_reason and not any(
+                            t.get("name") == "GitDiff" and t.get("worktree_repo") == worktree_repo
+                            for t in tool_events
+                        ):
+                            blocker = dict(failed, reason=sync_reason, msg_id=wt_key)
+                            await _emit_tool(worktree_blocker_tools([blocker])[0])
                         await _emit_tool({
                             "name": "WorktreeSync",
+                            "worktree_reason": sync_reason,
                             "status": sync_status,
                             "repo": repo_root,
                             "worktree_repo": worktree_repo,
@@ -1103,6 +1113,8 @@ class TopicWorker:
                         for tool in tool_events:
                             if tool.get("name") == "GitDiff" and tool.get("worktree_repo") == worktree_repo:
                                 tool["worktree_status"] = sync_status
+                                if sync_reason:
+                                    tool["worktree_reason"] = sync_reason
                                 if rec.get("integration_worktree_path"):
                                     tool["integration_worktree_path"] = rec.get("integration_worktree_path")
                 if sync_started_at is not None:

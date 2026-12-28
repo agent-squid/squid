@@ -5,6 +5,8 @@ import subprocess
 from pathlib import Path
 from unittest.mock import patch
 
+import pytest
+
 from agent import stats_db
 from agent import worktree as worktree_mod
 from agent.memory import code_roots_prompt_block
@@ -558,7 +560,8 @@ def test_worker_emits_git_diff_tool_event(tmp_path):
     assert "+changed by agent" in tools[0]["diff"]
 
 
-def test_worker_marks_worktree_conflict_and_emits_sync_tool(caplog):
+@pytest.mark.parametrize("missing_base", [False, True])
+def test_worker_marks_worktree_failure_and_emits_sync_tool(caplog, missing_base):
     class FakeTracker:
         def build_event(self):
             return {
@@ -605,7 +608,9 @@ def test_worker_marks_worktree_conflict_and_emits_sync_tool(caplog):
              patch("agent.runners.run_codex", fake_runner), \
              patch("agent.stats_db.get_worktrees", return_value=[rec]), \
              patch("agent.git_changes.prepare_trackers", return_value=[FakeTracker()]), \
-             patch("agent.worktree.sync_after_turn", return_value=["app.txt"]), \
+             patch("agent.worktree.sync_after_turn", return_value=["app.txt"],
+                   side_effect=RuntimeError("missing base") if missing_base else None), \
+             patch("agent.worktree.base_failure_reason", return_value="Base unavailable"), \
              patch("agent.stats_db.mark_worktree_status") as mark_status, \
              patch("agent.stats_db.insert_run_event"), \
              patch("agent.stats_db.update_assistant_message"), \
@@ -624,6 +629,10 @@ def test_worker_marks_worktree_conflict_and_emits_sync_tool(caplog):
     chunks, mark_status_call = asyncio.run(run())
     tools = [chunk["_tool"] for chunk in chunks if isinstance(chunk, dict) and "_tool" in chunk]
     assert [tool["name"] for tool in tools] == ["GitDiff", "WorktreeSync"]
+    if missing_base:
+        assert mark_status_call.args == ("work", "458", "/tmp/repo", "promotion_failed")
+        assert tools[0]["worktree_reason"] == tools[1]["worktree_reason"] == "Base unavailable"
+        return
     assert tools[1]["status"] == "conflict"
     assert tools[1]["conflicts"] == ["app.txt"]
     assert mark_status_call.args == ("work", "458", "/tmp/repo", "conflict")

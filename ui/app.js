@@ -7920,13 +7920,14 @@ async function sendMessage(text, opts = {}) {
       const conflicts = Array.isArray(wt.conflicts) ? wt.conflicts : [];
       const files = conflicts.length
         ? conflicts.map(path => ({ status: 'U', path }))
-        : [{ status: 'M', path: 'worktree changes' }];
+        : [];
       const block = makeToolBlock({
         name: 'GitDiff',
         repo: wt.repo_root,
         source: wt.repo_root,
         worktree_repo: wt.worktree_path,
         worktree_status: wt.status || 'pending',
+        worktree_reason: wt.reason || "",
         worktree_conflicts: conflicts,
         integration_worktree_path: wt.integration_worktree_path || '',
         worktree_blocker: true,
@@ -8947,18 +8948,19 @@ function changeTools(tools) {
   const gitTools = tools.filter(t => t.name === 'GitDiff');
   if (gitTools.length) {
     return gitTools
-      .filter(t => (t.file_count ?? (t.files || []).length) > 0)
       .map(t => {
         const syncTool = t.worktree_repo ? syncByWorktree.get(t.worktree_repo) : null;
         return syncTool
           ? {
               ...t,
               worktree_status: syncTool.status,
+              worktree_reason: syncTool.worktree_reason || t.worktree_reason,
               worktree_conflicts: syncTool.conflicts || t.worktree_conflicts || [],
               integration_worktree_path: syncTool.integration_worktree_path || t.integration_worktree_path || '',
             }
           : t;
-      });
+      })
+      .filter(t => t.worktree_blocker || t.worktree_reason || (t.file_count ?? (t.files || []).length) > 0);
   }
   return tools.filter(t => t.name === 'Edit' || t.name === 'Write' || t.name === 'MultiEdit' || t.name === 'Diff');
 }
@@ -9368,6 +9370,8 @@ function makeDeferredDiff(endpoint, toggle, container, expandedClass) {
 
 function makeToolBlock(tool, msgId, timestamp, messageTopic = null) {
   if (tool.name === 'Remote GitDiff' || tool.name === 'Remote WorktreeSync') return makeTraceToolBlock(tool);
+  // Both live and historical blockers must target the turn that owns the worktree.
+  if (tool.worktree_blocker && tool.worktree_msg_id != null) msgId = tool.worktree_msg_id;
   const name = tool.name || '';
   const block = document.createElement('div');
   block.className = 'tool-block';
@@ -9439,7 +9443,7 @@ function makeToolBlock(tool, msgId, timestamp, messageTopic = null) {
     const statusLabel = worktreeStatus === 'git_identity_missing' ? 'Git identity required'
       : worktreeStatus === 'resolved' ? 'Conflict Resolved' : worktreeStatus;
     const statusSuffix = worktreeBlocked ? ` · ${statusLabel}` : '';
-    toggle.textContent = `Changed files: ${count} file${count !== 1 ? 's' : ''}, +${additions} -${deletions}${statusSuffix}`;
+    toggle.textContent = (tool.worktree_blocker || tool.worktree_reason) && !count ? `Worktree sync${statusSuffix}` : `Changed files: ${count} file${count !== 1 ? 's' : ''}, +${additions} -${deletions}${statusSuffix}`;
 
     // Track eligibility even while sync is blocked so a later realtime
     // resolved event can populate revert controls without rebuilding the block.
@@ -9467,7 +9471,7 @@ function makeToolBlock(tool, msgId, timestamp, messageTopic = null) {
       } else notice.textContent = worktreeStatus === 'conflict'
         ? `Worktree sync conflict: ${conflictText}. New turns for this topic are blocked until the integration worktree is resolved or discarded.`
         : worktreeStatus === 'promotion_failed'
-          ? `Worktree sync failed. New turns for this topic are blocked until this worktree is resolved or discarded.`
+          ? tool.worktree_reason || `Worktree sync failed. New turns for this topic are blocked until this worktree is resolved or discarded.`
           : worktreeStatus === 'discarded'
             ? `Discarded — this turn's changes were never applied to the main checkout.`
             : worktreeStatus === 'resolved'
@@ -10599,13 +10603,7 @@ function appendHistoryItem(item, container) {
       const diffTools = changeTools(tools);
       let lastEl = asstBubble;
       for (const tool of diffTools) {
-        // A "worktree blocker" GitDiff tool describes another (earlier) turn's
-        // still-unresolved worktree, not this message's own — resolve/discard
-        // actions and status lookups must target that original turn's id.
-        const toolMsgId = tool.worktree_blocker && tool.worktree_msg_id != null
-          ? tool.worktree_msg_id
-          : item.id;
-        const block = makeToolBlock(tool, toolMsgId, item.timestamp, item.topic || 'default');
+        const block = makeToolBlock(tool, item.id, item.timestamp, item.topic || 'default');
         block.classList.add('history-item', 'tool-block-history');
         if (container) container.appendChild(block);
         else { lastEl.after(block); lastEl = block; }

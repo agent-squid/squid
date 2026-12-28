@@ -1016,3 +1016,28 @@ def test_missing_git_identity_blocks_until_retry(tmp_path, monkeypatch):
     assert retry().status_code == 200
     assert not stats_db.get_worktrees("t", "401")
     assert (repo / "new.txt").read_text() == "saved edit"
+
+
+def test_replaced_checkout_reports_missing_base_before_copy(tmp_path, monkeypatch):
+    from agent.topic_queue import worktree_blocker_tools
+
+    stats_db.init_db()
+    monkeypatch.setattr("agent.runners.get_active_msg_ids", lambda: set())
+    repo = init_repo(tmp_path / "repo")
+    (repo / "file.txt").write_text("original checkout")
+    wt = ensure_worktree(repo, "swap", "905")
+    base = worktree_mod.base_commit_for(repo, "swap", "905")
+    stats_db.save_worktree("swap", "905", str(repo), str(wt), branch_name("swap", "905"),
+                           base_commit=base, status="promotion_failed")
+    repo.rename(tmp_path / "original")
+    init_repo(repo)
+    monkeypatch.setattr(worktree_mod, "_promote_new_ignored_files",
+                        lambda *_: pytest.fail("copied into replacement checkout"))
+    with pytest.raises(subprocess.CalledProcessError):
+        sync_after_turn(repo, "swap", "905")
+    blockers = asyncio.run(settle_worktrees_before_turn("swap", [repo]))
+    reason = worktree_mod.blocker_message(blockers)
+    assert base[:12] in reason and str(repo) in reason
+    tool = worktree_blocker_tools(blockers)[0]
+    assert tool["worktree_reason"] == reason
+    assert tool["files"] == []

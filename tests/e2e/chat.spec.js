@@ -2564,6 +2564,29 @@ Use $HOME/.config:$PATH. Prices $5 and $10.` + '\n\n`$x$`\n\n```tex\n$$z$$\n```'
     await expect(page.getByRole('button', { name: 'Open scripts/build.mjs in file viewer' })).toBeVisible();
   });
 
+  test('streamed empty blocker retains the original turn and missing base reason', async ({ page }) => {
+    const reason = 'Squid cannot read the original base commit.';
+    await page.route('**/chat', route => route.fulfill({
+      status: 200, headers: SSE_HEADERS,
+      body: sse(
+        META,
+        { event: 'tool', data: {
+          name: 'GitDiff', repo: '/tmp/repo', worktree_repo: '/tmp/wt',
+          worktree_blocker: true, worktree_msg_id: '7282', files: [], file_count: 0,
+          worktree_status: 'promotion_failed', worktree_reason: reason,
+        } },
+        { data: 'Blocked' },
+        DONE,
+      ),
+    }));
+
+    await sendMsg(page);
+    const block = page.locator('[data-worktree-msg-id="7282"]');
+    await expect(block.locator('.gitdiff-sync-notice')).toContainText(reason);
+    await expect(block.locator('.tool-toggle')).not.toContainText('Changed files');
+    await expect(block.getByRole('button', { name: 'Discard Turn' })).toBeVisible();
+  });
+
   test('GitDiff uses streamed worktree sync status before showing actions', async ({ page }) => {
     await page.route('**/chat/1/diff-revert-status**', route => route.fulfill({
       json: { 'ui/app.js': 'revertable' },

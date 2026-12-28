@@ -214,9 +214,25 @@ def sync_failure_status(exc: Exception) -> str:
     return "git_identity_missing" if isinstance(exc, MissingGitIdentity) else "promotion_failed"
 
 
+def base_failure_reason(rec: dict) -> str:
+    base = rec.get("base_commit")
+    if rec.get("status") != "promotion_failed" or not base:
+        return ""
+    try:
+        _run_git(Path(rec["repo_root"]), "cat-file", "-e", f"{base}^{{tree}}")
+    except (OSError, subprocess.CalledProcessError):
+        return (f"Squid cannot read turn {rec['agent']}'s base commit {base[:12]} in {rec['repo_root']}. "
+                "The checkout may have been replaced. Restore the original checkout before recovery, "
+                "or inspect the saved turn and discard it only if its edits are unneeded.")
+    return ""
+
+
 def blocker_message(blockers: list[dict]) -> str:
     if any(b.get("status") == "git_identity_missing" for b in blockers):
         return "Git needs a name and email. Set user.name and user.email in the affected repository, then select Retry Sync."
+    for blocker in blockers:
+        if blocker.get("reason"):
+            return blocker["reason"]
     return "worktree sync requires attention before starting another turn"
 
 
@@ -563,6 +579,8 @@ def sync_after_turn(
         base_commit = _base_commit_from_registry(repo_root, topic, agent) or base_commit_for(repo_root, topic, agent)
         if not base_commit:
             raise RuntimeError(f"missing base commit for worktree {wt}")
+        # Verify the original base before copying even ignored files into the checkout.
+        base_tree = _run_git(repo_root, "show", "--format=%T", "--no-patch", base_commit).stdout.strip()
         from .continuations import read_only
         git_only_turn = read_only(agent, durable=True)
         # Check before ANY promotion, including opted-in ignored files. Recovery
@@ -571,7 +589,6 @@ def sync_after_turn(
             _promote_new_ignored_files(repo_root, wt)
         turn_tree = (_snapshot_dir(repo_root, wt, base_commit) if git_only_turn else
                      turn_tree or _snapshot_dir(repo_root, wt, base_commit))
-        base_tree = _run_git(repo_root, "show", "--format=%T", "--no-patch", base_commit).stdout.strip()
         if git_only_turn:
             new_ignored_files = any(
                 not (repo_root / rel).exists() and not (repo_root / rel).is_symlink()
@@ -967,6 +984,8 @@ async def settle_worktrees_before_turn(topic: str, repo_roots: list[Path]) -> li
         status, files = await asyncio.to_thread(_settle_record, topic, rec, admission=True)
         if status in {"conflict", "git_identity_missing", "promotion_failed"}:
             blocker["status"] = status
+            if reason := await asyncio.to_thread(base_failure_reason, dict(rec, status=status)):
+                blocker["reason"] = reason
             if files:
                 blocker["conflicts"] = files
             blockers.append(blocker)
