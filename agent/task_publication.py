@@ -239,19 +239,22 @@ class GitHub:
             raise PublicationBlocked('unsupported_github_remote')
         return match[1]
 
-    def api(self, scope, suffix, body=None):
+    def api(self, scope, suffix, body=None, *, topic):
         repo = self.repository(scope)
         args = ['gh','api','--hostname','github.com','--method','POST' if body else 'GET', 'repos/'+repo+suffix]
         if body:
             args += ['--input','-']
-        result = subprocess.run(args, input=json.dumps(body) if body else None, text=True,
+        from .github_auth import configure
+        env = os.environ.copy()
+        configure(env, topic, repository=scope["repository"])
+        result = subprocess.run(args, env=env, input=json.dumps(body) if body else None, text=True,
                                 capture_output=True, check=True, timeout=45)
         return json.loads(result.stdout)
 
     def find(self, scope, task):
         repo = self.repository(scope)
         query = urlencode(dict(state='all', head=repo.split('/')[0]+':'+task['branch'], base=scope['base_branch'], per_page=100))
-        result = self.api(scope, '/pulls?'+query)
+        result = self.api(scope, '/pulls?'+query, topic=task['topic'])
         if not isinstance(result, list) or len(result) >= 100:
             raise PublicationBlocked('ambiguous_pr_identity')
         for pr in result:
@@ -267,7 +270,7 @@ class GitHub:
 
     def create(self, scope, task, title):
         pr = self.api(scope, '/pulls', dict(title=title, head=task['branch'], base=scope['base_branch'],
-                                            body=marker(task), maintainer_can_modify=False))
+                                            body=marker(task), maintainer_can_modify=False), topic=task["topic"])
         self.validate_repository(scope, pr)
         return pr
 

@@ -2889,6 +2889,59 @@ body {
   line-height: 1.45;
 }
 
+#github-picker {
+  margin: auto;
+  width: min(440px, calc(100% - 2rem));
+  max-height: calc(var(--visual-height, 100dvh) - 2rem);
+  color: var(--text);
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-lg);
+  overflow: hidden;
+}
+#github-picker::backdrop { background: var(--modal-backdrop); }
+.github-card {
+  display: flex;
+  flex-direction: column;
+  max-height: inherit;
+}
+.github-header, .github-footer {
+  display: flex;
+  align-items: center;
+  flex-shrink: 0;
+  padding: 0.3rem 0.5rem;
+}
+.github-header {
+  justify-content: space-between;
+  padding-left: 1rem;
+  border-bottom: 1px solid var(--surface-2);
+}
+.github-footer { border-top: 1px solid var(--surface-2); }
+#github-picker button { min-height: 44px; min-width: 44px; }
+#github-add { color: var(--accent); }
+#github-scope {
+  padding: 0.85rem 1rem 0.4rem;
+  font-size: var(--text-body);
+  color: var(--text-muted);
+  overflow-wrap: anywhere;
+}
+#github-choices { overflow-y: auto; overscroll-behavior: contain; }
+#github-choices button { display: block; width: 100%; text-align: left; white-space: normal; overflow-wrap: anywhere; padding: 0.8rem 1rem; color: var(--text); }
+#github-choices label {
+  display: flex;
+  align-items: center;
+  gap: 0.8rem;
+  min-height: 52px;
+  padding: 0.8rem 1rem;
+  cursor: pointer;
+  overflow-wrap: anywhere;
+}
+#github-choices label + label { border-top: 1px solid var(--surface-2); }
+#github-choices label:has(:disabled) { cursor: default; }
+#github-choices label:has(:checked) { background: color-mix(in srgb, var(--accent) 7%, transparent); }
+#github-choices input { width: 18px; height: 18px; flex: none; accent-color: var(--accent-fill); }
+#github-choices small { display: block; margin-top: 0.2rem; color: var(--text-muted); }
+
 #restart-modal, #connection-guide {
   display: none;
   position: fixed;
@@ -2934,16 +2987,16 @@ body {
   padding: 0.1rem 0.3rem;
   cursor: pointer;
 }
-#restart-modal-close:hover { color: #999; }
+#restart-modal-close:hover { color: var(--text); }
 #restart-modal-body { padding: 0.8rem 0.75rem; }
 #restart-modal-title {
-  color: #ddd;
+  color: var(--text);
   font-weight: 600;
   margin-bottom: 0.35rem;
 }
 
 #restart-modal-copy {
-  color: #777;
+  color: var(--text-muted);
   font-size: var(--text-body);
   line-height: 1.45;
 }

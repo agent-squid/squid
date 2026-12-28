@@ -161,6 +161,31 @@ git config --local user.email "you@example.com"
 Git authentication remains separate. Use your SSH keys or credential helper
 for pushes. Switching topics leaves the active GitHub CLI account unchanged.
 
+### GitHub accounts
+
+On the local Squid host, install GitHub CLI with multi-account support
+(2.40+ with `gh auth token --user`). Run `/gh login`, copy the device code
+and open GitHub on your phone. Login may change the host's active account.
+GitHub CLI may save credentials in plaintext if the keyring is unavailable.
+
+`/login gh` remains available as an alias for `/gh login`.
+
+Use `/gh` to choose a repository and account. With one repository,
+`/gh alice` pins a verified login and `/gh default` clears it. With several,
+choose the destination first. Authentication also works without a repository.
+
+Squid reads `git config --local github.account` from the backing checkout for
+each routed command. Topics sharing a checkout share its selection. Within a
+turn, change directories to change accounts. Outside configured repositories
+or without a pin, gh follows its CLI default. Target flags such as `-R`
+do not switch credentials. Standalone gh ignores this Squid convention.
+Commit identity and Git push credentials remain independent.
+
+If topic memory contains `squid.gh_account`, explicitly pin the intended
+repositories, then remove that legacy key yourself. Until then unpinned
+commands in that topic are blocked to prevent accidental account changes.
+See [ADR 0066](docs/decisions/0066-repository-github-accounts.md).
+
 ### Edit or stop a prompt
 
 Tap the pencil on a queued or running turn to cancel it. Once Squid confirms cancellation, it restores the prompt and attachments in the regular composer and stashes any existing draft. You can change the route, text, or attachments before pressing **Send**.

@@ -1082,7 +1082,7 @@ def _auth_session_validation_error(harness: str, mode: str, model: Optional[str]
         if harness != "antigravity":
             return "AGY setup requires the Antigravity harness"
     elif mode == "login":
-        if harness not in SUPPORTED_HARNESSES:
+        if harness != "gh" and harness not in SUPPORTED_HARNESSES:
             return f"Unknown harness {harness!r}"
     elif mode == "install":
         if harness not in SUPPORTED_HARNESSES and harness != "ollama":
@@ -2382,7 +2382,7 @@ async def auth_session_create(req: AuthSessionRequest, request: Request):
         return JSONResponse({"error": str(exc)}, status_code=400)
     except AuthSessionError as exc:
         return JSONResponse({"error": str(exc)}, status_code=400)
-    if req.mode == "unlock" or req.remote is not None:
+    if req.harness == "gh" or req.mode == "unlock" or req.remote is not None:
         session.browser_session_id = request.state.browser_session_id
     return JSONResponse({
         "id": session.id,
@@ -3130,6 +3130,39 @@ async def topic_agent_history(topic: str):
     if isinstance(topic, JSONResponse):
         return topic
     return JSONResponse(get_topic_agent_history(topic))
+
+
+@app.get("/topics/{topic}/github")
+@app.put("/topics/{topic}/github")
+async def topic_github(topic: str, request: Request):
+    from . import github_auth, memory
+    topic = _normalize_topic_response(topic)
+    if isinstance(topic, JSONResponse):
+        return topic
+    config = memory.topic_memory_squid_config(topic)
+    repos = await _repo_roots_for_code_roots(config.get("code_roots") or [])
+    try:
+        if request.method == "PUT":
+            payload = await request.json()
+            if not isinstance(payload, dict) or "account" not in payload:
+                raise ValueError("Expected account")
+            repo = next((r for r in repos if str(r) == payload.get("repo")), None)
+            if repo is None:
+                raise ValueError("Choose a repository configured for this topic.")
+            await asyncio.to_thread(github_auth.save, repo, payload["account"], topic=topic)
+            return {"repo": str(repo), "account": payload["account"],
+                    **({"legacy": True} if "gh_account" in config else {})}
+        repositories = [{"repo": str(repo), "account": await asyncio.to_thread(github_auth.selection, repo)}
+                        for repo in repos]
+        error = None
+        try:
+            rows = await asyncio.to_thread(github_auth.accounts)
+        except ValueError as exc:
+            rows, error = [], str(exc)
+        return {"accounts": rows, "repositories": repositories, "error": error,
+                "legacy": "gh_account" in config}
+    except ValueError as exc:
+        return JSONResponse({"error": str(exc)}, status_code=400)
 
 
 @app.get("/topics/{topic}/memory")
@@ -6448,7 +6481,7 @@ async def _realtime_auth_start(payload: dict, websocket: WebSocket) -> tuple[dic
     except AuthSessionError as exc:
         return {"ok": False, "error": "auth_session_error", "detail": str(exc)}, None
 
-    if mode == "unlock" or payload.get("remote") is not None:
+    if harness == "gh" or mode == "unlock" or payload.get("remote") is not None:
         session.browser_session_id = websocket.state.browser_session_id
 
     result = {

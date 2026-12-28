@@ -435,12 +435,16 @@ def base_ref_name(topic: str, agent: str) -> str:
     return f"refs/squid/worktrees/{_session_key(topic, agent)}/base"
 
 
+def worktree_bucket(repo_root: Path) -> Path:
+    """Directory shared by successive isolated turns for this backing repo."""
+    return _WORKTREES_HOME / hashlib.md5(str(repo_root).encode()).hexdigest()[:8]
+
+
 def worktree_path(repo_root: Path, topic: str, agent: str) -> Path:
     from .stats_db import get_worktrees
 
-    repo_hash = hashlib.md5(str(repo_root).encode()).hexdigest()[:8]
-    suffix = Path(repo_hash) / branch_name(topic, agent)
-    wt = _WORKTREES_HOME / suffix
+    wt = worktree_bucket(repo_root) / branch_name(topic, agent)
+    suffix = Path(*wt.parts[-2:])
     # Pending syncs, conflict recovery and cleanup must survive a directory change.
     try:
         records = get_worktrees(topic, agent)

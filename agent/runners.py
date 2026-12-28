@@ -21,6 +21,7 @@ import time
 from typing import AsyncGenerator, Callable, List, Optional, Union
 
 from . import sandbox_home
+from . import github_auth
 from .config import CLAUDE_PATH, CODEX_PATH, COPILOT_PATH, CURSOR_PATH, AGY_PATH, OPENCODE_PATH, PI_PATH, FIRST_BYTE_TIMEOUT, RESPONSE_TIMEOUT, NATIVE_SHELL_TIMEOUT, NATIVE_SHELL_SPOOL_DIR, PROXY_ENV
 
 log = logging.getLogger(__name__)
@@ -298,6 +299,11 @@ async def run_native_shell(
         memory_path.write_text(topic_memory, encoding="utf-8")
         memory_path.chmod(0o600)
         context_env["SQUID_TOPIC_MEMORY"] = str(memory_path)
+    await asyncio.to_thread(github_auth.configure, context_env, topic)
+    if "SQUID_GH_ACCOUNT" in context_env:
+        # Login profiles can replace PATH after the runner sets it.
+        context_env["SQUID_GH_BIN"] = str(github_auth.BIN)
+        command = 'export PATH="$SQUID_GH_BIN:$PATH"\n' + command
     proc = await asyncio.create_subprocess_exec(
         shell, "-lc", command,
         cwd=cwd, env=context_env,
@@ -891,6 +897,7 @@ async def _stream_lines(
         env["SQUID_MSG_ID"] = str(msg_id)
 
     try:
+        await asyncio.to_thread(github_auth.configure, env, topic)
         proc = await asyncio.create_subprocess_exec(
             *cmd,
             stdin=asyncio.subprocess.DEVNULL,
@@ -1271,6 +1278,7 @@ class _ClaudeInteractiveCLI:
         if self.agent:
             _apply_env_overrides(env, sandbox_home.home_override_env(self.agent, self.backend_id))
 
+        await asyncio.to_thread(github_auth.configure, env, self.topic)
         self.proc = await asyncio.create_subprocess_exec(
             *cmd,
             stdin=asyncio.subprocess.PIPE,

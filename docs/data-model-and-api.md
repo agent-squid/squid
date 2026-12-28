@@ -1341,3 +1341,25 @@ A changed set of required Git reads leaves the candidate eligible for a fresh
 scan. Revocation, cancellation, expiry, parent state and budgets are checked
 against current database state inside the write transaction. Execution and
 publication effects do not reuse admission observations.
+
+### Repository GitHub accounts
+
+`GET /topics/{topic}/github` returns, for example,
+
+```json
+{"repositories":[{"repo":"/src/project","account":null}],"accounts":[{"login":"alice","active":true}],"legacy":false,"error":null}
+```
+
+The topic scopes access to distinct backing repositories. Active identifies
+the CLI default. A missing discovery result can indicate an unavailable pin.
+Discovery failures populate error while preserving offline clearing.
+Legacy indicates that topic memory needs manual migration (ADR 0066).
+
+`PUT` requires an exact listed path and login, e.g.
+`{"repo":"/src/project","account":"alice"}`. Squid verifies the login
+online and saves only the identifier in local Git configuration. Send null
+for account to clear. Success returns repo and account, plus legacy when true.
+Unlisted paths and failed verification return HTTP 400.
+
+Use the existing HTTP or WebSocket auth session protocol with harness
+`gh` and mode `login`. The login session belongs to the initiating browser.

@@ -4555,6 +4555,7 @@ const SQUID_COMMANDS = [
   { name: 'prompts',     desc: 'toggle user prompts only',                            args: false },
   { name: 'status',       desc: 'show active processes panel',                        args: false },
   { name: 'flows',        desc: 'show the Flows tab in the status popup',            args: false },
+  { name: 'gh', desc: 'Repository GitHub accounts · /gh login to sign in', args: false },
   { name: 'login', desc: 'sign in to the selected agent', args: true },
   { name: 'help',         desc: 'show help panel',                                    args: false },
   { name: 'remote',       desc: 'show QR code for mobile / tablet access',            args: false },
@@ -4593,6 +4594,9 @@ function parseCommand(message) {
   if (mj) return { command: 'jump', msgId: parseInt(mj[1], 10) };
   const ms = t.match(/^s(?:earch)?(?:\s+([\s\S]*))?$/i);
   if (ms) return { command: 'search', args: (ms[1] || '').trim() };
+  const gh = t.match(/^gh(?:\s+(.+))?$/i);
+  if (gh?.[1]?.toLowerCase() === 'login') return { command: 'login', harness: 'gh' };
+  if (gh) return { command: 'gh', account: gh[1]?.toLowerCase() === 'default' ? null : gh[1] };
   const ml = t.match(/^login(?:\s+(\S+))?$/i);
   if (ml) return { command: 'login', harness: (ml[1] || '').toLowerCase() };
   return null;
@@ -4615,7 +4619,9 @@ async function handleCommand(cmd, topic, agent, adhoc = false, lookback = 0, opt
     openConnectModal('agentsquid');
     return;
   }
+  if (cmd.command === 'gh') return githubAccount(topic, cmd.account);
   if (cmd.command === 'login') {
+    if (cmd.harness === 'gh') return githubLogin(topic);
     const selectedAgent = agent || stickyChip?.agent;
     const aliases = { agy: 'antigravity', claude: 'claudecode' };
     let harness = aliases[cmd.harness] || cmd.harness;
@@ -4642,7 +4648,7 @@ async function handleCommand(cmd, topic, agent, adhoc = false, lookback = 0, opt
       }
     }
     if (!harness || !HARNESS_LABELS[harness]) {
-      showToast('Usage: /login [claude|codex|cursor|opencode|agy]');
+      showCmdFeedback('Usage: /login [claude|codex|cursor|opencode|agy] or /gh login');
       return;
     }
     openAuthPanel(harness, null, { provider });
@@ -6160,7 +6166,140 @@ const agentsAuthPanelRestartBtn = document.getElementById('agents-auth-panel-res
 const agentsAuthPanelHome = document.getElementById('agents-auth-panel-home');
 let _authSession = null; // { id, harness, es, term, onSuccessRetry }
 
-const HARNESS_LABELS = { claudecode: 'Claude Code', codex: 'Codex', cursor: 'Cursor', opencode: 'OpenCode', pi: 'Pi', antigravity: 'Antigravity' };
+async function githubLogin(topic, repo) {
+  try {
+    const approved = await confirmRestartWithRunningPrompts([], {
+      header: 'Sign in to GitHub',
+      title: 'Add a GitHub account to this Squid host.',
+      copy: 'Signing in may change the GitHub CLI default account. If no keyring is available, GitHub CLI may store credentials in plain text.',
+      confirmLabel: 'Sign in',
+      confirmStyle: 'primary',
+    });
+    if (approved) await openAuthPanel('gh', () => githubAccount(topic, undefined, repo));
+  } catch {
+    showCmdFeedback('Could not open GitHub sign-in. Refresh Squid and try /gh login again.');
+  }
+}
+
+let githubBusy = false;
+async function githubAccount(topic, account, repo, data) {
+  if (githubBusy) return;
+  githubBusy = true;
+  const url = `/topics/${encodeURIComponent(topic)}/github`;
+  let loading;
+  let controller;
+  const report = message => {
+    if (!loading) return showCmdFeedback(message);
+    if (loading.open) document.getElementById('github-scope').textContent = message;
+  };
+  try {
+    const save = async path => {
+      document.getElementById('github-picker').close();
+      const response = await fetch(url, {
+        method: 'PUT', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ repo: path, account }),
+      });
+      const result = await response.json();
+      showCmdFeedback(response.ok ? `${path} · GitHub ${result.account || (result.legacy ? 'Remove legacy gh_account from topic memory to use CLI default' : 'CLI default')}` : result.error);
+    };
+    if (repo && account !== undefined) return await save(repo);
+    if (!data) {
+      if (account === undefined) {
+        loading = document.getElementById('github-picker');
+        controller = new AbortController();
+        document.getElementById('github-choices').replaceChildren();
+        document.getElementById('github-scope').textContent = 'Loading GitHub accounts…';
+        document.getElementById('github-add').hidden = true;
+        document.getElementById('github-close').onclick = () => loading.close();
+        loading.onclick = event => { if (event.target === loading) loading.close(); };
+        loading.onclose = () => controller.abort();
+        loading.showModal();
+      }
+      const response = await fetch(url, { signal: controller?.signal });
+      if (response.status === 404) return report('GitHub settings unavailable. Restart Squid and refresh this page.');
+      data = await response.json();
+      if (loading && !loading.open) return;
+      if (response.ok && !Array.isArray(data.repositories)) {
+        return report('The server is using older GitHub settings. Restart Squid and refresh this page.');
+      }
+      if (!response.ok) return report(data.error || 'Repository settings unavailable');
+    }
+    const repos = data.repositories;
+    if (!repo && repos.length === 1) repo = repos[0].repo;
+    const selected = repos.find(item => item.repo === repo);
+    if (selected && account !== undefined) return await save(repo);
+    const dialog = document.getElementById('github-picker');
+    const choices = document.getElementById('github-choices');
+    choices.replaceChildren();
+    const active = data.accounts.find(row => row.active);
+    const current = active ? '@' + active.login : 'No active account';
+    const heading = selected ? repo : repos.length
+      ? `Choose a repository${account === undefined ? '' : ' for ' + (account ?? 'CLI default')} · CLI default: ${current}`
+      : 'Add a Git repository to this topic to assign an account.';
+    document.getElementById('github-scope').textContent = [heading, data.error,
+      data.legacy && 'Legacy gh_account detected. Pin accounts here, then remove gh_account from topic memory to enable CLI defaults.'
+    ].filter(Boolean).join(' · ');
+    document.getElementById('github-close').onclick = () => dialog.close();
+    document.getElementById('github-add').hidden = false;
+    document.getElementById('github-add').onclick = () => {
+      dialog.close();
+      void githubLogin(topic, repo);
+    };
+    dialog.onclick = event => { if (event.target === dialog) dialog.close(); };
+    choices.setAttribute('role', selected ? 'radiogroup' : 'group');
+    if (!selected) {
+      for (const item of repos) {
+        const button = document.createElement('button');
+        button.type = 'button';
+        button.dataset.btn = 'neutral';
+        const known = data.accounts.some(row => row.login === item.account);
+        const label = item.account === null ? 'CLI default' : known ? '@' + item.account : (item.account || 'Invalid') + ' (unavailable)';
+        button.textContent = `${item.repo} · ${label} ›`;
+        button.onclick = () => githubAccount(topic, account, item.repo, data);
+        choices.append(button);
+      }
+      if (!repos.length) {
+        choices.textContent = data.accounts.map(row => '@' + row.login + (row.active ? ' (default)' : '')).join(', ');
+      }
+      if (!dialog.open) dialog.showModal();
+      return;
+    }
+    const choice = (value, name, detail, unavailable = false) => {
+      const row = document.createElement('label');
+      const radio = document.createElement('input');
+      radio.type = 'radio';
+      radio.name = 'github-account';
+      radio.checked = value === selected.account;
+      radio.disabled = unavailable;
+      radio.onchange = () => void githubAccount(topic, value, repo);
+      const caption = document.createElement('span');
+      caption.textContent = name;
+      if (detail) {
+        const hint = document.createElement('small');
+        hint.textContent = detail;
+        caption.append(hint);
+      }
+      row.append(radio, caption);
+      choices.append(row);
+    };
+    choice(null, 'Use CLI default', data.legacy ? 'Blocked by legacy gh_account' : current);
+    if (selected.account !== null && !data.accounts.some(row => row.login === selected.account)) {
+      choice(selected.account, selected.account ? `@${selected.account}` : 'Invalid account', 'Unavailable · sign in again or choose another account', true);
+    }
+    for (const row of data.accounts) {
+      choice(row.login, `@${row.login}`);
+    }
+    if (!dialog.open) dialog.showModal();
+    (choices.querySelector('input:checked:not(:disabled)') || choices.querySelector('input:not(:disabled)'))?.focus();
+  } catch {
+    report('Could not access GitHub account settings');
+  } finally {
+    if (loading) loading.onclose = null;
+    githubBusy = false;
+  }
+}
+
+const HARNESS_LABELS = { gh: 'GitHub', claudecode: 'Claude Code', codex: 'Codex', cursor: 'Cursor', opencode: 'OpenCode', pi: 'Pi', antigravity: 'Antigravity' };
 
 function parseAuthRequiredError(text) {
   const m = /^\[\[cli-auth-required:([a-z]+)(?::([a-z][a-z0-9_-]*))?\]\]\s*/.exec(text || '');
@@ -6430,7 +6569,7 @@ async function openAuthPanel(harness, onSuccessRetry, opts = {}) {
     showQuotaError(provider, 'Refresh AGY usage after sign-in');
   };
   const pasteLogin = claudeLogin || agyLogin;
-  const deviceLogin = (harness === 'codex' || pasteLogin || cursorLogin) && mode === 'login';
+  const deviceLogin = (harness === 'gh' || harness === 'codex' || pasteLogin || cursorLogin) && mode === 'login';
   const deviceUi = document.getElementById('codex-device-login');
   const deviceStatus = document.getElementById('codex-device-status');
   const deviceLink = document.getElementById('codex-device-link');
@@ -6549,7 +6688,10 @@ async function openAuthPanel(harness, onSuccessRetry, opts = {}) {
     if (_authSession?.term !== term || !_authSession.running) return;
     const buffer = term.buffer.active;
     let prompt;
-    if (agyLogin) {
+    if (_authSession.harness === 'gh') {
+      const code = authPromptText(buffer).match(/one-time code:\s*([A-Z0-9]{4}-[A-Z0-9]{4})\b/i)?.[1];
+      prompt = { code, url: code && 'https://github.com/login/device' };
+    } else if (agyLogin) {
       prompt = { url: agySetupWebUrl(buffer, 0) };
     } else if (cursorLogin) {
       prompt = { url: cursorLoginUrl(buffer) };
@@ -18283,6 +18425,7 @@ function showCodeRootsSetup(topic, parsed, submissionScope, submissionSearch, re
       setupForm.replaceChildren(document.getElementById('git-identity-template').content.cloneNode(true));
       setupForm.setAttribute('aria-label', `Git identity for #${topic}`);
       setupForm.querySelector('[data-repo]').textContent = repo;
+      setupForm.querySelector('[data-github]').onclick = () => githubAccount(topic, undefined, repo);
       for (const field of ['name', 'email']) {
         if (!missing.includes(field)) setupForm.elements.namedItem(field).closest('label').remove();
       }
@@ -23041,6 +23184,8 @@ for (const id of ['search-bar-scope', 'search-bar-keywords']) {
   });
 }
 document.addEventListener('keydown', e => {
+  // Native dialogs own Escape and keep chat shortcuts off the background.
+  if (document.getElementById('github-picker')?.open) return;
   if (!e.defaultPrevented && (e.ctrlKey || e.metaKey) && !e.altKey
       && e.key.toLowerCase() === 'f'
       && document.getElementById('view-chat').classList.contains('active')

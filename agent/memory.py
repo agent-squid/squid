@@ -255,8 +255,12 @@ def topic_memory_squid_config_from_content(content: str) -> dict:
         }
         if valid:
             colors["tag_colors"] = valid
+    # YAML can produce dates, mappings and recursive aliases. Keep invalid
+    # overrides JSON-safe while still blocking execution under the default.
+    account = squid.get("gh_account")
     return {
         **colors,
+        **({"gh_account": account if isinstance(account, str) else ""} if account is not None else {}),
         "code_roots": code_roots,
         "code_roots_skipped": skipped and not code_roots,
         "code_roots_missing": not code_roots and not skipped,

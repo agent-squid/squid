@@ -52,7 +52,7 @@
   <link rel="stylesheet" href="/vendor/atom-one-dark.min.css" />
   <link rel="stylesheet" href="/vendor/xterm.css" />
   <link rel="stylesheet" href="/vendor/katex.min.css" />
-  <link rel="stylesheet" href="style.css?v=20261226-634" />
+  <link rel="stylesheet" href="style.css?v=20261228-642" />
   <script src="/vendor/highlight.min.js"></script>
   <script src="/vendor/katex.min.js"></script>
   <script src="/vendor/marked.min.js"></script>
@@ -394,6 +394,8 @@
           <div class="help-row"><code>/restart</code><span>restart the squid server — kills any in-flight prompts (confirms first)</span></div>
           <div class="help-row"><code>/refresh</code><span>hard refresh this browser tab — clears cache, server untouched</span></div>
           <div class="help-row"><code>/remote</code><span>show QR code for mobile / tablet access</span></div>
+          <div class="help-row"><code>/gh [username|default]</code><span>select a GitHub account for a repository</span></div>
+          <div class="help-row"><code>/gh login</code><span>sign in to GitHub (alias: /login gh)</span></div>
           <div class="help-row"><code>/login [claude|codex|cursor|opencode|agy]</code><span>open in-app CLI login panel — defaults to chipped agent</span></div>
           <div class="help-row"><code>/s, /search keywords…</code><span>search history — see Search how-to below for scope syntax</span></div>
           <div class="help-row" style="color:#555;font-size:var(--text-body)">Commands also work without <kbd>/</kbd> as exact bare words except /s.</div>
@@ -446,6 +448,20 @@
         </div>
       </div>
     </div>
+
+    <dialog id="github-picker" aria-labelledby="github-picker-title" aria-describedby="github-scope">
+      <div class="github-card">
+        <div class="github-header">
+          <strong id="github-picker-title">GitHub</strong>
+          <button type="button" data-btn="neutral" aria-label="Close" id="github-close">✕</button>
+        </div>
+        <div id="github-scope"></div>
+        <div id="github-choices" role="radiogroup" aria-labelledby="github-scope"></div>
+        <div class="github-footer">
+          <button type="button" data-btn="neutral" id="github-add">＋ Add account</button>
+        </div>
+      </div>
+    </dialog>
 
     <!-- Restart confirmation modal (floating overlay, always available — a restart can be
          triggered from the hamburger menu on any tab, not just chat) -->
@@ -752,6 +768,7 @@
     <template id="git-identity-template">
       <div class="acp-title">Set up your Git identity</div>
       <p class="code-roots-description">Squid saves these commit details only in <strong data-repo></strong>. You can edit and sync without them.</p>
+      <button type="button" data-btn="neutral" data-github>GitHub account ›</button>
       <label>Name<span class="acp-row"><input name="name" required maxlength="256" autocomplete="name"></span></label>
       <label>Email<span class="acp-row"><input name="email" type="email" required maxlength="320" autocomplete="email"></span></label>
       <div class="code-roots-error" role="alert"></div>
@@ -1107,6 +1124,6 @@
   <div id="app-tooltip"></div>
   <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.4/dist/chart.umd.min.js"></script>
   <script src="flow-lang.js?v=20261212-387"></script>
-  <script src="app.js?v=20261226-634"></script>
+  <script src="app.js?v=20261228-642"></script>
 </body>
 </html>

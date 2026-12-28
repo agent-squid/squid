@@ -5813,3 +5813,83 @@ test('delayed remote saves keep newer drafts unsaved and refresh a reopened cart
   await pending();
   await expect(preview).toContainText('Newer draft');
 });
+
+for (const theme of ['light', 'dark']) {
+  test(`repository GitHub picker on mobile in ${theme} mode`, async ({ page }) => {
+    await page.setViewportSize({ width: 360, height: 640 });
+    await mockBackend(page);
+    const repositories = [];
+    const writes = [];
+    await page.route('**/topics/*/github', route => {
+      if (route.request().method() === 'PUT') {
+        writes.push(route.request().postDataJSON());
+        return route.fulfill({ json: writes.at(-1) });
+      }
+      return route.fulfill({ json: { repositories, accounts: [{ login: 'alice', active: true }, { login: 'default', active: false }] } });
+    });
+    await page.goto('/');
+    await page.evaluate(value => { document.documentElement.dataset.theme = value; }, theme);
+    const dialog = page.locator('#github-picker');
+    const open = () => page.evaluate(() => githubAccount('example'));
+    await open();
+    await expect(dialog).toContainText('Add a Git repository');
+    await expect(dialog).toContainText('@alice');
+    await page.keyboard.press('Escape');
+    await expect(dialog).toBeHidden();
+    repositories.push({ repo: '/src/project', account: 'expired' });
+    await open();
+    await expect(dialog.getByRole('radio', { name: /expired/ })).toBeDisabled();
+    await expect(dialog.getByRole('radio', { name: /CLI default/ })).toBeVisible();
+    expect(await dialog.evaluate(el => el.scrollWidth <= el.clientWidth)).toBe(true);
+    await dialog.getByRole('radio', { name: '@default', exact: true }).click();
+    await expect.poll(() => writes.length).toBe(1);
+    expect(writes[0]).toEqual({ repo: '/src/project', account: 'default' });
+    await page.waitForFunction(() => !githubBusy);
+    await page.evaluate(() => githubAccount('example', parseCommand('/gh default').account));
+    expect(writes[1]).toEqual({ repo: '/src/project', account: null });
+    writes.length = 0;
+    repositories.push({ repo: '/src/other', account: null });
+    await page.evaluate(() => githubAccount('example', 'alice'));
+    expect(writes).toEqual([]);
+    await dialog.getByRole('button', { name: /other/ }).click();
+    await expect.poll(() => writes).toEqual([{ repo: '/src/other', account: 'alice' }]);
+  });
+}
+
+test('/gh autocomplete opens immediately and explains an outdated server', async ({ page }) => {
+  await mockBackend(page);
+  let release;
+  const pending = new Promise(resolve => { release = resolve; });
+  await page.route('**/topics/*/github', async route => {
+    await pending;
+    await route.fulfill({ json: { account: null, accounts: [] } });
+  });
+  await page.goto('/');
+  await page.fill('#input', '/gh');
+  await page.getByText('/gh', { exact: true }).and(page.locator('.ac-cmd')).click();
+  const dialog = page.locator('#github-picker');
+  try {
+    await expect(dialog).toContainText('Loading GitHub accounts');
+  } finally {
+    release();
+  }
+  await expect(dialog).toContainText('Restart Squid');
+  await page.keyboard.press('Escape');
+  await expect(dialog).toBeHidden();
+});
+
+test('Escape closes the GitHub picker before the underlying help panel', async ({ page }) => {
+  await mockBackend(page);
+  await page.route('**/topics/*/github', route => route.fulfill({
+    json: { repositories: [], accounts: [] },
+  }));
+  await page.goto('/');
+  await page.evaluate(() => {
+    openHelp();
+    return githubAccount('example');
+  });
+  await expect(page.locator('#github-picker')).toBeVisible();
+  await page.keyboard.press('Escape');
+  await expect(page.locator('#github-picker')).toBeHidden();
+  await expect(page.locator('#help-panel')).toHaveClass(/open/);
+});

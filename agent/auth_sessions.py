@@ -84,6 +84,12 @@ class NoLoginCommand(AuthSessionError):
 
 def _login_argv(harness_id: str) -> list[str]:
     """Fixed, allowlisted command per harness. Never built from user input."""
+    if harness_id == "gh":
+        from .github_auth import executable
+        try:
+            return [executable(), "auth", "login", "--hostname", "github.com", "--web"]
+        except ValueError as exc:
+            raise AuthSessionError(str(exc)) from exc
     if harness_id == "claudecode":
         if not CLAUDE_PATH:
             raise AuthSessionError("claude CLI not found in PATH")
@@ -113,6 +119,9 @@ def _login_argv(harness_id: str) -> list[str]:
 
 
 def _login_env(harness_id: str) -> dict:
+    if harness_id == "gh":
+        from .github_auth import clean_env
+        return clean_env()
     env = os.environ.copy()
     if harness_id == "cursor":
         # Non-interactive-friendly: print the deep link instead of trying to
@@ -279,7 +288,28 @@ async def _run_ollama_api(session: AuthSession, provider, action: str, model: st
     schedule_expiry(session.id)
 
 
+_gh_start = asyncio.Lock()
+
+
 async def create_session(
+    target_id: str, cols: int, rows: int, mode: str = "login", model: Optional[str] = None,
+    provider_id: Optional[str] = None, remote: Optional[dict] = None,
+) -> AuthSession:
+    """Serialize GitHub login startup until the PTY is visible in the registry."""
+    if target_id == "gh" and mode == "login":
+        from .github_auth import check_cli
+        async with _gh_start:
+            if any(s.harness_id == "gh" and s.state == "running" for s in _sessions.values()):
+                raise AuthSessionError("GitHub login already running.")
+            try:
+                await asyncio.to_thread(check_cli)
+            except ValueError as exc:
+                raise AuthSessionError(str(exc)) from exc
+            return await _create_session(target_id, cols, rows, mode, model, provider_id, remote)
+    return await _create_session(target_id, cols, rows, mode, model, provider_id, remote)
+
+
+async def _create_session(
     target_id: str, cols: int, rows: int, mode: str = "login", model: Optional[str] = None,
     provider_id: Optional[str] = None, remote: Optional[dict] = None,
 ) -> AuthSession:

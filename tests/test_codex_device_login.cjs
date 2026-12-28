@@ -141,3 +141,34 @@ test('AGY, Cursor and Codex detect hard wraps, avoid partial links and reject un
   assert.equal(result.url, 'https://auth.openai.com/codex/device');
   assert.equal(result.code, 'ABCD-12345');
 });
+
+test('GitHub displays a wrapped device code with a fixed GitHub destination', () => {
+  let callback;
+  const term = { buffer: { active: buffer([['First copy your one-time code: ABCD-'], ['1234', true]]) },
+    onWriteParsed: fn => { callback = fn; } };
+  const ctx = vm.createContext({ term, deviceLogin:true, agyLogin:false, claudeLogin:false, cursorLogin:false,
+    _authSession:{term, running:true, harness:'gh'}, deviceLink:{}, deviceCode:{}, deviceCodeRow:{}, deviceStatus:{} });
+  vm.runInContext(parser, ctx);
+  vm.runInContext(source.slice(source.indexOf('  if (deviceLogin) term.onWriteParsed('), source.indexOf('  const fitAddon = new FitAddon.FitAddon();')), ctx);
+  callback();
+  assert.equal(ctx.deviceCode.textContent, 'ABCD-1234');
+  assert.equal(ctx.deviceLink.href, 'https://github.com/login/device');
+});
+
+test('both GitHub sign-in commands open the panel and selection errors are visible', async () => {
+  const panels = [], feedback = [];
+  const ctx = vm.createContext({
+    shoreEnabled: false,
+    confirmRestartWithRunningPrompts: async () => true,
+    openAuthPanel: async harness => panels.push(harness),
+    showCmdFeedback: message => feedback.push(message),
+    fetch: async () => ({ ok: false, json: async () => ({ error: 'Account unavailable' }) }),
+  });
+  vm.runInContext(source.slice(source.indexOf('function parseCommand('), source.indexOf('\n}', source.indexOf('async function handleCommand(')) + 2), ctx);
+  vm.runInContext(source.slice(source.indexOf('async function githubLogin('), source.indexOf('const HARNESS_LABELS')), ctx);
+  for (const input of ['/gh login', '/login gh', '/gh alice']) {
+    await ctx.handleCommand(ctx.parseCommand(input), 'example');
+  }
+  assert.deepEqual(panels, ['gh', 'gh']);
+  assert.deepEqual(feedback, ['Account unavailable']);
+});

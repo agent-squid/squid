@@ -1,0 +1,7 @@
+#!/bin/sh
+set +x
+if [ -z "$SQUID_GH_PYTHON" ]; then
+    echo "Incomplete Squid GitHub account configuration." >&2
+    exit 1
+fi
+exec "$SQUID_GH_PYTHON" -I "${0%/*}/../github_auth.py" "$@"
