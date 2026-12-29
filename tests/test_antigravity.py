@@ -241,7 +241,7 @@ def test_login_uses_native_cli(monkeypatch):
 def test_real_subprocess_uses_shared_cancellation_and_cleanup(tmp_path, monkeypatch):
     monkeypatch.setattr(runners, 'AGY_PATH', sys.executable)
     script = 'import json,time; print(json.dumps({"event":"init","conversation_id":"c"}),flush=True); time.sleep(30)'
-    topic = 'antigravity-cancellation-test'
+    topic = 'antigravity_cancellation_test'
 
     async def run():
         async def collect():

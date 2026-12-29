@@ -1685,3 +1685,93 @@ def test_remote_automation_rejects_runtime_change_while_queued(tmp_path, monkeyp
         assert item.out_q.get_nowait() is None
 
     asyncio.run(run())
+
+
+def test_topic_exports_wait_across_agents_and_release_on_drain():
+    async def run():
+        dispatcher = TopicDispatcher()
+
+        async def dispatch(agent, owner, topic="ops"):
+            _, _, worker = await dispatcher.dispatch(
+                topic=topic, prompt="pwd", context_history=[], harness="codex",
+                agent=agent, native_shell=True, adhoc=True, env_owner=owner)
+            return worker, worker.q._queue[0]
+
+        with patch.object(TopicWorker, "start", lambda self: None):
+            worker, first = await dispatch("one", "private-owner")
+            _, second = await dispatch("two", "private-owner")
+            _, other = await dispatch("two", "someone-else")
+            _, separate = await dispatch("two", "private-owner", "dev")
+            assert "private-owner" not in repr(first)
+            assert not first.prior_shells and not other.prior_shells and not separate.prior_shells
+            assert len(second.prior_shells) == 1
+            assert not second.prior_shells[0].is_set()
+            worker.drain()
+            assert second.prior_shells[0].is_set()
+
+    asyncio.run(run())
+
+
+def test_scoped_claude_uses_oneshot_and_retires_old_session(tmp_path, monkeypatch):
+    from dataclasses import replace
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+    from agent import resolve, runners, topic_env
+
+    monkeypatch.setattr(stats_db, "_DB_PATH", tmp_path / "chat.db")
+    stats_db.init_db()
+    scoped = topic_env.Store()
+    monkeypatch.setattr(topic_env, "store", scoped)
+    key = ("browser", "ops")
+    scoped.commit(key, scoped.snapshot(key)[0], {}, {"APP_TEST": "example"})
+    resolved = replace(resolve.resolve_agent("claudecode"), protocol="interactive-cli")
+    monkeypatch.setattr(resolve, "resolve_agent", lambda *args: resolved)
+    called = []
+
+    async def one_shot(prompt, **kwargs):
+        called.append(kwargs)
+        yield "ok"
+
+    async def run():
+        cached = SimpleNamespace(lock=asyncio.Lock(), close=AsyncMock())
+        sessions = {("claudecode", "ops", "demo"): cached}
+        monkeypatch.setattr(runners, "_claude_interactive_sessions", sessions)
+        monkeypatch.setattr(runners, "run_claude", one_shot)
+        item = QueueItem(seq=1, topic="ops", agent="demo", prompt="check", context_history=[],
+                         harness="claudecode", cwd=str(tmp_path), env_owner="browser",
+                         resume_session_id="previous", msg_id=526)
+        with patch("agent.stats_db.insert_run_event"), patch("agent.stats_db.update_assistant_message"), \
+             patch("agent.stats_db.get_worktrees", return_value=[]), patch("agent.stats_db.save_stats"):
+            await TopicWorker("ops")._process(item)
+        cached.close.assert_awaited_once()
+        assert not sessions
+
+    asyncio.run(run())
+    assert called[0]["env_owner"] == "browser"
+    assert called[0]["resume_session_id"] == "previous"
+    assert "interactive_idle_timeout_s" not in called[0]
+    assert "APP_TEST" not in called[0]["backend_env"]
+
+
+def test_pending_shell_does_not_start_processing_deadline():
+    async def run():
+        worker = TopicWorker("work")
+        item = _make_item(seq=0, msg_id=None)
+        previous = asyncio.Event()
+        item.native_shell = True
+        item.prior_shells = (previous,)
+        worker.q.put_nowait(item)
+        worker.q.put_nowait(None)
+
+        async def process(item):
+            await item.out_q.put(None)
+
+        with patch.object(worker, "_process", process):
+            task = asyncio.create_task(worker._run())
+            await asyncio.sleep(0)
+            assert item.out_q.empty()
+            previous.set()
+            await task
+            assert await item.out_q.get() == {"_processing": {"topic": "work"}}
+
+    asyncio.run(run())

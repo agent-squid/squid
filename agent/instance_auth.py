@@ -31,15 +31,15 @@ class InstanceCredentials:
         self.clock = clock
 
     @contextmanager
-    def _connect(self):
+    def _connect(self, *, timeout=5.0):
         self.path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
         fd = os.open(self.path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
         os.close(fd)
-        conn = sqlite3.connect(self.path)
+        conn = sqlite3.connect(self.path, timeout=timeout)
         try:
             with conn:
                 if conn.execute("SELECT count(*) FROM sqlite_master WHERE type='table' "
-                                "AND name IN ('pairing_credentials','device_sessions')").fetchone()[0] != 2:
+                                "AND name IN ('pairing_credentials','device_sessions','topic_exports')").fetchone()[0] != 3:
                     conn.execute("""
                         CREATE TABLE IF NOT EXISTS pairing_credentials (
                             digest BLOB PRIMARY KEY, expires_at REAL NOT NULL
@@ -49,6 +49,12 @@ class InstanceCredentials:
                         CREATE TABLE IF NOT EXISTS device_sessions (
                             id TEXT PRIMARY KEY, digest BLOB NOT NULL UNIQUE,
                             created_at REAL NOT NULL, expires_at REAL NOT NULL
+                        )
+                    """)
+                    conn.execute("""
+                        CREATE TABLE IF NOT EXISTS topic_exports (
+                            owner TEXT NOT NULL, topic TEXT NOT NULL, payload BLOB NOT NULL,
+                            PRIMARY KEY(owner, topic)
                         )
                     """)
                 yield conn
@@ -82,6 +88,46 @@ class InstanceCredentials:
                 secrets.token_hex(16), _digest(token), now, now + SESSION_LIFETIME,
             ))
         return token
+
+    # Launch and reset run on the event loop. Bound lock waits so a busy
+    # credentials database cannot stall unrelated terminals for seconds.
+    def session_active(self, owner):
+        with self._connect(timeout=0.1) as conn:
+            return conn.execute(
+                "SELECT 1 FROM device_sessions WHERE id=? AND expires_at>?",
+                (owner, self.clock()),
+            ).fetchone() is not None
+
+    def load_exports(self, owner, topic):
+        with self._connect(timeout=0.1) as conn:
+            row = conn.execute("""
+                SELECT payload FROM topic_exports e JOIN device_sessions s ON s.id=e.owner
+                WHERE owner=? AND topic=? AND expires_at>?
+            """, (owner, topic, self.clock())).fetchone()
+            return row[0] if row else None
+
+    def save_exports(self, owner, topic, payload):
+        with self._connect(timeout=0.1) as conn:
+            if payload is None:
+                conn.execute("DELETE FROM topic_exports WHERE owner=? AND topic=?", (owner, topic))
+                return True
+            return bool(conn.execute("""
+                INSERT OR REPLACE INTO topic_exports SELECT id, ?, ? FROM device_sessions
+                WHERE id=? AND expires_at>?
+            """, (topic, payload, owner, self.clock())).rowcount)
+
+    def delete_topic_exports(self, topic):
+        with self._connect(timeout=0.1) as conn:
+            conn.execute("DELETE FROM topic_exports WHERE topic=?", (topic,))
+
+    def sweep_exports(self):
+        with self._connect() as conn:
+            now = self.clock()
+            conn.execute("""DELETE FROM topic_exports WHERE owner NOT IN
+                         (SELECT id FROM device_sessions WHERE expires_at > ?)""", (now,))
+            return {row[0] for row in conn.execute(
+                "SELECT id FROM device_sessions WHERE expires_at > ?", (now,)
+            )}
 
     def session_id(self, token: str) -> str | None:
         with self._connect() as conn:

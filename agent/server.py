@@ -399,12 +399,29 @@ async def _lifespan(_app: FastAPI):
     _raise_file_descriptor_limit()
     # One shared cap across clients, owned by this server lifespan/event loop.
     _app.state.diff_revert_semaphore = asyncio.Semaphore(4)
+    from .topic_env import store
+
+    async def sweep_exports():
+        while True:
+            await asyncio.sleep(60)
+            owners = store.owners()
+            try:
+                active = await asyncio.to_thread(instance_auth.instance_credentials().sweep_exports)
+            except Exception:
+                log.warning("Could not check browser sessions for topic exports")
+                continue
+            # Preserve sessions created while the database query ran.
+            store.sweep(active | (store.owners() - owners))
+
+    sweeper = asyncio.create_task(sweep_exports())
     continuations.configure(False)
     try:
         with monitor_vm_io(), database_lifetime():
             async with _server_lifespan(_app):
                 yield
     finally:
+        store.clear()
+        await _cancel_background_task(sweeper)
         continuations.configure(False)
 
 
@@ -604,6 +621,9 @@ async def require_instance_access(request: Request, call_next):
     if method not in {"GET", "OPTIONS"} and request.headers.get("origin") != instance_auth.browser_origin(request):
         return JSONResponse({"error": "origin_not_allowed"}, status_code=403)
     request.state.browser_session_id = session_id
+    if endpoint == ("POST", "/chat"):
+        from .topic_env import store
+        store.bind(session_id, request)
     response = await call_next(request)
     response.headers.setdefault("Cache-Control", "private, no-store")
     return response
@@ -1776,6 +1796,7 @@ async def _prepare_chat_turn(
         len(pinned_ids) if pinned_ids else 0, include_topic_memory, message,
     )
     return {
+        "shared_topic": bool(shared_link),
         **({"peer_dispatch": peer_dispatch} if peer_dispatch else {}),
         "effective_message": message.lstrip()[1:].lstrip() if native_shell else effective_message,
         "topic": topic,
@@ -1906,6 +1927,8 @@ async def stream_response(
     native_shell: bool = False,
     shell_pinned_contents: Optional[list[str]] = None,
     shell_attached_paths: Optional[list[str]] = None,
+    shell_owner: Optional[str] = None,
+    env_owner: Optional[str] = None,
     shell_topic_memory: Optional[str] = None,
     effort: Optional[str] = None,
     codex_binding: Optional[codex_subscription.Binding] = None,
@@ -1958,7 +1981,8 @@ async def stream_response(
         native_shell=native_shell,
         shell_pinned_contents=shell_pinned_contents,
         shell_attached_paths=shell_attached_paths,
-        shell_topic_memory=shell_topic_memory, codex_binding=codex_binding, approved_runtime=approved_runtime,
+        env_owner=env_owner, shell_owner=shell_owner, shell_topic_memory=shell_topic_memory,
+        codex_binding=codex_binding, approved_runtime=approved_runtime,
         peer_runtime_fingerprint=peer_runtime_fingerprint,
     )
 
@@ -2056,6 +2080,9 @@ async def stream_response(
                 update_assistant_message(asst_msg_id, raw, session_id, "pending", status_raw=status_raw, only_if_pending=True)
             except Exception:
                 pass
+            if native_shell and shell_owner:
+                from .shell_terminal import MAX_INPUT_WAIT
+                response_timeout = max(response_timeout or 0, NATIVE_SHELL_TIMEOUT + MAX_INPUT_WAIT + 5)
             asyncio.create_task(
                 _drain_to_completion(
                     out_q, asst_msg_id, raw, status_raw, session_id, tool_events,
@@ -2075,6 +2102,16 @@ def _provider_confirmation(req: ChatRequest, browser_session_id: Optional[str]):
         return None
     payload = req.model_dump_json(exclude={"provider_approval"})
     return browser_session_id, hashlib.sha256(payload.encode()).hexdigest(), req.provider_approval
+
+
+def _environment_owner(req, prepared, session):
+    if (session and req.source == "human" and req.loop_passes is None
+            and not (req.flow_route or req.flow_run_id or req.route
+                     or prepared.get("peer_dispatch"))
+            and req.publication is None and req.publication_expires_at is None
+            and prepared.get("harness") != "squid" and not prepared.get("shared_topic")):
+        return session
+    return None
 
 
 @app.post("/chat")
@@ -2166,6 +2203,10 @@ async def chat(req: ChatRequest, request: Request = None):
             native_shell=prepared["native_shell"],
             shell_pinned_contents=prepared["shell_pinned_contents"],
             shell_attached_paths=prepared["shell_attached_paths"],
+            env_owner=_environment_owner(req, prepared, getattr(request.state, "browser_session_id", None)
+                                         if request else None),
+            shell_owner=(getattr(request.state, "browser_session_id", None)
+                         if request and prepared["native_shell"] and req.source == "human" else None),
             shell_topic_memory=prepared["shell_topic_memory"],
             context_ids=prepared.get("context_ids"),
         ),
@@ -2367,6 +2408,24 @@ class AuthSessionInputRequest(BaseModel):
 class AuthSessionResizeRequest(BaseModel):
     cols: int = Field(ge=20, le=500)
     rows: int = Field(ge=5, le=200)
+
+
+@app.post("/chat/{msg_id}/shell-input")
+async def shell_input(msg_id: int, request: Request):
+    from .shell_terminal import send
+    action = request.headers.get("x-squid-shell-action")
+    if action == "line":
+        data = await request.body()
+        if len(data) > 1024 or any(byte < 32 or byte == 127 for byte in data):
+            return JSONResponse({"ok": False}, status_code=400)
+        data += b"\n"
+    elif action in ("interrupt", "eof"):
+        data = b"\x03" if action == "interrupt" else b"\x04"
+    else:
+        return JSONResponse({"ok": False}, status_code=400)
+    if not send(msg_id, request.state.browser_session_id, data):
+        return JSONResponse({"ok": False}, status_code=409)
+    return {"ok": True}
 
 
 @app.post("/auth/session")
@@ -3319,6 +3378,9 @@ async def remove_topic(topic: str):
     topic = _normalize_topic_response(topic)
     if isinstance(topic, JSONResponse):
         return topic
+    # Do not leave recoverable exports behind if the topic name is reused.
+    from .topic_env import store
+    store.clear_topic(topic)
     deleted = delete_topic(topic)
     return JSONResponse({"ok": deleted})
 
@@ -6352,6 +6414,8 @@ async def _run_realtime_chat(prepared: dict) -> None:
         worktree_isolated=prepared["worktree_isolated"], native_shell=prepared["native_shell"],
         shell_pinned_contents=prepared["shell_pinned_contents"],
         shell_attached_paths=prepared["shell_attached_paths"],
+        env_owner=prepared.get("env_owner"),
+        shell_owner=prepared.get("shell_owner"),
         shell_topic_memory=prepared["shell_topic_memory"],
     ):
         pass
@@ -6398,6 +6462,9 @@ async def _realtime_chat_start(payload: dict, browser_session_id: Optional[str] 
     await maybe_sync()
     # Remote registration already started the observer. Only SSE needs a stream reader.
     if prepared.get("harness") != "squid":
+        prepared["env_owner"] = _environment_owner(req, prepared, browser_session_id)
+        if prepared.get("native_shell") and req.source == "human":
+            prepared["shell_owner"] = browser_session_id
         task = asyncio.create_task(_run_realtime_chat(prepared), name=f"squid-ws-chat-{prepared['asst_msg_id']}")
         _realtime_chat_tasks.add(task)
         task.add_done_callback(_realtime_chat_tasks.discard)
@@ -6644,6 +6711,8 @@ async def realtime_v1(websocket: WebSocket):
         await websocket.close(code=1008, reason="paired same-origin session required")
         return
     websocket.state.browser_session_id = browser_session_id
+    from .topic_env import store
+    store.bind(browser_session_id, websocket)
     await websocket.accept()
     cursor = await asyncio.to_thread(get_realtime_cursor)
     await websocket.send_json({

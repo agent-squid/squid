@@ -151,6 +151,8 @@ def kill_all_procs() -> int:
     killed = 0
     for pid in list(_proc_registry):
         if _signal_process_group(pid, signal.SIGTERM):
+            if _proc_registry.get(pid, {}).get("backend") == "shell":
+                _deregister_proc(pid)
             killed += 1
     return killed
 
@@ -277,12 +279,36 @@ async def run_native_shell(
     topic_memory: Optional[str] = None,
     **_kwargs,
 ) -> AsyncGenerator[str, None]:
-    """Run one fresh login shell and stream byte-for-byte combined output."""
+    """Stream plain text to chat while retaining raw bytes for the spool."""
+    from .shell_terminal import ShellText
+    display = ShellText()
+    terminal = None
+    owner = _kwargs.get("shell_owner")
+    mode = re.match(r"^--(interactive|no-input)(?:\s+|$)", command)
+    if mode:
+        command = command[mode.end():]
+    from .topic_env import Capture, store
+    env_owner = _kwargs.get("env_owner")
+    key = (env_owner, topic)
+    if command.strip() == "env-reset":
+        if not env_owner:
+            raise CLIError("Environment reset requires a direct local browser turn")
+        store.reset(key)
+        yield "Topic environment cleared.\n"
+        return
+    if not mode or mode[1] == "interactive":
+        if owner and msg_id:
+            from .shell_terminal import Terminal
+            terminal = Terminal(msg_id, owner)
+        elif mode:
+            raise CLIError("Interactive commands require a signed-in browser session")
     validate_native_shell_command(command)
     shell = os.environ.get("SHELL") or "/bin/sh"
     started = time.monotonic()
     context_dir = tempfile.TemporaryDirectory(prefix="squid-shell-context-")
-    context_env = _child_env(_kwargs.get("backend_env"))
+    backend_env = _kwargs.get("backend_env")
+    context_env = _child_env(backend_env)
+    generation = store.generation(key) if env_owner else None
     pinned_contents = pinned_contents or []
     attached_paths = attached_paths or []
     context_env["SQUID_PINNED_COUNT"] = str(len(pinned_contents))
@@ -300,18 +326,40 @@ async def run_native_shell(
         memory_path.chmod(0o600)
         context_env["SQUID_TOPIC_MEMORY"] = str(memory_path)
     await asyncio.to_thread(github_auth.configure, context_env, topic)
+    setup = ""
     if "SQUID_GH_ACCOUNT" in context_env:
         # Login profiles can replace PATH after the runner sets it.
         context_env["SQUID_GH_BIN"] = str(github_auth.BIN)
-        command = 'export PATH="$SQUID_GH_BIN:$PATH"\n' + command
-    proc = await asyncio.create_subprocess_exec(
-        shell, "-lc", command,
-        cwd=cwd, env=context_env,
-        stdin=asyncio.subprocess.DEVNULL,
-        stdout=asyncio.subprocess.PIPE,
-        stderr=asyncio.subprocess.STDOUT,
-        preexec_fn=os.setpgrp,
-    )
+        setup = 'export PATH="$SQUID_GH_BIN:$PATH"\n'
+    capture = Capture() if env_owner and Path(shell).name in {"bash", "sh", "dash", "zsh"} else None
+    script = command
+    try:
+        if capture:
+            try:
+                script = await capture.wrap(context_dir.name, command)
+            except OSError:
+                capture.close()
+                capture = None
+        if env_owner:
+            overrides = store.current_values(key, generation)
+            if overrides:
+                _apply_topic_exports(context_env, overrides, backend_env)
+        if terminal:
+            proc = await terminal.start(shell, "-lc", setup + script, cwd=cwd, env=context_env)
+        else:
+            proc = await asyncio.create_subprocess_exec(
+                shell, "-lc", setup + script,
+                cwd=cwd, env=context_env,
+                stdin=asyncio.subprocess.DEVNULL,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.STDOUT,
+                preexec_fn=os.setpgrp,
+            )
+    except BaseException:
+        if capture:
+            capture.close()
+        context_dir.cleanup()
+        raise
     _register_proc(
         proc.pid, backend="shell", topic=topic, agent=agent,
         msg_id=msg_id, prompt=command,
@@ -333,6 +381,8 @@ async def run_native_shell(
     raw_buffer = bytearray()
 
     def timeout_notice() -> str:
+        if terminal and terminal.allowance():
+            return f"\n[command stopped after {timeout}s of runtime plus up to {terminal.allowance():.0f}s for input]\n"
         return (
             f"\n[command stopped after {timeout}s — if this wasn't expected to "
             "finish quickly and isn't waiting on interactive input, rerun with "
@@ -380,6 +430,8 @@ async def run_native_shell(
         return f"\n[full output saved to: {spool_path}]\n"
 
     async def stop_proc() -> None:
+        if terminal:
+            terminal.close()
         _signal_process_group(proc.pid, signal.SIGTERM)
         try:
             await asyncio.wait_for(proc.wait(), timeout=2)
@@ -393,30 +445,36 @@ async def run_native_shell(
 
     try:
         while True:
-            remaining = deadline - asyncio.get_running_loop().time()
-            if remaining <= 0:
-                await stop_proc()
-                elapsed = time.monotonic() - started
-                yield timeout_notice()
-                if spool_path:
-                    yield spool_footer()
-                yield f"\n[exit {proc.returncode} · {elapsed:.2f}s · cwd: {cwd}]\n"
-                return
+            extra = terminal.allowance() if terminal else 0
+            remaining = deadline + extra - asyncio.get_running_loop().time()
             try:
-                chunk = await asyncio.wait_for(
-                    proc.stdout.read(65536), timeout=remaining
-                )
+                if remaining <= 0:
+                    raise asyncio.TimeoutError
+                read = terminal.read(65536, allowance=extra) if terminal else proc.stdout.read(65536)
+                chunk = await asyncio.wait_for(read, timeout=remaining)
+                if terminal:
+                    terminal.resume()
+                    if chunk is None:
+                        continue
+                    if chunk and not truncated:
+                        terminal.observe(chunk)
+                if not chunk:
+                    if terminal:
+                        terminal.close()
+                    # Closing the terminal doesn't guarantee that the process exited.
+                    remaining = deadline + (terminal.paused if terminal else 0) - asyncio.get_running_loop().time()
+                    returncode = await asyncio.wait_for(proc.wait(), max(0, remaining))
+                    break
             except asyncio.TimeoutError:
                 await stop_proc()
                 elapsed = time.monotonic() - started
+                if not truncated and (tail := display.feed(final=True)):
+                    yield tail
                 yield timeout_notice()
                 if spool_path:
                     yield spool_footer()
                 yield f"\n[exit {proc.returncode} · {elapsed:.2f}s · cwd: {cwd}]\n"
                 return
-            if not chunk:
-                break
-
             if truncated:
                 # Display cap already hit — keep the process running and spool
                 # further output to disk instead of showing or discarding it
@@ -446,8 +504,8 @@ async def run_native_shell(
                     byte_cutoff is None or line_cutoff <= byte_cutoff
                 )
                 cutoff = line_cutoff if stopped_by_lines else byte_cutoff
-                if cutoff > 0:
-                    yield chunk[:cutoff].decode(errors="replace")
+                if text := display.feed(chunk[:cutoff], final=True):
+                    yield text
                 truncated = True
                 if stopped_by_lines:
                     reason = f"output exceeded {NATIVE_SHELL_MAX_OUTPUT_LINES} lines"
@@ -462,9 +520,20 @@ async def run_native_shell(
                 continue
             output_lines += len(newline_positions)
             output_bytes += len(chunk)
-            yield chunk.decode(errors="replace")
-        returncode = await proc.wait()
+            if text := display.feed(chunk):
+                yield text
+        if not truncated and (tail := display.feed(final=True)):
+            yield tail
         elapsed = time.monotonic() - started
+        if env_owner and returncode == 0:
+            saved = (capture and proc.pid in _proc_registry
+                     and not (terminal and terminal.interrupted)
+                     and len(capture.frames) == 2
+                     and store.commit(key, generation, *capture.frames))
+            if capture:
+                capture.close()
+            if not saved:
+                yield "\n[exports were not saved]\n"
         if truncated:
             yield spool_footer()
         footer = f"\n[exit {returncode} · {elapsed:.2f}s · cwd: {cwd}]\n"
@@ -472,6 +541,12 @@ async def run_native_shell(
         if returncode:
             raise CLIError(f"Shell command exited with status {returncode}")
     finally:
+        if capture:
+            capture.close()
+        if terminal:
+            terminal.close()
+        if proc.returncode is None:
+            await stop_proc()
         context_dir.cleanup()
         if spool_file:
             spool_file.close()
@@ -585,6 +660,14 @@ def _apply_env_overrides(env: dict, overrides: Optional[dict]) -> None:
         if value is None:
             env.pop(name, None)
         else:
+            env[name] = value
+
+
+def _apply_topic_exports(env, overrides, *managed):
+    # Apply after async setup. Explicit removals are protected too. GitHub
+    # routing and turn controls use names excluded by topic_env.eligible.
+    for name, value in overrides.items():
+        if name not in (PROXY_ENV or {}) and not any(layer and name in layer for layer in managed):
             env[name] = value
 
 
@@ -857,17 +940,21 @@ async def _stream_lines(
     codex_home: Optional[Path] = None,
     codex_account: Optional[str] = None,
     subscription_revision: Optional[int] = None,
+    env_owner: Optional[str] = None,
 ) -> AsyncGenerator[str, None]:
     """Run cmd and yield stdout line by line.
 
     Drains stderr concurrently to prevent the 64KB pipe buffer from filling
     and blocking the subprocess before it can write to stdout.
     """
+    from .topic_env import store
     env = _child_env(extra_env)
+    home_env = None
     guard = None
     if codex_home is not None:
         from . import codex_subscription
-        _apply_env_overrides(env, codex_subscription.environment(codex_home, backend))
+        home_env = codex_subscription.environment(codex_home, backend)
+        _apply_env_overrides(env, home_env)
         guard = codex_subscription.lock(codex_home, login=False)
         try:
             if backend == "claudecode":
@@ -888,7 +975,8 @@ async def _stream_lines(
             guard.close()
             raise
     elif agent:
-        _apply_env_overrides(env, sandbox_home.home_override_env(agent, backend))
+        home_env = sandbox_home.home_override_env(agent, backend)
+        _apply_env_overrides(env, home_env)
     if topic:
         env["SQUID_TOPIC"] = topic
     if agent:
@@ -898,6 +986,9 @@ async def _stream_lines(
 
     try:
         await asyncio.to_thread(github_auth.configure, env, topic)
+        if env_owner:
+            _, overrides = store.snapshot((env_owner, topic))
+            _apply_topic_exports(env, overrides, extra_env, home_env)
         proc = await asyncio.create_subprocess_exec(
             *cmd,
             stdin=asyncio.subprocess.DEVNULL,
@@ -1152,6 +1243,7 @@ async def run_claude(
     codex_home: Optional[Path] = None,
     codex_account: Optional[str] = None,
     subscription_revision: Optional[int] = None,
+    env_owner: Optional[str] = None,
 ) -> AsyncGenerator[Union[str, dict], None]:
     """Stream text chunks from claude CLI, then yield a stats dict."""
     if not CLAUDE_PATH:
@@ -1190,6 +1282,7 @@ async def run_claude(
         msg_id=msg_id, response_timeout=response_timeout, prompt=prompt,
         prompt_preview=prompt_preview, extra_env=env_for_claude, codex_home=codex_home,
         codex_account=codex_account, subscription_revision=subscription_revision,
+        env_owner=env_owner,
     )) as lines:
         async for line in lines:
             chunks = parser.feed_line(line)
@@ -1569,6 +1662,16 @@ class _ClaudeInteractiveCLI:
 _claude_interactive_sessions: dict[tuple, _ClaudeInteractiveCLI] = {}
 
 
+async def retire_claude_session(topic, agent):
+    """A one-shot resume advances the transcript beyond any cached child."""
+    for key, session in list(_claude_interactive_sessions.items()):
+        if key[1:3] == (topic, agent):
+            async with session.lock:
+                if _claude_interactive_sessions.get(key) is session:
+                    _claude_interactive_sessions.pop(key)
+                    await session.close()
+
+
 async def run_claude_interactive_cli(
     prompt: str, cwd: Optional[str] = None, history: Optional[List[dict]] = None,
     model: Optional[str] = None, topic: str = "", agent: str = "",
@@ -1655,6 +1758,7 @@ async def run_codex(
     codex_home: Optional[Path] = None,
     codex_account: Optional[str] = None,
     subscription_revision: Optional[int] = None,
+    env_owner: Optional[str] = None,
 ) -> AsyncGenerator[Union[str, dict], None]:
     """Stream a response from codex CLI using non-interactive exec mode."""
     if not CODEX_PATH:
@@ -1699,6 +1803,7 @@ async def run_codex(
         msg_id=msg_id, response_timeout=response_timeout, prompt=prompt,
         prompt_preview=prompt_preview, extra_env=backend_env, codex_home=codex_home,
         codex_account=codex_account, subscription_revision=subscription_revision,
+        env_owner=env_owner,
     )) as lines:
         async for line in lines:
             if not line:

@@ -72,11 +72,12 @@ def test_native_shell_exposes_selected_context_as_paths(tmp_path):
     assert attachment.exists()
 
 
-def test_native_shell_closes_stdin_for_interactive_commands(tmp_path):
+@pytest.mark.parametrize("prefix,owner", [("", None), ("--no-input ", "browser")])
+def test_native_shell_closed_stdin(tmp_path, prefix, owner):
     async def collect():
         return "".join([chunk async for chunk in run_native_shell(
-            "if read line; then printf 'unexpected input'; else printf 'stdin closed'; fi",
-            cwd=str(tmp_path), topic="ops", response_timeout=5,
+            prefix + "if read line; then printf 'unexpected input'; else printf 'stdin closed'; fi",
+            cwd=str(tmp_path), topic="ops", response_timeout=5, msg_id=42, shell_owner=owner,
         )])
 
     output = asyncio.run(collect())
@@ -2457,3 +2458,326 @@ def test_cursor_retains_ambiguous_repeated_delta_without_flush_boundary(ending):
     ):
         chunks = asyncio.run(collect())
     assert ''.join(chunk for chunk in chunks if isinstance(chunk, str)) == 'haha'
+
+
+@pytest.mark.parametrize("reply", [b"private-reply\n", b"\x04", b"\x03"])
+@pytest.mark.parametrize("event_loop", ["asyncio", "uvloop"])
+def test_interactive_native_shell(tmp_path, reply, event_loop):
+    from agent.shell_terminal import send
+
+    async def run():
+        stream = run_native_shell(
+            """trap 'echo interrupted; exit 0' INT
+            printf 'Prompt>' >/dev/tty
+            if read -r answer; then echo received; else echo eof; fi""",
+            cwd=str(tmp_path), topic="ops", msg_id=42, shell_owner="owner")
+        async with aclosing(stream):
+            assert await anext(stream) == "Prompt>"
+            assert not send(42, "other", reply)
+            assert send(42, "owner", reply)
+            output = "".join([chunk async for chunk in stream])
+            assert "private-reply" not in output
+            assert {b"\x03": "interrupted", b"\x04": "eof"}.get(reply, "received") in output
+        assert not send(42, "owner", reply)
+
+    from contextlib import aclosing
+    loop = pytest.importorskip(event_loop).new_event_loop()
+    try:
+        loop.run_until_complete(asyncio.wait_for(run(), 5))
+    finally:
+        loop.close()
+
+
+def test_shell_stops_accepting_input_before_final_output(tmp_path):
+    from agent.shell_terminal import send
+
+    async def run():
+        stream = run_native_shell("true", cwd=str(tmp_path), topic="ops",
+                                  msg_id=42, shell_owner="owner")
+        try:
+            assert "[exit 0" in await anext(stream)
+            assert not send(42, "owner", b"late\n")
+        finally:
+            await stream.aclose()
+
+    asyncio.run(run())
+
+
+def test_shell_timeout_after_output_closed_keeps_exit_summary(tmp_path):
+    async def run():
+        with patch("agent.runners.NATIVE_SHELL_MAX_RUNTIME_S", 0.3):
+            return "".join([part async for part in run_native_shell(
+                "exec sleep 5 >/dev/null 2>&1", cwd=str(tmp_path), topic="ops")])
+
+    output = asyncio.run(run())
+    assert "command stopped after" in output
+    assert "[exit " in output and f"cwd: {tmp_path}]" in output
+    assert not _proc_registry
+
+
+@pytest.mark.parametrize("event_loop", ["asyncio", "uvloop"])
+def test_native_shell_pauses_for_prompt_then_resumes_without_output(tmp_path, event_loop):
+    from agent.shell_terminal import send
+
+    async def run():
+        async def collect():
+            chunks = []
+            async for part in run_native_shell(
+                "printf 'Enter your six-digit authentication code: '; read -r answer; sleep 5",
+                cwd=str(tmp_path), topic="ops", msg_id=42, shell_owner="owner",
+            ):
+                chunks.append(part)
+                if "authentication code:" in part:
+                    prompted.set()
+            return "".join(chunks)
+
+        prompted = asyncio.Event()
+        with patch("agent.runners.NATIVE_SHELL_MAX_RUNTIME_S", 0.5):
+            task = asyncio.create_task(collect())
+            await asyncio.wait_for(prompted.wait(), 2)
+            await asyncio.sleep(0.7)
+            assert send(42, "owner", b"sample\n")
+            output = await asyncio.wait_for(task, 2)
+            assert "command stopped after" in output
+
+    loop = pytest.importorskip(event_loop).new_event_loop()
+    try:
+        loop.run_until_complete(run())
+    finally:
+        loop.close()
+
+
+def test_native_shell_prompt_wait_is_bounded(tmp_path):
+    async def run():
+        with patch("agent.runners.NATIVE_SHELL_MAX_RUNTIME_S", 0.4), \
+             patch("agent.shell_terminal.MAX_INPUT_WAIT", 0.2):
+            return "".join([chunk async for chunk in run_native_shell(
+                "printf 'Password: '; read -r answer", cwd=str(tmp_path), topic="ops",
+                msg_id=42, shell_owner="owner")])
+
+    assert "command stopped after" in asyncio.run(asyncio.wait_for(run(), 3))
+
+
+@pytest.mark.parametrize("event_loop", ["asyncio", "uvloop"])
+def test_private_topic_exports(tmp_path, monkeypatch, event_loop, caplog):
+    import secrets
+    from agent.shell_terminal import send
+    from agent import topic_env
+    store = topic_env.Store()
+    monkeypatch.setattr(topic_env, "store", store)
+
+    monkeypatch.setenv("SHELL", "/bin/bash")
+    token = secrets.token_hex(20)
+    key = (token[:6], "ops")
+    (tmp_path / "expected").write_text(token)
+    script = tmp_path / "setup"
+    script.write_text('#!/bin/bash\nset -euo pipefail\nexport APP_TEST="$(cat expected)"\n')
+    script.chmod(0o700)
+
+    async def run():
+        async def shell(command, owner=key[0]):
+            output = "".join([chunk async for chunk in run_native_shell(
+                command, cwd=str(tmp_path), topic="ops", env_owner=owner)])
+            assert token not in output
+            return output
+
+        await shell("./setup")
+        assert not store.snapshot(key)[1]
+        assert "not saved" not in await shell("--no-input source ./setup")
+        await shell('test "$APP_TEST" = "$(cat expected)"')
+        await shell('test -z "${APP_TEST-}"', "other")
+        with pytest.raises(CLIError, match="status 7"):
+            await shell("export APP_TEST=wrong; (exit 7)")
+        assert "not saved" in await shell("export APP_TEST=wrong; exit 0")
+        assert "not saved" in await shell("export APP_TEST=wrong; exec true")
+        assert store.snapshot(key)[1] == {"APP_TEST": token}
+        stream = run_native_shell('--interactive printf "Prompt>"; read -r APP_REPLY; export APP_REPLY',
+                                  cwd=str(tmp_path), topic="ops", msg_id=42,
+                                  shell_owner=key[0], env_owner=key[0])
+        assert await anext(stream) == "Prompt>"
+        assert token not in repr(list_active_procs())
+        assert send(42, key[0], token.encode() + b"\n")
+        assert token not in "".join([chunk async for chunk in stream])
+        assert store.snapshot(key)[1]["APP_REPLY"] == token
+        await shell("unset APP_REPLY")
+        assert store.snapshot(key)[1] == {"APP_TEST": token}
+        stream = run_native_shell('export APP_TEST=wrong; printf started; sleep 10',
+                                  cwd=str(tmp_path), topic="ops", env_owner=key[0])
+        assert await anext(stream) == "started"
+        await stream.aclose()
+        with patch("agent.runners.NATIVE_SHELL_MAX_RUNTIME_S", .2):
+            assert "command stopped" in await shell("export APP_TEST=wrong; sleep 5")
+        assert store.snapshot(key)[1] == {"APP_TEST": token}
+        await shell("env-reset")
+        assert not store.snapshot(key)[1]
+        with pytest.raises(CLIError):
+            await shell("env-reset", None)
+        assert token not in caplog.text
+
+    loop = pytest.importorskip(event_loop).new_event_loop()
+    try:
+        loop.run_until_complete(asyncio.wait_for(run(), 10))
+    finally:
+        store.reset(key)
+        store.reset(("other", "ops"))
+        loop.close()
+
+
+@pytest.mark.parametrize("runner,path", [(run_codex, "CODEX_PATH"), (run_claude, "CLAUDE_PATH")])
+def test_topic_exports_reach_tool_child(tmp_path, monkeypatch, runner, path):
+    from agent import topic_env
+    store = topic_env.Store()
+    monkeypatch.setattr(topic_env, "store", store)
+    key = ("browser", "ops")
+    gen, _ = store.snapshot(key)
+    store.commit(key, gen, {}, {"APP_REGION": "west", "APP_DROP": "yes"})
+    fake = tmp_path / "provider"
+    fake.write_text("""#!/bin/sh
+set -e
+/bin/sh -c 'test "$APP_REGION" = west && test -z "${APP_DROP+x}"'
+export APP_REGION=east
+touch verified
+""")
+    fake.chmod(0o700)
+    monkeypatch.setattr("agent.runners." + path, str(fake))
+
+    async def run():
+        async for _ in runner("check", cwd=str(tmp_path), topic="ops", env_owner=key[0],
+                              backend_env={"APP_DROP": None}):
+            pass
+
+    try:
+        asyncio.run(run())
+        assert (tmp_path / "verified").exists()
+        assert store.snapshot(key)[1]["APP_REGION"] == "west"
+    finally:
+        store.reset(key)
+
+
+def test_large_shell_capture_excludes_profile_noise_and_spool(tmp_path, monkeypatch):
+    from agent import topic_env
+    store = topic_env.Store()
+    monkeypatch.setattr(topic_env, "store", store)
+    import secrets
+
+    key = ("large", "ops")
+    token = secrets.token_hex(18)
+    (tmp_path / "value").write_text(token)
+    shell = tmp_path / "bash"
+    shell.write_text('#!/bin/sh\nexport PROFILE_NOISE=login\nexec /bin/bash "$@"\n')
+    shell.chmod(0o700)
+    monkeypatch.setenv("SHELL", str(shell))
+    monkeypatch.setenv("BIG_BASE", "a" * 100000)
+    monkeypatch.setattr("agent.runners.NATIVE_SHELL_MAX_OUTPUT_LINES", 1)
+    monkeypatch.setattr("agent.runners.NATIVE_SHELL_SPOOL_DIR", str(tmp_path / "spool"))
+
+    async def run():
+        command = 'export APP_TEST="$(cat value)"\nprintf "one\\ntwo\\n"'
+        return "".join([chunk async for chunk in run_native_shell(
+            command, cwd=str(tmp_path), topic=key[1], env_owner=key[0])])
+
+    try:
+        assert token not in asyncio.run(run())
+        assert store.snapshot(key)[1] == {"APP_TEST": token}
+        assert next((tmp_path / "spool").glob("*.log")).read_text() == "one\ntwo\n"
+    finally:
+        store.reset(key)
+
+
+@pytest.mark.parametrize("shell", [False, True])
+def test_reset_during_launch_setup_discards_exports(tmp_path, monkeypatch, shell):
+    from agent import topic_env
+
+    store = topic_env.Store()
+    monkeypatch.setattr(topic_env, "store", store)
+    monkeypatch.setenv("SHELL", "/bin/bash")
+    monkeypatch.delenv("APP_LATE_RESET", raising=False)
+    key = ("user", "ops")
+    store.commit(key, store.generation(key), {}, {"APP_LATE_RESET": "old"})
+
+    async def run():
+        loop = asyncio.get_running_loop()
+
+        def configure(env, topic):
+            loop.call_soon_threadsafe(store.reset, key)
+
+        monkeypatch.setattr("agent.runners.github_auth.configure", configure)
+        command = 'test -z "${APP_LATE_RESET+x}" && echo cleared'
+        kwargs = dict(topic="ops", env_owner="user", cwd=str(tmp_path))
+        if shell:
+            stream = run_native_shell(command, **kwargs)
+        else:
+            stream = _stream_lines(["/bin/sh", "-c", command], backend="codex", **kwargs)
+        return "".join([chunk async for chunk in stream])
+
+    assert "cleared" in asyncio.run(run())
+
+
+def test_private_capture_handles_long_tmpdir_and_xtrace(tmp_path, monkeypatch):
+    import tempfile
+    from agent import topic_env
+
+    long_dir = tmp_path / ("long" * 30)
+    long_dir.mkdir()
+    monkeypatch.setattr(tempfile, "tempdir", str(long_dir))
+    monkeypatch.setenv("SHELL", "/bin/bash")
+    store = topic_env.Store()
+    monkeypatch.setattr(topic_env, "store", store)
+
+    async def run():
+        return "".join([chunk async for chunk in run_native_shell(
+            "set -x; export APP_TRACE=ok", cwd=str(tmp_path), topic="ops", env_owner="user")])
+
+    output = asyncio.run(run())
+    assert "socket.socket" not in output and "/env " not in output
+    assert store.snapshot(("user", "ops"))[1]["APP_TRACE"] == "ok"
+    assert not list(long_dir.iterdir())
+
+
+def test_shell_text_handles_split_ansi_and_utf8():
+    from agent.shell_terminal import ShellText
+
+    raw = ("\x1b[1;39m{\x1b[0m\n\t\x1b[1;34m色\x1b[0m: "
+           "\x1b]8;;https://example.org\x1b\\link\x1b]8;;\x07\n}"
+           "\x1b[?25h\x1b[31").encode()
+    display = ShellText()
+    text = "".join(display.feed(bytes([byte])) for byte in raw)
+    assert text + display.feed(final=True) == "{\n\t色: link\n}"
+
+
+def test_colored_shell_prompt_and_raw_spool(tmp_path, monkeypatch):
+    from agent.shell_terminal import send
+    from contextlib import aclosing
+
+    monkeypatch.setattr("agent.runners.NATIVE_SHELL_SPOOL_DIR", str(tmp_path))
+    monkeypatch.setattr("agent.runners.NATIVE_SHELL_MAX_OUTPUT_LINES", 1)
+
+    async def run():
+        command = r"""printf '\033[1;34mPrompt:\033[0m'; read -r answer
+test "$answer" = yes && printf '\033[32mok\033[0m\nsecond\n'"""
+        async with aclosing(run_native_shell(command, cwd=str(tmp_path), topic="ops",
+                                            msg_id=42, shell_owner="browser")) as stream:
+            assert await anext(stream) == "Prompt:"
+            assert send(42, "browser", b"yes\n")
+            output = "".join([chunk async for chunk in stream])
+            assert output.startswith("ok\n") and "\x1b" not in output
+            assert "[exit 0" in output
+
+    asyncio.run(asyncio.wait_for(run(), 5))
+    raw = next(tmp_path.glob("squid-shell-*.log")).read_bytes()
+    assert b"\x1b[1;34mPrompt:" in raw and b"\x1b[32mok" in raw
+
+
+def test_terminal_waits_for_browser_prompt_forms():
+    from agent.shell_terminal import MAX_INPUT_WAIT, Terminal
+
+    async def check():
+        for prompt in ('Press Enter to continue...', 'Continue [yes/no]', 'Select (1–3)', 'Enter PIN (1-4)'):
+            terminal = Terminal(1, 'owner')
+            terminal.observe(prompt.encode())
+            assert terminal.allowance() == MAX_INPUT_WAIT
+            terminal.resume()
+            terminal.observe(b'\rfinished')
+            assert terminal.allowance() < MAX_INPUT_WAIT
+
+    asyncio.run(check())

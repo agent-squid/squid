@@ -161,6 +161,72 @@ git config --local user.email "you@example.com"
 Git authentication remains separate. Use your SSH keys or credential helper
 for pushes. Switching topics leaves the active GitHub CLI account unchanged.
 
+### Interactive shell commands
+
+Start a local shell command with `!` in chat. If it asks a question, reply below its output.
+
+```sh
+! printf 'Continue? [y/N] '; read -r answer; echo 'Reply received'
+```
+
+Reply controls appear when Squid detects a prompt. For a silent or unrecognized
+prompt, tap **⌨** in the command header. Type in **Reply to command** and press
+Enter or Send. The controls collapse after a successful reply. Start with
+`! --interactive` to keep them visible throughout the command.
+Squid highlights likely prompts and offers buttons for common yes/no questions,
+short numbered ranges and requests to press Enter. Check the prompt before
+tapping a button. Each tap sends a line immediately. You can always type a
+reply if Squid doesn’t recognize the prompt. Quick replies disappear while
+you type. Clear the reply field to bring them back.
+
+**Waiting for input** is a hint based on the last line of output. For a password
+prompt, use the masked reply field below the command. Never enter a password
+in the main chat composer.
+
+Ctrl+C interrupts and Ctrl+D signals end of input in standard terminal mode.
+You can reconnect in the same browser session while the command runs.
+Squid pauses the shell timer for recognized prompts, such as a password or
+verification code prompt ending in a colon. A reply or new output resumes the
+clock. Each command gets up to 10 minutes of extra waiting time in total.
+Silent reads and unrecognized prompts still count toward the runtime limit.
+
+Use **Show** or **Hide** to check your reply before sending it directly to the terminal.
+Each new reply starts masked. **Command output is saved**,
+including anything a program prints about your reply. Use trusted commands only.
+This is a line input interface, not a full terminal emulator. Each command starts a
+fresh shell. Use `! --no-input` for commands that need closed stdin to finish.
+**Successful shell exports are shared automatically** with subsequent commands
+and direct Codex and Claude turns in the same local topic and signed-in browser
+session. Agents and their tools can read, print or transmit these values. Chat
+saves command text and output. Masking hides typing only. Use trusted scripts
+and avoid typing secrets into commands or printing the environment.
+
+Try `! export DEMO_REGION=west`, then `! test "$DEMO_REGION" = west && echo inherited`.
+For a simple command like `! ./setup.sh` or `! cd ~/work/project && ./setup.sh`,
+tap **Source** to insert the dot into the draft, then review and send it.
+The button appears for simple `.sh` paths. For quoted paths, arguments or
+more complex commands, insert the dot yourself.
+Use `! . ./setup.sh` to source a trusted, shell-compatible script. The first dot
+is a command, so keep the space after it. If setup requires the project root,
+use `! cd ~/work/project && . ./scripts/setup.sh`. Running `! ./setup.sh`
+starts a child process whose exports disappear when it exits.
+
+Use `! unset DEMO_REGION` to remove an override or `! env-reset` to clear all saved overrides for this session and topic.
+Clearing agent context with `/clear` or starting a new agent session keeps these
+exports available in the same topic and browser session. Use `! env-reset` before
+starting a session that should have no saved overrides. Reset cannot revoke
+credentials, change running processes or erase chat history.
+
+Exports survive inactivity and Squid restarts. Squid encrypts them in the local
+instance credentials database using a key derived from your browser session
+cookie. Keep that cookie private. The same browser session can restore exports
+until it expires (30 days from pairing) or is revoked. Deleting the topic also
+clears them. External credentials can expire sooner and may require a new login.
+Shell state such as cwd, aliases, PATH and provider settings stays separate.
+Automations, shared conversations and remote turns do not inherit the values.
+Login profiles and provider tool policies can override or filter them.
+Commands that replace or exit the shell before capture cannot save changes.
+
 ### GitHub accounts
 
 On the local Squid host, install GitHub CLI with multi-account support

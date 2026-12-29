@@ -5081,7 +5081,17 @@ function showCmdFeedback(text) {
   return el;
 }
 
+document.getElementById('shell-source')?.addEventListener('click', () => {
+  const draft = sourceShellDraft(input.value);
+  if (!draft) return;
+  input.value = draft;
+  input.dispatchEvent(new Event('input', { bubbles: true }));
+  input.focus();
+});
+
 function resizeComposer() {
+  const shellTools = document.getElementById('shell-tools');
+  if (shellTools) shellTools.hidden = !sourceShellDraft(input.value);
   if (promptSwipeHistory && input.value !== promptSwipeHistory.prompts[promptSwipeHistory.index]) {
     endPromptSwipeHistory();
   }
@@ -5396,7 +5406,12 @@ function setShellResultMetadata(spanEl, content) {
 }
 
 function shellResultOutput(content) {
-  return String(content || '').replace(/(?:\n)?\[exit -?\d+ · [\d.]+s · cwd: [^\n\]]+\]\s*$/, '');
+  // Older history and streams from older servers can contain terminal controls.
+  return String(content || '')
+    .replace(/(?:\x1b\[|\x9b)[0-?]*[ -/]*(?:[@-~]|$)/g, '')
+    .replace(/(?:\x1b[\]PX^_]|[\x90\x98\x9d-\x9f])[^\x07\x1b\x9c\r\n]*(?:\x07|\x1b\\|\x9c|$)?/g, '')
+    .replace(/\x1b[ -/]*[0-~]?|[\x07\x9c]/g, '')
+    .replace(/(?:\n)?\[exit -?\d+ · [\d.]+s · cwd: [^\n\]]+\]\s*$/, '');
 }
 
 function addShellFooter(afterEl, timestamp, metadataEl) {
@@ -6233,12 +6248,36 @@ async function githubAccount(topic, account, repo, data) {
     choices.replaceChildren();
     const active = data.accounts.find(row => row.active);
     const current = active ? '@' + active.login : 'No active account';
-    const heading = selected ? repo : repos.length
-      ? `Choose a repository${account === undefined ? '' : ' for ' + (account ?? 'CLI default')} · CLI default: ${current}`
-      : 'Add a Git repository to this topic to assign an account.';
-    document.getElementById('github-scope').textContent = [heading, data.error,
-      data.legacy && 'Legacy gh_account detected. Pin accounts here, then remove gh_account from topic memory to enable CLI defaults.'
-    ].filter(Boolean).join(' · ');
+    const scope = document.getElementById('github-scope');
+    scope.replaceChildren();
+    const line = (parent, tag, text) => {
+      const el = document.createElement(tag);
+      el.textContent = text;
+      parent.append(el);
+    };
+    const describeRepo = (parent, item) => {
+      line(parent, 'strong', item.repo.split('/').pop());
+      line(parent, 'small', item.repo);
+      const known = data.accounts.some(row => row.login === item.account);
+      const pinned = item.account === null ? null : item.account ? '@' + item.account : 'Invalid account';
+      const status = pinned
+        ? pinned + ' · Pinned' + (known ? '' : ' (unavailable)')
+        : data.legacy ? 'CLI default blocked by gh_account' : current + ' · CLI default';
+      line(parent, 'span', 'Current account · ' + status);
+    };
+    line(scope, 'div', 'Topic · #' + topic);
+    if (repos.length) {
+      line(scope, 'p', 'You set the account for a repository. All topics that use it share this setting.');
+      line(scope, 'div', selected ? 'Repository for this topic' : 'Repositories for this topic');
+      if (selected) describeRepo(scope, selected);
+      else if (account !== undefined) {
+        line(scope, 'strong', account === null ? 'Choose where to use the CLI default' : 'Choose where to pin @' + account);
+      }
+    } else {
+      line(scope, 'p', 'Add a Git repository to this topic to assign an account.');
+    }
+    if (data.error) line(scope, 'p', data.error);
+    if (data.legacy) line(scope, 'p', 'Pin accounts here, then remove gh_account from topic memory to enable CLI defaults.');
     document.getElementById('github-close').onclick = () => dialog.close();
     document.getElementById('github-add').hidden = false;
     document.getElementById('github-add').onclick = () => {
@@ -6252,9 +6291,7 @@ async function githubAccount(topic, account, repo, data) {
         const button = document.createElement('button');
         button.type = 'button';
         button.dataset.btn = 'neutral';
-        const known = data.accounts.some(row => row.login === item.account);
-        const label = item.account === null ? 'CLI default' : known ? '@' + item.account : (item.account || 'Invalid') + ' (unavailable)';
-        button.textContent = `${item.repo} · ${label} ›`;
+        describeRepo(button, item);
         button.onclick = () => githubAccount(topic, account, item.repo, data);
         choices.append(button);
       }
@@ -7303,6 +7340,7 @@ async function sendMessage(text, opts = {}) {
   thinkingBubble.appendChild(thinkingPromptFullDiv);
   const thinkingContent = document.createElement('div');
   thinkingContent.className = 'thinking-live';
+  if (nativeShell) thinkingContent.dataset.shell = 'true';
   thinkingBubble.appendChild(thinkingContent);
   messages.appendChild(thinkingBubble);
   if (!liveHiddenByScope) refreshDateDividers();
@@ -7407,12 +7445,15 @@ async function sendMessage(text, opts = {}) {
         return;
       }
       const elapsed = Math.max(0, Math.floor((Date.now() - shellRunningStartedAt) / 1000));
-      const remaining = Math.max(0, shellTimeoutSeconds - elapsed);
+      const interactive = !/^!\s*--no-input(?:\s|$)/.test(message.trimStart());
+      const remaining = interactive ? shellTimeoutSeconds : Math.max(0, shellTimeoutSeconds - elapsed);
       const remainingText = `${Math.floor(remaining / 60)}:${String(remaining % 60).padStart(2, '0')}`;
       const outputState = raw.includes('[display stopped:')
         ? 'output capped'
         : raw ? 'streaming output' : 'no output';
-      shellRunningText.textContent = `Running · timeout in ${remainingText} · ${outputState}`;
+      shellRunningText.textContent = interactive
+        ? `Running · ${remainingText} runtime limit · up to 10 min extra for prompts`
+        : `Running · timeout in ${remainingText} · ${outputState}`;
     };
     shellRunningStatus._update = updateShellRunningStatus;
     updateShellRunningStatus();
@@ -7449,8 +7490,10 @@ async function sendMessage(text, opts = {}) {
     const wasAtBottom = isAtBottom();
     if (thinkingLoader.parentNode) thinkingLoader.remove();
     const text = orderedPreview(statusBuf, raw);
+    thinkingBubble._shellPrompt?.(raw);
+    const follow = shouldFollowPreview(thinkingContent);
     thinkingContent.textContent = text.trim();
-    thinkingContent.scrollTop = thinkingContent.scrollHeight;
+    if (follow) thinkingContent.scrollTop = thinkingContent.scrollHeight;
     updateThinkingHeightButton(thinkingBubble);
     thinkingBubble.style.display = '';
     if (wasAtBottom) scrollToBottom(true);
@@ -7718,6 +7761,7 @@ async function sendMessage(text, opts = {}) {
     bubble.dataset.msgId = String(msgId);
     liveCtxSpan.dataset.msgId = String(msgId);
     thinkingBubble.dataset.msgId = String(msgId);
+    if (nativeShell) addShellInput(thinkingBubble, msgId, message);
     renderQueuePosition(thinkingBubble);
     reconcilePendingBubble(msgId, thinkingBubble);
     killBtn.hidden = false;
@@ -10754,7 +10798,188 @@ function addPromptEdit(stop, getTurn, onCancelled) {
   };
 }
 
+// Rewrite only a simple script invocation. Keep the edit visible until Send.
+function sourceShellDraft(draft) {
+  const match = draft.match(/^(\s*(?:#[^\s]+[ \t]+)?![ \t]*(?:--(?:interactive|no-input)[ \t]+)?(?:cd[ \t]+[\w~./+-]+[ \t]*&&[ \t]*)?)((?:\.\.?\/|~\/|\/)[\w./+-]+\.sh)[ \t]*$/);
+  return match ? match[1] + '. ' + match[2] : null;
+}
+
+function shellPromptHint(output) {
+  const line = output.slice(-512).split(/[\r\n]/).pop().trim();
+  if (!line) return null;
+  // Private prompts take precedence over any embedded choice or range.
+  if (/\b(password|passphrase|secret|token|pin|passcode|otp|verification code)\b/i.test(line)) {
+    return /[:?>)\]]$/.test(line) ? { label: 'Waiting for private input', private: true, replies: [] } : null;
+  }
+  const choice = line.match(/(?:\[|\()\s*(y|yes)\s*\/\s*(n|no)\s*(?:\]|\))\s*[:?]?$/i);
+  if (choice) return { label: 'Waiting for input', replies: [['Yes', choice[1].toLowerCase()], ['No', choice[2].toLowerCase()]] };
+  if (/\b(?:press|hit)\s+(?:the\s+)?[<\[]?(enter|return)[>\]]?(?: key)?(?: to continue)?[.:…]*$/i.test(line))
+    return { label: 'Waiting for input', replies: [['Continue ↵', '']] };
+  const range = line.match(/\b(?:select|choose|option|choice|enter)\b.*?\b([0-9])\s*[-–]\s*([0-9])\b[)\]]?\s*[:?>]?$/i);
+  if (range && +range[2] > +range[1] && range[2] - range[1] <= 5) {
+    const replies = [];
+    for (let i = +range[1]; i <= +range[2]; i++) replies.push([String(i), String(i)]);
+    return { label: 'Waiting for input', replies };
+  }
+  return /[:?>]$/.test(line) ? { label: 'Waiting for input', replies: [] } : null;
+}
+
+function addShellInput(bubble, id, prompt) {
+  const command = String(prompt || '').trimStart();
+  if (!command.startsWith('!') || /^!\s*--no-input(?:\s|$)/.test(command) || bubble.querySelector('.shell-input')) return;
+  const panel = document.createElement('div');
+  panel.className = 'shell-input';
+  const alwaysOpen = /^!\s*--interactive(?:\s|$)/.test(command);
+  const keyboard = document.createElement('button');
+  keyboard.type = 'button';
+  keyboard.className = 'shell-keyboard';
+  keyboard.textContent = '⌨';
+  let manual = false;
+  let revealTimer;
+  function expand(open) {
+    panel.hidden = !open && !alwaysOpen;
+    keyboard.title = panel.hidden ? 'Reply to command' : 'Hide command input';
+    keyboard.setAttribute('aria-label', keyboard.title);
+    keyboard.setAttribute('aria-expanded', String(!panel.hidden));
+  }
+  expand(alwaysOpen);
+  if (!alwaysOpen) bubble.querySelector('.response-header').append(keyboard);
+  const input = document.createElement('input');
+  input.type = 'password';
+  input.autocomplete = 'off';
+  input.placeholder = 'Reply to command';
+  input.setAttribute('aria-label', input.placeholder);
+  input.enterKeyHint = 'send';
+  input.spellcheck = false;
+  input.autocapitalize = 'off';
+  input.setAttribute('autocorrect', 'off');
+  const visibility = document.createElement('button');
+  visibility.type = 'button';
+  function showReply(visible) {
+    input.type = visible ? 'text' : 'password';
+    visibility.title = visible ? 'Hide reply' : 'Show reply';
+    visibility.setAttribute('aria-label', visibility.title);
+    visibility.innerHTML = `<svg aria-hidden="true" width="20" height="20" viewBox="0 0 24 24"
+      fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M2 12Q12 -4 22 12Q12 28 2 12Z"/><circle cx="12" cy="12" r="3"/>
+      ${visible ? '<path d="M3 3L21 21"/>' : ''}
+    </svg>`;
+  }
+  showReply(false);
+  visibility.onclick = () => {
+    showReply(input.type === 'password');
+    input.focus({ preventScroll: true });
+  };
+  const status = document.createElement('small');
+  status.setAttribute('role', 'status');
+  const hint = 'Commands can print replies into saved output.';
+  status.textContent = hint;
+  const promptBar = document.createElement('div');
+  promptBar.className = 'shell-prompt';
+  promptBar.hidden = true;
+  const label = document.createElement('strong');
+  label.setAttribute('role', 'status');
+  const replies = document.createElement('div');
+  promptBar.append(label, replies);
+  panel.append(promptBar, input, visibility);
+  keyboard.onclick = () => {
+    clearTimeout(revealTimer);
+    manual = panel.hidden;
+    expand(manual);
+    showReply(false);
+    if (manual) input.focus();
+  };
+  let lastOutput = '';
+  bubble._shellPrompt = output => {
+    if (output === lastOutput) return;
+    lastOutput = output;
+    clearTimeout(revealTimer);
+    const hint = shellPromptHint(output);
+    if (hint?.private) showReply(false);
+    // Wait for a quiet moment so a partial output line ending in ':' or '>'
+    // doesn't flash the controls while the rest of the line is arriving.
+    if (hint && panel.hidden) {
+      revealTimer = setTimeout(() => {
+        const follow = isAtBottom();
+        expand(true);
+        if (follow && bubble.isConnected) scrollToBottom(true);
+      }, 180);
+    } else if (!hint && !manual && !input.value && document.activeElement !== input) {
+      expand(false);
+    }
+    promptBar.hidden = !hint;
+    label.textContent = hint?.label || '';
+    replies.replaceChildren();
+    for (const [caption, value] of hint?.replies || []) {
+      const quick = document.createElement('button');
+      quick.type = 'button';
+      quick.textContent = caption;
+      quick.onclick = () => {
+        if (!input.value && !promptBar.hidden && replies.contains(quick)) return send('line', value);
+      };
+      replies.append(quick);
+    }
+  };
+  input.addEventListener('input', () => { replies.hidden = !!input.value; });
+  async function send(action, reply = input.value) {
+    if (input.disabled) return;
+    const body = action === 'line' ? reply : '';
+    if (/[\x00-\x1f\x7f]/.test(body) || new TextEncoder().encode(body).length > 1024) {
+      showReply(false);
+      status.textContent = 'Send one line up to 1,024 bytes without control characters.';
+      return;
+    }
+    clearTimeout(revealTimer);
+    manual = false;
+    const submittedAt = lastOutput;
+    // A failed request may already have reached the PTY. Retire these
+    // choices until fresh output establishes the next prompt.
+    replies.replaceChildren();
+    replies.hidden = false;
+    promptBar.hidden = true;
+    input.value = '';
+    showReply(false);
+    visibility.disabled = input.disabled = true;
+    try {
+      const response = await fetch('/chat/' + id + '/shell-input', {
+        method: 'POST', headers: { 'X-Squid-Shell-Action': action },
+        body, cache: 'no-store', redirect: 'error',
+      });
+      status.textContent = response.ok ? hint : response.status === 400
+        ? 'Send one line up to 1,024 bytes.' : 'Input unavailable. Check the command is running in this session.';
+    } catch {
+      status.textContent = 'Delivery uncertain. Check command output before retrying.';
+    } finally {
+      visibility.disabled = input.disabled = false;
+      if (status.textContent !== hint) {
+        expand(true);
+      } else if (lastOutput === submittedAt || promptBar.hidden) {
+        expand(false);
+      }
+    }
+  }
+  input.addEventListener('keydown', e => {
+    e.stopPropagation();
+    if (e.key === 'Enter' && !e.isComposing) {
+      e.preventDefault();
+      send('line');
+    }
+  });
+  const controls = document.createElement('div');
+  controls.className = 'shell-controls';
+  for (const [action, label] of [['line', 'Send'], ['interrupt', 'Interrupt · Ctrl+C'], ['eof', 'End input · Ctrl+D']]) {
+    const button = document.createElement('button');
+    button.type = 'button';
+    button.textContent = label;
+    button.onclick = () => send(action);
+    (action === 'line' ? panel : controls).append(button);
+  }
+  panel.append(controls, status);
+  bubble.append(panel);
+}
+
 function makeWipBubble(item) {
+
   const bubble = document.createElement('div');
   bubble.className = 'msg assistant msg-thinking history-item';
   bubble.dataset.msgId = String(item.id);
@@ -10787,6 +11012,7 @@ function makeWipBubble(item) {
   headerText.appendChild(promptToggle);
   header.appendChild(headerText);
   const nativeShell = item.source === 'shell' || String(item.prompt || '').trimStart().startsWith('!');
+  if (nativeShell) content.dataset.shell = 'true';
   header.appendChild(makeHistoryContextControl(item, nativeShell));
   bubble.appendChild(header);
   bubble.appendChild(promptFullDiv);
@@ -10821,6 +11047,7 @@ function makeWipBubble(item) {
   renderContinuationActions(bubble);
   hideEditDuringPromotion(bubble, item.context);
   if (item.remote_cancel) showPendingCancellation(bubble, item.id);
+  addShellInput(bubble, item.id, item.prompt);
   addThinkingHeightButton(bubble);
   return bubble;
 }
@@ -11688,6 +11915,8 @@ async function reconnectPendingItem(item, wipBubble, { forceSse = false, onStore
   const updatePreview = () => {
     if (!live) return;
     const wasAtBottom = isAtBottom();
+    const follow = shouldFollowPreview(live);
+    wipBubble._shellPrompt?.(raw);
     const text = orderedPreview(statusBuf, raw);
     if (text.trim()) {
       waitingForUpdates = false;
@@ -11701,7 +11930,7 @@ async function reconnectPendingItem(item, wipBubble, { forceSse = false, onStore
       waiting.textContent = 'Waiting for new updates…';
       live.appendChild(waiting);
     }
-    live.scrollTop = live.scrollHeight;
+    if (follow) live.scrollTop = live.scrollHeight;
     updateThinkingHeightButton(wipBubble);
     if (wasAtBottom) scrollToBottom(true);
   };
@@ -11709,7 +11938,9 @@ async function reconnectPendingItem(item, wipBubble, { forceSse = false, onStore
   if (item.content && live) {
     const wasAtBottom = isAtBottom();
     if (loader?.parentNode) loader.remove();
+    wipBubble._shellPrompt?.(item.content);
     live.textContent = item.content;
+    if (live.dataset.shell) live.scrollTop = live.scrollHeight;
     updateThinkingHeightButton(wipBubble);
     if (wasAtBottom) scrollToBottom(true);
   }
@@ -11995,8 +12226,10 @@ async function pollPendingItem(item, wipBubble, onStored = null, onSettled = nul
             stream.className = 'thinking-stream';
             live.appendChild(stream);
           }
+          const follow = shouldFollowPreview(live);
+          wipBubble._shellPrompt?.(data.content);
           stream.textContent = data.content;
-          live.scrollTop = live.scrollHeight;
+          if (follow) live.scrollTop = live.scrollHeight;
           updateThinkingHeightButton(wipBubble);
           if (wasAtBottom) scrollToBottom(true);
         }
@@ -12442,6 +12675,10 @@ function createWipPreview() {
 function isAtBottom() {
   // Allow only subpixel rounding, so scrolling up opts out of following.
   return messages.scrollHeight - messages.scrollTop - messages.clientHeight <= 1;
+}
+
+function shouldFollowPreview(element) {
+  return !element.dataset?.shell || element.scrollHeight - element.scrollTop - element.clientHeight <= 2;
 }
 
 function scrollToBottom(force = false) {

@@ -3775,3 +3775,35 @@ def test_git_identity_ignores_inherited_checkout(tmp_path, monkeypatch):
     assert client.put(url, json=data).json() == {"pending": []}
     assert data["email"] in (selected / ".git/config").read_text()
     assert (other / ".git/config").read_bytes() == before
+
+
+def test_shell_input_forwards_only_one_line_and_never_returns_it():
+    request = SimpleNamespace(headers={"x-squid-shell-action": "line"},
+                              state=SimpleNamespace(browser_session_id="browser"),
+                              body=AsyncMock(return_value=b"example"))
+    with patch("agent.shell_terminal.send", return_value=True) as send:
+        assert asyncio.run(server.shell_input(42, request)) == {"ok": True}
+        send.assert_called_once_with(42, "browser", b"example\n")
+        for invalid in (b"line\nmore", b"\x03", b"x" * 1025):
+            request.body.return_value = invalid
+            assert asyncio.run(server.shell_input(42, request)).status_code == 400
+        assert send.call_count == 1
+        send.return_value = False
+        request.headers["x-squid-shell-action"] = "interrupt"
+        assert asyncio.run(server.shell_input(42, request)).status_code == 409
+        send.assert_called_with(42, "browser", b"\x03")
+
+
+@pytest.mark.parametrize("fields", [
+    {"source": "watch"}, {"source": "continuation"}, {"source": "peer"},
+    {"flow_run_id": "id"}, {"flow_route": "route"}, {"loop_passes": 1},
+    {"publication": {}}, {"route": "chain"},
+])
+def test_topic_env_requires_direct_browser_turn(fields):
+    req = server.ChatRequest(message="hello", **fields)
+    assert server._environment_owner(req, {}, "browser") is None
+    direct = server.ChatRequest(message="hello", adhoc=True)
+    assert server._environment_owner(direct, {}, None) is None
+    assert server._environment_owner(direct, {"shared_topic": True}, "browser") is None
+    assert server._environment_owner(direct, {"harness": "squid"}, "browser") is None
+    assert server._environment_owner(direct, {}, "browser") == "browser"

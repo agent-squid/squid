@@ -84,3 +84,14 @@ test('WIP status replacement preserves response position and subsequent arrival 
   assert.equal(preview('', 'Opening.Answer'), 'Opening.Answer');
   assert.equal(preview('', 'Recovered answer'), 'Recovered answer');
 });
+
+test('shell preview scrollback is independent of reply controls', () => {
+  const { context } = setup(0);
+  const preview = { dataset: { shell: 'true' }, scrollHeight: 500, clientHeight: 200, scrollTop: 120 };
+  assert.equal(context.shouldFollowPreview(preview), false);
+  preview.scrollTop = 300;
+  assert.equal(context.shouldFollowPreview(preview), true);
+  preview.scrollTop = 120;
+  delete preview.dataset.shell;
+  assert.equal(context.shouldFollowPreview(preview), true);
+});

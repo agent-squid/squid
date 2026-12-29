@@ -559,11 +559,30 @@ test('websocket processing event starts the native shell timeout clock', async (
   await page.route('**/config/realtime', route => route.fulfill({ json: { transport: 'websocket' } }));
 
   await page.goto('/');
-  await sendMsg(page, '! top');
+  const replies = [];
+  await page.route('**/chat/84/shell-input', route => {
+    replies.push([route.request().headers()['x-squid-shell-action'], route.request().postData()]);
+    return route.fulfill({ json: { ok: true } });
+  });
+  await sendMsg(page, '! read answer');
 
   const status = page.locator('.shell-running-status');
-  await expect(status).toContainText('Running · timeout in 2:00');
-  await expect(status).toContainText('Running · timeout in 1:59', { timeout: 2500 });
+  await expect(status).toContainText('Running · 2:00 runtime limit · up to 10 min extra for prompts');
+  const reply = page.getByPlaceholder('Reply to command');
+  await expect(reply).toHaveAttribute('type', 'password');
+  await reply.fill('sample-answer');
+  const show = page.getByRole('button', { name: 'Show reply', exact: true });
+  await show.click();
+  await expect(reply).toHaveAttribute('type', 'text');
+  await expect(reply).toHaveValue('sample-answer');
+  await page.getByRole('button', { name: 'Hide reply', exact: true }).click();
+  await expect(reply).toHaveAttribute('type', 'password');
+  await show.click();
+  await reply.press('Enter');
+  await expect.poll(() => replies).toEqual([['line', 'sample-answer']]);
+  await expect(reply).toHaveValue('');
+  await expect(reply).toHaveAttribute('type', 'password');
+  await expect(page.locator('body')).not.toContainText('sample-answer');
 });
 
 test('websocket transport cancels a running chat without POST /cmd', async ({ page }) => {
@@ -5861,6 +5880,13 @@ for (const theme of ['light', 'dark']) {
     await expect(dialog).toBeHidden();
     repositories.push({ repo: '/src/project', account: 'expired' });
     await open();
+    const scope = dialog.locator('#github-scope');
+    await expect(scope).toContainText('Topic · #example');
+    await expect(scope).toContainText('Repository for this topic');
+    await expect(scope.locator('strong')).toHaveText('project');
+    await expect(scope).toContainText('/src/project');
+    await expect(scope).toContainText('All topics that use it share this setting');
+    await expect(scope).toContainText('@expired · Pinned (unavailable)');
     await expect(dialog.getByRole('radio', { name: /expired/ })).toBeDisabled();
     await expect(dialog.getByRole('radio', { name: /CLI default/ })).toBeVisible();
     expect(await dialog.evaluate(el => el.scrollWidth <= el.clientWidth)).toBe(true);
@@ -5874,6 +5900,8 @@ for (const theme of ['light', 'dark']) {
     repositories.push({ repo: '/src/other', account: null });
     await page.evaluate(() => githubAccount('example', 'alice'));
     expect(writes).toEqual([]);
+    await expect(scope).toContainText('Repositories for this topic');
+    await expect(dialog.getByRole('button', { name: /other/ })).toContainText('@alice · CLI default');
     await dialog.getByRole('button', { name: /other/ }).click();
     await expect.poll(() => writes).toEqual([{ repo: '/src/other', account: 'alice' }]);
   });

@@ -52,7 +52,7 @@
   <link rel="stylesheet" href="/vendor/atom-one-dark.min.css" />
   <link rel="stylesheet" href="/vendor/xterm.css" />
   <link rel="stylesheet" href="/vendor/katex.min.css" />
-  <link rel="stylesheet" href="style.css?v=20261228-642" />
+  <link rel="stylesheet" href="style.css?v=20261229-654" />
   <script src="/vendor/highlight.min.js"></script>
   <script src="/vendor/katex.min.js"></script>
   <script src="/vendor/marked.min.js"></script>
@@ -357,7 +357,9 @@
           <div class="help-row"><code>#topic@agent message</code><span>session — FIFO queued per agent</span></div>
           <div class="help-row"><code>#topic@agent!N message</code><span>adhoc — parallel, last N selected as context</span></div>
           <div class="help-row"><code>#topic@agent! message</code><span>adhoc — parallel, no context</span></div>
-          <div class="help-row"><code>#topic@agent ! command</code><span>queued native shell — exact output, no LLM; arbitrary local code</span></div>
+          <div class="help-row"><code>#topic@agent ! command</code><span>run local code without an LLM. Use ⌨ for silent prompts. Quick replies send immediately</span></div>
+          <div class="help-row"><code>! . ./setup.sh</code><span>tap Source on a simple .sh command to insert the dot before sending. Trusted scripts can share exports with later commands and agents</span></div>
+          <div class="help-row"><code>! env-reset</code><span>clear this topic’s saved exports for this browser session</span></div>
           <div class="help-row"><code>#topic</code><span>type <kbd>#</kbd> to browse &amp; search topics</span></div>
           <div class="help-row"><code>#topic@</code><span>type <kbd>@</kbd> to browse agents, <kbd>tab</kbd> to last used</span></div>
         </div>
@@ -452,11 +454,13 @@
     <dialog id="github-picker" aria-labelledby="github-picker-title" aria-describedby="github-scope">
       <div class="github-card">
         <div class="github-header">
-          <strong id="github-picker-title">GitHub</strong>
+          <strong id="github-picker-title">GitHub account</strong>
           <button type="button" data-btn="neutral" aria-label="Close" id="github-close">✕</button>
         </div>
-        <div id="github-scope"></div>
-        <div id="github-choices" role="radiogroup" aria-labelledby="github-scope"></div>
+        <div class="github-content">
+          <div id="github-scope"></div>
+          <div id="github-choices" role="radiogroup" aria-labelledby="github-scope"></div>
+        </div>
         <div class="github-footer">
           <button type="button" data-btn="neutral" id="github-add">＋ Add account</button>
         </div>
@@ -626,6 +630,10 @@
             </div>
           </div>
           <textarea id="input" enterkeyhint="enter" placeholder="#topic or #topic@agent message…" rows="1"></textarea>
+          <div id="shell-tools" hidden>
+            <button type="button" id="shell-source">Source</button>
+            <span>Keep exports from this trusted script for commands and agents. Review before sending.</span>
+          </div>
           <div id="composer-images" hidden></div>
           <div id="composer-error" class="code-roots-error" role="alert" hidden></div>
         </div>
@@ -1124,6 +1132,6 @@
   <div id="app-tooltip"></div>
   <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.4/dist/chart.umd.min.js"></script>
   <script src="flow-lang.js?v=20261212-387"></script>
-  <script src="app.js?v=20261228-642"></script>
+  <script src="app.js?v=20261229-654"></script>
 </body>
 </html>

@@ -634,6 +634,7 @@ def test_auth_start_streams_live_output_and_done(tmp_path, monkeypatch):
     # Real create_session with a pipe standing in for the PTY master fd, so the
     # reader/broadcast/pump path is exercised without forking a login CLI.
     read_fd, write_fd = os.pipe()
+    monkeypatch.setattr(auth_sessions, "CLAUDE_PATH", "/test/claude")
     monkeypatch.setattr(auth_sessions, "_spawn_pty", lambda argv, env, cols, rows: (99999, read_fd))
     monkeypatch.setattr(auth_sessions, "_register_proc", lambda *a, **k: None)
     monkeypatch.setattr(auth_sessions, "_deregister_proc", lambda *a, **k: None)
@@ -669,6 +670,7 @@ def test_auth_start_streams_live_output_and_done(tmp_path, monkeypatch):
 def test_auth_done_reports_failure_when_session_already_reaped(tmp_path, monkeypatch):
     _fresh_db(tmp_path, monkeypatch)
     read_fd, write_fd = os.pipe()
+    monkeypatch.setattr(auth_sessions, "CLAUDE_PATH", "/test/claude")
     monkeypatch.setattr(auth_sessions, "_spawn_pty", lambda argv, env, cols, rows: (99999, read_fd))
     monkeypatch.setattr(auth_sessions, "_register_proc", lambda *a, **k: None)
     monkeypatch.setattr(auth_sessions, "_deregister_proc", lambda *a, **k: None)
@@ -708,6 +710,7 @@ def test_auth_start_resend_replays_ring_without_second_session(tmp_path, monkeyp
     def counting_spawn(argv, env, cols, rows):
         spawn_calls["n"] += 1
         return (99999, read_fd)
+    monkeypatch.setattr(auth_sessions, "CLAUDE_PATH", "/test/claude")
     monkeypatch.setattr(auth_sessions, "_spawn_pty", counting_spawn)
     monkeypatch.setattr(auth_sessions, "_register_proc", lambda *a, **k: None)
     monkeypatch.setattr(auth_sessions, "_deregister_proc", lambda *a, **k: None)
@@ -1759,3 +1762,116 @@ def test_query_completion_keeps_inflight_auth_output(tmp_path, monkeypatch):
         assert frame['type'] == 'auth.output'
         assert base64.b64decode(frame['payload']['data']) == b'boundary-output'
         assert ws.receive_json()['type'] == 'pong'
+
+
+def test_topic_env_browser_transports(tmp_path, monkeypatch):
+    from agent import instance_auth, runners, topic_env
+
+    monkeypatch.setenv("SHELL", "/bin/bash")
+    monkeypatch.setattr(topic_env, "store", topic_env.Store(require_binding=True))
+    credentials = instance_auth.InstanceCredentials(tmp_path / "auth.sqlite3")
+    monkeypatch.setattr(instance_auth, "instance_credentials", lambda: credentials)
+    first, second = PairedBrowserClient(server.app), PairedBrowserClient(server.app)
+    owner = credentials.session_id(first.cookies[instance_auth.SESSION_COOKIE])
+    received = []
+
+    async def prepare(message, topic, **kwargs):
+        return dict(effective_message=message.removeprefix("! "), topic=topic, agent="demo",
+                    harness="codex", backend="codex", provider=None, model=None,
+                    cwd=str(tmp_path), context_history=[], asst_msg_id=101,
+                    response_timeout=None, resume_session_id=None, adhoc=True, lookback=0,
+                    code_roots=[], display_prompt=message, source_cwd=None, configured_cwd=None,
+                    worktree_setup_elapsed_ms=None, worktree_isolated=False,
+                    native_shell=message.startswith("! "), shell_pinned_contents=[],
+                    shell_attached_paths=[], shell_topic_memory=None)
+
+    async def stream(message, topic, *args, env_owner, native_shell, **kwargs):
+        if native_shell:
+            async for chunk in runners.run_native_shell(message, topic=topic, cwd=str(tmp_path),
+                                                        env_owner=env_owner):
+                yield chunk
+        else:
+            received.append(topic_env.store.snapshot((env_owner, topic))[1])
+            yield "checked"
+
+    monkeypatch.setattr(server, "_prepare_chat_turn", prepare)
+    monkeypatch.setattr(server, "maybe_sync", AsyncMock())
+    monkeypatch.setattr(server, "stream_response", stream)
+
+    def post(client, message):
+        response = client.post("/chat", json={"message": message, "topic": "ops", "env_owner": owner})
+        assert response.status_code == 200
+        assert owner not in response.text
+
+    async def realtime():
+        result = await server._realtime_chat_start({"message": "compare", "topic": "ops"}, owner)
+        assert result["ok"] and owner not in repr(result)
+        await asyncio.sleep(0)
+
+    post(first, "! export APP_REGION=west")
+    asyncio.run(realtime())
+    post(second, "compare")
+    post(first, "! unset APP_REGION")
+    post(first, "compare")
+    post(first, "! export APP_REGION=east")
+    post(first, "! env-reset")
+    asyncio.run(realtime())
+    assert received == [{"APP_REGION": "west"}, {}, {}, {}]
+
+
+def test_browser_exports_end_to_end(tmp_path, monkeypatch):
+    from agent import runners, topic_env
+    from agent.topic_queue import TopicDispatcher
+
+    _fresh_db(tmp_path, monkeypatch)
+    monkeypatch.setattr("agent.worktree.cleanup_worktrees", AsyncMock(return_value={}))
+    stats_db.upsert_agent("demo", "codex", None, None, cwd=str(tmp_path))
+    monkeypatch.setattr(server, "dispatcher", TopicDispatcher())
+    monkeypatch.setattr(server, "maybe_sync", AsyncMock())
+    monkeypatch.setattr(topic_env, "store", topic_env.Store(require_binding=True))
+    monkeypatch.setenv("SHELL", "/bin/bash")
+    monkeypatch.delenv("APP_REGION", raising=False)
+    fake = tmp_path / "codex"
+    fake.write_text("""#!/bin/sh
+if /bin/sh -c 'test "$APP_REGION" = west'; then
+    echo inherited >> checks
+else
+    echo absent >> checks
+fi
+echo '{"type":"turn.completed","usage":{}}'
+""")
+    fake.chmod(0o700)
+    monkeypatch.setattr(runners, "CODEX_PATH", str(fake))
+
+    async def run():
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=server.app),
+                                     base_url="http://127.0.0.1",
+                                     headers={"Origin": "http://127.0.0.1"}) as client:
+            first, second = PairedBrowserClient(server.app), PairedBrowserClient(server.app)
+
+            async def post(browser, message, *, adhoc=True):
+                client.cookies = browser.cookies
+                result = await client.post("/chat", json={
+                    "message": message, "topic": "ops", "agent": "demo", "adhoc": adhoc})
+                assert result.status_code == 200 and "event: error" not in result.text, result.text
+
+            project = tmp_path / "project"
+            project.mkdir()
+            (project / "setup.sh").write_text("test -f ./setup.sh && export APP_REGION=west\n")
+            await post(first, "! cd project && . ./setup.sh")
+            topic_env.store.clear()  # Simulate a server restart before the next request.
+            stats_db.set_topic_session("ops", "demo", "old-session", str(tmp_path))
+            cleared = await client.post("/cmd", json={
+                "command": "clear", "topic": "ops", "agent": "demo"})
+            assert cleared.status_code == 200 and cleared.json()["ok"]
+            assert stats_db.get_topic_session("ops", "demo") is None
+            await post(first, "compare", adhoc=False)
+            await post(second, "compare")
+            await post(first, "! unset APP_REGION")
+            await post(first, "compare")
+            await post(first, "! export APP_REGION=west")
+            await post(first, "! env-reset")
+            await post(first, "compare")
+
+    asyncio.run(run())
+    assert (tmp_path / "checks").read_text().splitlines() == ["inherited", "absent", "absent", "absent"]

@@ -205,6 +205,10 @@ class QueueItem:
     native_shell: bool = False
     shell_pinned_contents: Optional[list[str]] = None
     shell_attached_paths: Optional[list[str]] = None
+    env_owner: Optional[str] = field(default=None, repr=False)
+    prior_shells: tuple = field(default=(), repr=False)
+    release_shell: Optional[Callable] = field(default=None, repr=False)
+    shell_owner: Optional[str] = field(default=None, repr=False)
     shell_topic_memory: Optional[str] = None
     watch_run_id: Optional[str] = None
     refresh_session_at_start: bool = False
@@ -302,6 +306,8 @@ class TopicWorker:
                 break
 
         def _cancel(item):
+            if item.release_shell:
+                item.release_shell()
             if item.msg_id:
                 mark_assistant_cancelled(item.msg_id, "Cancelled before start")
             item.out_q.put_nowait({"_error": "Cancelled"})
@@ -425,6 +431,9 @@ class TopicWorker:
                 self._on_queue_changed()
             self._processing_seq = item.seq
             try:
+                # The processing event starts the detached shell drain timeout.
+                for done in item.prior_shells:
+                    await done.wait()
                 if item.msg_id is not None:
                     from .stats_db import insert_run_event
                     insert_run_event(item.msg_id, 2, "processing", json.dumps({"topic": item.topic}))
@@ -445,6 +454,8 @@ class TopicWorker:
                 await item.out_q.put({"_error": str(exc)})
                 await item.out_q.put(None)
             finally:
+                if item.release_shell:
+                    item.release_shell()
                 self._processing_seq = None
                 if item.msg_id is not None:
                     from .routes import worker_finished
@@ -728,7 +739,18 @@ class TopicWorker:
             except Exception:
                 log.debug("worktree lookup skipped topic=%s msg_id=%s", item.topic, item.msg_id, exc_info=True)
         source_roots = [remap_worktree_paths(root, worktree_sources) for root in item.code_roots or []]
+        from .topic_env import store
+        env_owner = item.env_owner if not continuation_owner else None
+        scoped_agent = (env_owner and not item.native_shell
+                        and resolved.harness in {"codex", "claudecode"})
         protocol = effective_protocol(resolved, adhoc=item.adhoc)
+        if scoped_agent and protocol == "interactive-cli" and store.snapshot((env_owner, item.topic))[1]:
+            # Never put credentials in an interactive process or its cache key.
+            if resolved.harness == "claudecode":
+                from .runners import retire_claude_session
+                await retire_claude_session(item.topic, item.agent or "")
+            runner = runner_for_agent(resolved, adhoc=True)
+            protocol = "oneshot-cli"
         runtime_blocks = assemble_runtime(
             protocol=protocol,
             native_shell=item.native_shell,
@@ -780,9 +802,11 @@ class TopicWorker:
                 msg_id=item.msg_id,
                 pinned_contents=item.shell_pinned_contents or [],
                 attached_paths=item.shell_attached_paths or [],
-                topic_memory=item.shell_topic_memory,
+                shell_owner=item.shell_owner, topic_memory=item.shell_topic_memory,
             )
-        if resolved.protocol.startswith("interactive-") and not item.adhoc:
+        if env_owner and (item.native_shell or (scoped_agent and protocol == "oneshot-cli")):
+            kwargs["env_owner"] = env_owner
+        if protocol.startswith("interactive-") and not item.adhoc:
             kwargs["interactive_idle_timeout_s"] = resolved.interactive.idle_timeout_seconds
         if item.resume_session_id:
             kwargs["resume_session_id"] = item.resume_session_id
@@ -887,7 +911,7 @@ class TopicWorker:
             from contextlib import aclosing
             async with aclosing(run_with_watch_credentials(
                 runner, prompt,
-                persistent=not item.native_shell and effective_protocol(resolved, adhoc=item.adhoc) != "oneshot-cli",
+                persistent=not item.native_shell and protocol != "oneshot-cli",
                 shell=item.native_shell,
                 continuation_scope=execution_scope,
                 on_launch=record_launch_tools,
@@ -1202,6 +1226,7 @@ class TopicDispatcher:
         self._normal_active = {}
         self._normal_waiting = {}
         self._watch_active = set()
+        self._pending_shells = {}
 
     def busy_topics(self):
         queued = {item.topic for worker in self._workers.values() for item in worker.q._queue
@@ -1292,6 +1317,8 @@ class TopicDispatcher:
         native_shell: bool = False,
         shell_pinned_contents: Optional[list[str]] = None,
         shell_attached_paths: Optional[list[str]] = None,
+        shell_owner: Optional[str] = None,
+        env_owner: Optional[str] = None,
         shell_topic_memory: Optional[str] = None,
         watch_run_id: Optional[str] = None,
         codex_binding: Optional[Binding] = None,
@@ -1375,12 +1402,29 @@ class TopicDispatcher:
             native_shell=native_shell,
             shell_pinned_contents=shell_pinned_contents,
             shell_attached_paths=shell_attached_paths,
-            shell_topic_memory=shell_topic_memory,
+            shell_owner=shell_owner, shell_topic_memory=shell_topic_memory,
             refresh_session_at_start=True,
             codex_binding=codex_binding, approved_runtime=approved_runtime,
             peer_runtime_fingerprint=peer_runtime_fingerprint,
             watch_run_id=watch_run_id,
         )
+        # Parallel agent and adhoc lanes wait only on earlier shell writes.
+        if env_owner and not watch_run_id and peer_runtime_fingerprint is None:
+            item.env_owner = env_owner
+            key = (env_owner, topic)
+            item.prior_shells = tuple(self._pending_shells.get(key, ()))
+            if native_shell:
+                done = asyncio.Event()
+                pending = self._pending_shells.setdefault(key, set())
+                pending.add(done)
+
+                def release():
+                    pending.discard(done)
+                    if not pending:
+                        self._pending_shells.pop(key, None)
+                    done.set()
+
+                item.release_shell = release
         seq = await worker.enqueue(item)
         position = worker.position_of(seq)
         if msg_id is not None and position > 0:
