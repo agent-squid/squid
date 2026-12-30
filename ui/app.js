@@ -675,11 +675,20 @@ function populateModelPicker(pickerId, inputId, backend) {
     const hashIndex = url.indexOf('#');
     let rawPath = hashIndex < 0 ? url : url.slice(0, hashIndex);
     const fragment = hashIndex < 0 ? '' : url.slice(hashIndex);
-    if (rawPath.startsWith('file://')) rawPath = _decodeFileLink(rawPath.slice('file://'.length));
+    if (rawPath.startsWith('/localfile?')) {
+      const targets = new URLSearchParams(rawPath.slice('/localfile?'.length)).getAll('path');
+      return targets.length === 1 && targets[0] && !_isSquidWorktreePath(targets[0]) ? url : '#';
+    }
+    const sandbox = rawPath.startsWith('sandbox:/mnt/data/');
+    if (sandbox) {
+      // Strip URL options before decoding so an encoded question mark stays in the filename.
+      rawPath = _decodeFileLink(rawPath.slice('sandbox:'.length).split('?', 1)[0]);
+      if (rawPath.split('/').includes('..') || rawPath.includes('\\')) return '#';
+    } else if (rawPath.startsWith('file://')) rawPath = _decodeFileLink(rawPath.slice('file://'.length));
     const { line, endLine } = extractLine(rawPath);
     const path = stripLineSuffix(rawPath);
     if (_isSquidWorktreePath(path)) return '#';
-    if (isLocalFilePath(path)) return localFileUrl(path, line, endLine) + (line ? '' : fragment);
+    if (sandbox || isLocalFilePath(path)) return localFileUrl(path, line, endLine) + (line ? '' : fragment);
     return url;
   }
   // marked v5+ passes a token object; override href while forwarding everything else.

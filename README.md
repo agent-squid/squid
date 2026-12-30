@@ -474,6 +474,23 @@ It may be overkill if:
 - You want a hosted team chat product.
 - You want Squid to be the coding agent itself.
 
+## A local file is missing during an agent turn
+
+If a command works in your checkout but fails in chat, run `git check-ignore -v -- filename`
+in the checkout to see whether Git ignores the file. Squid links ignored files
+matching `.env`, `.env.*` and `*.env` (including `secrets.env`) into isolated turns
+by default. Edits through these links change the original immediately and bypass
+Squid’s diff and revert controls.
+
+To share another ignored file such as `.dev.vars`, update the `worktree` section
+in `~/.squid/squid.yaml` and restart Squid after active turns finish. The list
+replaces the defaults. Use `[]` to disable individual file links.
+
+```yaml
+worktree:
+  link_ignored_files: [".env", ".env.*", "*.env", ".dev.vars"]
+```
+
 ## Turn worktree storage
 
 For faster turn startup, keep both your code repositories and Squid’s temporary

@@ -36,11 +36,12 @@ worktree:
   # name (globs allowed). Each is symlinked in, so turns read your real copy
   # and their edits write through; a file a turn creates is copied back to
   # the code root at turn end. Their edits bypass GitDiff/revert. Other
-  # ignored files stay private to the code root. Defaults to .env and .env.*;
+  # ignored files stay private to the code root. Defaults to .env, .env.* and *.env;
   # set [] to share none, or list your own to replace the default.
   # link_ignored_files:
   #   - .env
   #   - .env.*
+  #   - "*.env"
   #   - .dev.vars
   # Whether a new turn should start from the source checkout's uncommitted
   # state. true snapshots dirty/untracked files into the turn seed, so files

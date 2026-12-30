@@ -285,13 +285,12 @@ def test_ensure_worktree_does_not_recurse_into_matched_dependency_dirs(tmp_path)
 # ---------------------------------------------------------------------------
 
 def test_link_ignored_files_defaults_to_env_files():
-    assert worktree_mod.config.WORKTREE_LINK_IGNORED_FILES == [".env", ".env.*"]
+    assert worktree_mod.config.WORKTREE_LINK_IGNORED_FILES == [".env", ".env.*", "*.env"]
 
 
-def test_ensure_worktree_links_opted_in_ignored_files(tmp_path, monkeypatch):
-    monkeypatch.setattr(worktree_mod.config, "WORKTREE_LINK_IGNORED_FILES", [".env", ".env.*"])
+def test_ensure_worktree_links_default_ignored_files(tmp_path):
     repo = init_repo(tmp_path / "repo")
-    (repo / ".gitignore").write_text(".env\n.env.*\nnode_modules/\n*.log\n")
+    (repo / ".gitignore").write_text(".env\n.env.*\n*.env\nnode_modules/\n*.log\n")
     (repo / "tracked.env.example").write_text("SECRET=\n")
     git(repo, "add", ".gitignore", "tracked.env.example")
     git(repo, "commit", "-m", "ignore local state")
@@ -301,8 +300,11 @@ def test_ensure_worktree_links_opted_in_ignored_files(tmp_path, monkeypatch):
     (repo / "node_modules" / "pkg").mkdir(parents=True)
     (repo / "node_modules" / "pkg" / ".env").write_text("dependency\n")
     (repo / "app.log").write_text("log\n")
+    (repo / "secrets.env").write_text("KEY=local\n")
 
     wt = ensure_worktree(repo, "t", "213")
+    assert (wt / "secrets.env").is_symlink()
+    assert (wt / "secrets.env").samefile(repo / "secrets.env")
 
     assert (wt / ".env").is_symlink()
     (wt / ".env").write_text("SECRET=edited\n")

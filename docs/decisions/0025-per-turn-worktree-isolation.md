@@ -884,7 +884,7 @@ It only ever matches directories, never individual files, so it can't touch
 gitignored *state* files (`squid.db`, `*.log`, `config/squid.yaml`) that must
 stay private to repo_root.
 
-The one exception is `worktree.link_ignored_files` (default `.env`, `.env.*`;
+The one exception is `worktree.link_ignored_files` (default `.env`, `.env.*`, `*.env`;
 `[]` disables it). Hiding `.env` from turn directories protected nothing —
 agents' process CWD is still the source repo (see above), so they could read
 it there anyway — while it broke tests and tools that load it from the turn
