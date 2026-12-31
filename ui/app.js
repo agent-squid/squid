@@ -10519,6 +10519,7 @@ function historyPromptContext(item) {
     if (Array.isArray(value)) return { ...empty, pins: value };
     if (value) return {
       pins: value.pins || [],
+      forwarded: value.forwarded,
       mem: !!value.mem,
       attachedPaths: value.attached_paths || [],
     };
@@ -10552,7 +10553,7 @@ function makeHistoryContextControl(item, nativeShell) {
     ctxSpan.textContent = 'ctx: shell';
     ctxSpan.dataset.shell = 'true';
   } else {
-    setCtxLabel(ctxSpan, !!item.adhoc, _pc.pins.length, _pc.mem, sessionTurnCount);
+    setCtxLabel(ctxSpan, !!item.adhoc, _pc.pins.length + (_pc.forwarded?.pins.length || 0), _pc.mem, sessionTurnCount);
   }
   ctxSpan.dataset.sessionId = item.session_id || '';
   ctxSpan.dataset.flowRunId = item.flow_run_id || '';
@@ -10563,6 +10564,7 @@ function makeHistoryContextControl(item, nativeShell) {
   ctxSpan.dataset.topic = item.topic || '';
   ctxSpan.dataset.sessionTurnCount = String(sessionTurnCount);
   ctxSpan.dataset.pinnedIds = JSON.stringify(_pc.pins);
+  ctxSpan._forwarded = _pc.forwarded;
   ctxSpan.dataset.attachedPaths = JSON.stringify(_pc.attachedPaths);
   ctxSpan.dataset.mem = _pc.mem ? 'true' : 'false';
   ctxSpan.dataset.hasTrace = nativeShell ? 'false' : (_hasTraceContent(item.status_raw, item.context, item.content || '') ? 'true' : 'false');
@@ -20653,6 +20655,20 @@ function showCtxPopup(spanEl) {
       </div>`;
     });
   }
+  const forwarded = spanEl._forwarded;
+  if (!shell && forwarded?.pins.length) {
+    if (html) html += '<div class="ctx-popup-divider"></div>';
+    html += `<div class="ctx-popup-row"><span class="ctx-popup-key">forwarded pins</span><span class="ctx-popup-inline">${escapeHtml(forwarded.host)}</span></div>`;
+    for (const pin of forwarded.pins) {
+      html += `<details class="ctx-forwarded">
+        <summary><span class="ctx-popup-tag">#${escapeHtml(pin.topic)}@${escapeHtml(pin.agent)}</span> ${escapeHtml(truncate(pin.user, 60))}</summary>
+        <div><span class="ctx-popup-key">User</span>
+${escapeHtml(pin.user)}</div>
+        <div><span class="ctx-popup-key">Assistant</span>
+${escapeHtml(pin.assistant)}</div>
+      </details>`;
+    }
+  }
   if (attachedPaths.length) {
     if (html) html += '<div class="ctx-popup-divider"></div>';
     html += '<div class="ctx-popup-row"><span class="ctx-popup-key">files</span></div>';
@@ -20674,6 +20690,10 @@ function showCtxPopup(spanEl) {
 
   popup.innerHTML = html;
   popup.classList.add('open');
+
+  popup.querySelectorAll('.ctx-forwarded').forEach(entry => {
+    entry.addEventListener('toggle', () => _positionCtxPopupNearAnchor(popup, spanEl));
+  });
 
   const flowStop = popup.querySelector('.ctx-flow-stop');
   if (flowStop) {

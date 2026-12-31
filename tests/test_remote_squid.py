@@ -76,6 +76,10 @@ from agent import runners, continuations as c
 echo = runners.run_echo
 async def scripted(prompt, **kw):
     token = kw['backend_env'].get('SQUID_CONTINUE_TOKEN')
+    if prompt.endswith(('verify-pin', 'verify-adhoc-pin')):
+        assert 'next' in prompt
+        yield 'received pin'
+        return
     if 'Files (read-only snapshots for this turn):' in prompt:
         from pathlib import Path
         snapshot = Path(prompt.split('- ')[-1])
@@ -288,6 +292,16 @@ uvicorn.main()
                 assert client.post("/cmd", json=dict(command="stop_msg", msg_id=mid)).json()["pending"]
                 wait_for(lambda: rows(local, "SELECT id FROM chat_messages WHERE status='cancelled'"))
                 assert rows(remote, "SELECT count(*) FROM chat_messages WHERE status='cancelled'") == [(1,)]
+            pin = rows(local, "SELECT id FROM chat_messages WHERE role='assistant' AND topic='two'")[0][0]
+            for adhoc, prompt in enumerate(("verify-pin", "verify-adhoc-pin")):
+                response = client.post("/chat", json=dict(agent="echo_remote", topic="one", message=prompt,
+                                                           adhoc=bool(adhoc), pinned_ids=[pin]))
+                assert "received pin" in response.text, response.text
+                context = rows(remote, f"SELECT context FROM chat_messages WHERE role='user' AND content='{prompt}'")
+                metadata = json.loads(context[0][0])
+                assert metadata["pins"] == [] and metadata["forwarded"]["host"] == "laptop"
+                assert metadata["forwarded"]["pins"][0]["user"] == "next"
+                assert json.loads(rows(local, f"SELECT context FROM chat_messages WHERE content='{prompt}'")[0][0])["pins"] == [pin]
             response = client.post("/chat", json=dict(agent="echo_remote", topic="sequence", message="sequence-test"))
             assert "declared" in response.text, response.text
             processes[-1].kill()
@@ -487,6 +501,15 @@ uvicorn.main()
             if process.poll() is None:
                 process.kill()
             process.wait()
+
+
+def test_forwarded_pin_source_distinguishes_unknown_agent_from_lookback():
+    from agent import remote_squid as peer
+    history = [{"content": "question"}, {"content": "answer", "topic": "source", "agent": None},
+               {"content": "previous"}, {"content": "response"}]
+    pins = peer.context_pairs(history, "current", "destination")
+    assert [(pin["topic"], pin["agent"]) for pin in pins] == [("source", "_"), ("current", "destination")]
+    assert "From #source@_:" in peer.forwarded_prefix(pins, False)
 
 
 def test_filtered_snapshot(tmp_path, monkeypatch):

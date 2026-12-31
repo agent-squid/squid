@@ -165,9 +165,27 @@ async def _profile(provider, token, *, meter=False):
     return profile
 
 
+def context_pairs(history, topic, agent):
+    return [
+        dict(topic=answer.get("topic") or topic, agent=answer.get("agent", agent) or "_",
+             user=question["content"], assistant=answer["content"])
+        for question, answer in zip(history[::2], history[1::2], strict=True)
+    ]
+
+
+def forwarded_prefix(pins, adhoc):
+    if adhoc:
+        return "\n\n".join(f"{role}: {pin[role]}" for pin in pins for role in ("user", "assistant"))
+    lines = ["Relevant context from other sessions:\n<referenced_context>"]
+    for pin in pins:
+        lines.extend([f"From #{pin['topic']}@{pin['agent']}:",
+                      f"User: {pin['user'].strip()}", f"Assistant: {pin['assistant'].strip()}"])
+    return "\n".join([*lines, "</referenced_context>\n"])
+
+
 async def _start(peer, payload, grant, *, observe_only=False, token=None, recheck=None, sequence=False, name=None):
     from . import server
-    if set(payload) - {"task", "attachments", "origin_epoch", "agent_uid", "automation", "loop_passes", "loop_prompt", "revision"} != {"agent", "topic", "message", "adhoc", "request_id", "provider"}:
+    if set(payload) - {"forwarded", "task", "attachments", "origin_epoch", "agent_uid", "automation", "loop_passes", "loop_prompt", "revision"} != {"agent", "topic", "message", "adhoc", "request_id", "provider"}:
         raise PermissionError
     agent, message, rid = payload["agent"], payload["message"], payload["request_id"]
     if not isinstance(rid, str) or not re.fullmatch("[0-9a-f]{32}", rid):
@@ -212,6 +230,12 @@ async def _start(peer, payload, grant, *, observe_only=False, token=None, rechec
 async def _admit(peer, payload, grant, token, recheck, digest, sequence, name):
     from . import server
     agent, message, rid = payload["agent"], payload["message"], payload["request_id"]
+    pins = payload.get("forwarded")
+    if "forwarded" in payload:
+        if (not isinstance(pins, list) or not pins or any(
+                not isinstance(pin, dict) or set(pin) != {"topic", "agent", "user", "assistant"}
+                or not all(isinstance(value, str) for value in pin.values()) for pin in pins)):
+            raise PermissionError
     automation = payload.get("automation")
     passes = payload.get("loop_passes")
     if automation and "attachments" in payload:
@@ -262,15 +286,15 @@ async def _admit(peer, payload, grant, token, recheck, digest, sequence, name):
     # Reserve before admission. Ambiguous starts require reconciliation.
     lane = shared.opaque_lane(peer, agent, topic, None if incarnation.get("legacy_lane") else uid)
     roots = (grant or {}).get("roots", {}).get(agent, [])
+    label = shared.peer_label(peer) if token and grant is None else name
     if sharing:
         from .memory import topic_memory_squid_config
         if topic_memory_squid_config(topic)["code_roots_missing"]:
             raise StartRefused("Set up remote code roots or choose Not a code project before sending.")
-        link = shared.reserve(peer, payload["origin_epoch"], topic, agent, uid, shared.peer_label(peer))
+        link = shared.reserve(peer, payload["origin_epoch"], topic, agent, uid, label)
         lane = link["topic"]
         roots = shared.execution_roots(lane, agent)
     elif token and (grant is None or name):
-        label = shared.peer_label(peer) if grant is None else name
         with db._connection() as conn:
             conn.execute("""INSERT INTO peer_lane_labels VALUES (?,?)
                             ON CONFLICT(lane) DO UPDATE SET display_topic=excluded.display_topic""",
@@ -287,10 +311,11 @@ async def _admit(peer, payload, grant, token, recheck, digest, sequence, name):
             raise StartRefused(str(exc)) from None
         if recheck:
             recheck()
+    forwarded = {"host": label or "peer", "pins": pins} if pins else None
     prepared = await server._prepare_chat_turn(message=message, topic=lane, agent=agent,
                                                include_topic_memory=sharing,
                                                adhoc=payload["adhoc"], source="peer", peer_provider=payload["provider"],
-                                               peer_roots=roots, **task_args)
+                                               peer_roots=roots, forwarded=forwarded, **task_args)
     if not isinstance(prepared, dict):
         try:
             reason = json.loads(prepared.body)["error"]
@@ -329,7 +354,9 @@ async def _admit(peer, payload, grant, token, recheck, digest, sequence, name):
             # Freeze that prefix only, never a previous pass's answer.
             frozen = []
             suffix = "\n\n" + payload["loop_prompt"]
-            if payload["adhoc"] and message.endswith(suffix):
+            if payload["adhoc"] and forwarded:
+                frozen = [dict(role="user", content=forwarded_prefix(forwarded["pins"], True))]
+            elif payload["adhoc"] and message.endswith(suffix):
                 frozen = [dict(role="user", content=message[:-len(suffix)])]
             continuations.register_loop(mid, payload["loop_prompt"], passes, scope, frozen)
         except PermissionError:
@@ -425,7 +452,7 @@ async def serve(ws):
             await ws.send_json({"v": 1, "epoch": epoch, "agents": agents, "profiles": discovered})
             await ws.close()
             return
-        await ws.send_json({"v": 1, "epoch": epoch, "sequence": True, "tasks": grant is None, "attachments": True, "login": True, "root_setup": grant is None, "topic_memory": grant is None, "shared": grant is None, "replay": grant is None})
+        await ws.send_json({"v": 1, "epoch": epoch, "sequence": True, "tasks": grant is None, "attachments": True, "forwarded": True, "login": True, "root_setup": grant is None, "topic_memory": grant is None, "shared": grant is None, "replay": grant is None})
         request = await asyncio.wait_for(ws.receive_json(), 15)
         recheck()
         if "root_setup" in request:
@@ -523,10 +550,10 @@ def shared_chat(conn, record, endpoint, topic, uid, provider):
 
 def register(mid, alias, endpoint, topic, message, adhoc, history, record, *, automation=None, loop=None, attachments=None, task=None):
     host, agent = ENDPOINT.fullmatch(endpoint).groups()
-    if history:
-        message = "\n\n".join([f"{m['role']}: {m['content']}" for m in history] + [message])
     payload = dict(provider=record.get("providers", {}).get(agent), request_id=secrets.token_hex(16),
                    agent=agent, topic=topic, message=message, adhoc=adhoc)
+    if history:
+        payload["forwarded"] = context_pairs(history, topic, alias)
     if task:
         payload["task"] = task
     if attachments:
@@ -827,6 +854,11 @@ async def observe(mid):
                 # Watch authorization can yield. Read cancellation and pairing again
                 # afterwards, before recording the first send or disclosing the prompt.
                 payload = json.loads(turn["payload"])
+                # Freeze the legacy wire format on first send so retries keep the same digest.
+                if "forwarded" in payload and hello.get("forwarded") is not True and turn["epoch"] is None:
+                    prefix = forwarded_prefix(payload.pop("forwarded"), payload["adhoc"])
+                    payload["message"] = prefix + "\n\n" + payload["message"]
+                    turn["payload"] = json.dumps(payload)
                 if "task" in payload and (hello.get("tasks") is not True or hello.get("shared") is not True
                                           or hello.get("sequence") is not True):
                     refused = "Remote tasks require an updated host and a named peer key."

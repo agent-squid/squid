@@ -2166,11 +2166,14 @@ def insert_user_message(
     flow_route: Optional[str] = None,
     flow_step_id: Optional[str] = None,
     attached_paths: Optional[list[str]] = None,
+    forwarded: Optional[dict] = None,
 ) -> int:
     if source not in {"human", "workflow", "diff_viewer", "continuation", "peer"}:
         source = "human"
-    if context_ids or mem or mem_revision or attached_paths:
+    if context_ids or mem or mem_revision or attached_paths or forwarded:
         context = {"pins": context_ids or [], "mem": mem}
+        if forwarded:
+            context["forwarded"] = forwarded
         if mem_revision:
             context["mem_revision"] = mem_revision
         if attached_paths:

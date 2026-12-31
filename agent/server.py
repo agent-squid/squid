@@ -1339,6 +1339,7 @@ async def _prepare_chat_turn(
     remote_publication: Optional[dict] = None,
     peer_roots: Optional[list[str]] = None,
     peer_provider: Optional[str] = None,
+    forwarded: Optional[dict] = None,
     provider_confirmation: Optional[tuple[str, str, Optional[str]]] = None,
 ) -> Union[dict, JSONResponse]:
     if remote_squid.peer_lane(topic) and peer_roots is None:
@@ -1681,6 +1682,7 @@ async def _prepare_chat_turn(
     else:
         user_msg_id = insert_user_message(topic, resolved_agent, message,
                                           context_ids=stored_context_ids,
+                                          forwarded=forwarded,
                                           mem=bool(memory_revision),
                                           mem_revision=memory_revision,
                                           attached_paths=attached_paths,
@@ -1743,18 +1745,14 @@ async def _prepare_chat_turn(
         if filtered:
             pinned_context = get_messages_by_ids(filtered)
             if pinned_context:
-                if adhoc:
+                if adhoc or remote:
                     context_history = pinned_context + context_history
                 else:
-                    lines = ["Relevant context from other sessions:\n<referenced_context>"]
-                    for i in range(0, len(pinned_context), 2):
-                        user_msg, asst_msg = pinned_context[i], pinned_context[i + 1]
-                        lines.append(f"From #{asst_msg['topic']}@{asst_msg['agent']}:")
-                        lines.append(f"User: {user_msg['content'].strip()}")
-                        lines.append(f"Assistant: {asst_msg['content'].strip()}")
-                    lines.append("</referenced_context>\n")
-                    prefix_blocks.append("\n".join(lines))
+                    pairs = remote_squid.context_pairs(pinned_context, topic, resolved_agent)
+                    prefix_blocks.append(remote_squid.forwarded_prefix(pairs, adhoc))
 
+    if forwarded:
+        prefix_blocks.append(remote_squid.forwarded_prefix(forwarded["pins"], adhoc))
     if prefix_blocks:
         effective_message = "\n\n".join(prefix_blocks + [message])
 

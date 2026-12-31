@@ -857,3 +857,27 @@ test('remote composer gauge follows account mapping, remote color and token fall
     return activeQuotaBackend;
   })).toBe('anthropic');
 });
+
+test('forwarded pins expand inside the context popup', async ({ page }) => {
+  await mockApp(page);
+  await page.goto('/');
+  await page.evaluate(() => {
+    const forwarded = { host: 'laptop', pins: [
+      { topic: 'plan', agent: 'codex', user: 'Check login', assistant: 'Use <button> then verify' },
+    ] };
+    document.querySelector('#messages').append(makeHistoryContextControl({
+      topic: 'testing', agent: 'echo', prompt_context: JSON.stringify({ forwarded }),
+    }, false));
+  });
+  await page.locator('#messages > .user-ctx').click();
+  const popup = page.locator('#ctx-popup');
+  await expect(popup).toContainText('laptop');
+  const summary = popup.locator('summary');
+  await expect(summary).toContainText('#plan@codex');
+  const answer = popup.getByText('Use <button> then verify', { exact: false });
+  await expect(answer).toBeHidden();
+  await summary.click();
+  await expect(answer).toBeVisible();
+  await summary.click();
+  await expect(answer).toBeHidden();
+});
