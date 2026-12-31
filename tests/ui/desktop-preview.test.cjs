@@ -78,6 +78,7 @@ test('Mac authentication, view-only start, control and background timeout', asyn
   assert.ok(parseFloat(view.width) > 200);
   element('desktop-control').onclick();
   assert.equal(socket.viewOnly, false);
+  assert.equal(socket.showDotCursor, true);
   assert.equal(socket.focusOptions.preventScroll, true);
   assert.deepEqual(view, before);
   assert.equal(element('desktop-fit').hidden, false);

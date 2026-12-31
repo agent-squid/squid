@@ -751,6 +751,7 @@ window.desktopPreview = (() => {
         initialRegion: (w, h) => initialRegion(current.displays, w, h),
       });
       client.viewOnly = true;
+      client.showDotCursor = true;
       client.scaleViewport = true;
       client.background = 'var(--surface-2)';
       const on = (name, fn) => client.addEventListener(name, event => {
