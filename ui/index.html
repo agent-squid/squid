@@ -375,8 +375,8 @@
         </div>
         <div class="help-section">
           <div class="help-title">Edit or stop a prompt</div>
-          <div class="help-row"><code>Edit</code><span>The pencil cancels a queued or running turn and restores the prompt in the composer. Change the route or text, then Send as a new turn. The original queue position is lost.</span></div>
-          <div class="help-row"><code>×</code><span>Remove a queued prompt or stop a running turn. Continuations, prompt loops, and Flow turns only offer Stop.</span></div>
+          <div class="help-row"><svg role="img" aria-label="Edit prompt" style="flex-shrink:0" width="1em" height="1em" viewBox="0 -960 960 960" fill="currentColor"><path d="M200-200h57l391-391-57-57-391 391v57Zm-80 80v-170l528-527q12-11 26.5-17t30.5-6q16 0 31 6t26 18l55 56q12 11 17.5 26t5.5 30q0 16-5.5 30.5T817-647L290-120H120Zm640-584-56-56 56 56Zm-141 85-28-29 57 57-29-28Z"/></svg><span>The pencil cancels a queued or running turn and restores the prompt in the composer. Change the route or text, then Send as a new turn. The original queue position is lost.</span></div>
+          <div class="help-row"><svg role="img" aria-label="Stop prompt" style="flex-shrink:0" width="1em" height="1em" viewBox="0 0 16 16" stroke="currentColor" stroke-width="1.5"><path d="M3 3l10 10M13 3 3 13"/></svg><span>Remove a queued prompt or stop a running turn. Continuations, prompt loops, and Flow turns only offer Stop.</span></div>
         </div>
         <div class="help-section">
           <div class="help-title">AgentSquid Commands — type <kbd>/</kbd> to browse</div>
@@ -385,9 +385,9 @@
           <div class="help-row"><code>/stopall</code><span>kill + drain queue for current topic</span></div>
           <div class="help-row"><code>/deq</code><span>drain entire pending queue</span></div>
           <div class="help-row"><code>/deq N</code><span>remove Nth item (1=first, -1=last)</span></div>
-          <div class="help-row"><code>/f, /filter</code><span>filter history using the same scope syntax as search; edit the route dropdown or use × to clear</span></div>
+          <div class="help-row"><code>/f, /filter</code><span>Run <code>/f</code> to filter history by the current route. Run <code>/f</code> again to clear the filter. To set a specific scope, use search syntax like <code>/f #topic</code> or edit the route dropdown.</span></div>
           <div class="help-row"><code>/f #topic*</code><span>topic + its dot-separated subtopics (e.g. #work* → #work, #work.cat1, #work.cat1.sub1)</span></div>
-          <div class="help-row"><code>/filter reset</code><span>clear the active filter</span></div>
+          <div class="help-row"><code>/filter reset</code><span>clear the active filter, just like ×</span></div>
           <div class="help-row"><code>/bookmarks, /bm</code><span>toggle to show only bookmarked responses</span></div>
           <div class="help-row"><code>/bad</code><span>toggle to show only marked bad responses</span></div>
           <div class="help-row"><code>/prompts</code><span>toggle to show only your prompts in history</span></div>
@@ -862,7 +862,7 @@
             <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m12 3 2.8 5.7 6.2.9-4.5 4.4 1.1 6.2L12 17.3l-5.6 2.9 1.1-6.2L3 9.6l6.2-.9z"></path></svg>
           </button>
           <button id="stats-preset-reset" type="button" class="stats-preset-icon-btn" aria-label="Reset to default view" title="Reset to default view">
-            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7v6h6"></path><path d="M20 17a8 8 0 0 1-14.7-4"></path><path d="M4 13A8 8 0 0 1 18.7 9"></path></svg>
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 4v6h6M3 10a9 9 0 1 1 2 8"/></svg>
           </button>
           <button id="stats-preset-delete" type="button" class="stats-preset-icon-btn" aria-label="Delete view" title="Delete view" disabled>
             <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h16"></path><path d="M10 11v6"></path><path d="M14 11v6"></path><path d="M6 7l1 14h10l1-14"></path><path d="M9 7V4h6v3"></path></svg>
@@ -919,12 +919,6 @@
         <span class="sf-break"></span>
         <div class="sf-row sf-session-row">
           <div class="sf-field sf-menu-field">
-            <div class="sf-multi" id="sf-provider-filter">
-              <button id="sf-provider-toggle" class="sf-chip sf-multi-toggle" type="button" aria-haspopup="true" aria-expanded="false" aria-controls="sf-provider-menu"><span>All Providers</span></button>
-              <div id="sf-provider-menu" class="sf-multi-menu" role="group" aria-label="Provider" hidden></div>
-            </div>
-          </div>
-          <div class="sf-field sf-menu-field">
             <div class="sf-multi" id="sf-topic-filter">
               <button id="sf-topic-toggle" class="sf-chip sf-multi-toggle" type="button" aria-haspopup="true" aria-expanded="false">All Topics</button>
               <div id="sf-topic-menu" class="sf-multi-menu" hidden></div>
@@ -952,6 +946,12 @@
                 <label><input type="checkbox" value="cancelled"> Cancelled</label>
                 <label><input type="checkbox" value="shell"> Shell</label>
               </div>
+            </div>
+          </div>
+          <div class="sf-field sf-menu-field">
+            <div class="sf-multi" id="sf-provider-filter">
+              <button id="sf-provider-toggle" class="sf-chip sf-multi-toggle" type="button" aria-haspopup="true" aria-expanded="false" aria-controls="sf-provider-menu"><span>All Providers</span></button>
+              <div id="sf-provider-menu" class="sf-multi-menu" role="group" aria-label="Provider" hidden></div>
             </div>
           </div>
           <label class="sf-field" hidden>

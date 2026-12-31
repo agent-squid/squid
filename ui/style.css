@@ -4907,6 +4907,7 @@ button.fv-favorite-star:hover:not(:disabled) { color: var(--accent); }
   max-width: 9rem;
   min-width: 0;
 }
+#stats-filters #sf-host { width: 6rem; text-overflow: ellipsis; }
 #stats-filters #sf-period { width: 4.7rem; }
 #stats-filters #sf-days { width: 4.25rem; }
 #stats-filters #sf-breakdown { width: 6rem; }
@@ -6073,12 +6074,12 @@ button:focus-visible, select:focus-visible, :is(.agent-filter, .fv-filter, #topi
   .sf-primary-row {
     display: grid;
     flex: 1 1 100%;
-    grid-template-columns: 4.7rem 4.25rem minmax(4.9rem, 5.2rem) minmax(7rem, 1fr);
+    grid-template-columns: 4.7rem 4.25rem minmax(4.9rem, 5.2rem) minmax(0, 1fr);
     column-gap: 0.65rem;
     row-gap: 0.35rem;
     align-items: center;
   }
-  .sf-primary-row select {
+  #stats-filters .sf-primary-row select {
     width: 100%;
   }
   #agents-list th,
@@ -6124,7 +6125,26 @@ button:focus-visible, select:focus-visible, :is(.agent-filter, .fv-filter, #topi
     width: 100%;
   }
   .sf-session-row {
-    flex-wrap: wrap;
+    display: grid;
+    flex: 1 1 100%;
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+  }
+  .sf-session-row .sf-field:has(#sf-provider-filter) {
+    grid-column: span 2;
+  }
+  .sf-session-row .sf-multi,
+  #stats-filters .sf-session-row .sf-multi-toggle,
+  #stats-filters .sf-session-row #sf-host {
+    min-width: 0;
+    width: 100%;
+  }
+  .sf-session-row .sf-multi-toggle {
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  #sf-status-menu {
+    left: auto;
+    right: 0;
   }
   #stats-filters .sf-break {
     display: block;

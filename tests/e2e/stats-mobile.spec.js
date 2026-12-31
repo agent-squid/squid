@@ -98,6 +98,25 @@ test('execution host filters include historical destinations', async ({ page }) 
   const filtered = page.waitForRequest(r => new URL(r.url()).searchParams.get('host') === 'desk.example:443');
   await host.selectOption('desk.example:443');
   await filtered;
+  for (const width of [360, 390, 430]) {
+    await page.setViewportSize({ width, height: 844 });
+    const layout = await page.locator('#stats-filters').evaluate(filters => {
+      const rows = new Map();
+      for (const field of filters.querySelectorAll('.sf-field:not([hidden])')) {
+        const rect = field.getBoundingClientRect();
+        const y = Math.round(rect.top + rect.height / 2);
+        if (!rows.has(y)) rows.set(y, []);
+        rows.get(y).push(field.querySelector('button, select').id);
+      }
+      return { rows: [...rows.values()], overflow: filters.scrollWidth > filters.clientWidth };
+    });
+    expect(layout.overflow).toBe(false);
+    expect(layout.rows).toEqual([
+      ['sf-period', 'sf-days', 'sf-anchor-toggle', 'sf-breakdown'],
+      ['sf-topic-toggle', 'sf-agent-toggle', 'sf-adhoc', 'sf-status-toggle'],
+      ['sf-provider-toggle', 'sf-host', 'sf-flow'],
+    ]);
+  }
   await expect(page.locator('#sf-provider-menu')).toContainText('desk/openai');
   await expect.poll(() => page.evaluate(() => _statsState().dimensions.host.values)).toEqual(['desk.example:443']);
 });
