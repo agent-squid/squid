@@ -205,6 +205,7 @@ test('Files menu opens favorites and browses into files', async ({ page }) => {
   await expect(page.locator('.fv-folder-star')).toBeHidden();
   releaseFavorites();
   await expect(page.locator('.fv-folder-star')).toHaveAttribute('aria-pressed', 'true');
+  await expect(page.locator('.fv-folder-star')).toHaveText('★');
   await expect(page.getByRole('button', { name: 'Back' })).toBeEnabled();
   await expect(page.getByRole('button', { name: 'Edit file' })).toBeHidden();
   await expect(page.getByRole('button', { name: 'Edit history' })).toBeHidden();

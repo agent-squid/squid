@@ -3991,6 +3991,10 @@ const FAVORITE_PROMPTS_KEY = 'squid_favorite_prompts';
 let favoritePrompts = getLegacyFavoritePrompts();
 let openStashQuery = null;
 
+function favoriteStar(selected) {
+  return selected ? '★' : '☆';
+}
+
 function getFavoritePrompts() {
   return favoritePrompts;
 }
@@ -19365,7 +19369,7 @@ function _acRender(items, title = 'Suggestions', selectedIndex = 0, stashTab = n
     const previewButton = item.promptText ? '<button class="ac-preview-btn" type="button" aria-label="View full prompt" title="View full prompt" aria-expanded="false" hidden></button>' : '';
     return `<div class="ac-item" data-i="${i}"${item.execute != null ? ' data-cmd' : ''}>` +
       `<div class="ac-row${item.rowClass ? ` ${item.rowClass}` : ''}">` +
-      (item.favorite != null ? `<button class="ac-favorite-btn" type="button" data-i="${i}" aria-label="Favorite prompt" aria-pressed="${item.favorite}" title="${item.favorite ? 'Remove favorite' : 'Add favorite'}">${item.favorite ? '★' : '☆'}</button>` : '') +
+      (item.favorite != null ? `<button class="ac-favorite-btn" type="button" data-i="${i}" aria-label="Favorite prompt" aria-pressed="${item.favorite}" title="${item.favorite ? 'Remove favorite' : 'Add favorite'}">${favoriteStar(item.favorite)}</button>` : '') +
       (item.routeSwitchEntry ? `${label}${previewButton} ${routeButton}` : `${routeButton}${routeButton ? ' ' : ''}${label}${previewButton}`) +
       (item.sub ? `<span class="ac-sub">${item.sub}</span>` : '') +
       (item.meta ? `<span class="ac-meta">${item.meta}</span>` : '') +
@@ -19403,7 +19407,7 @@ function _acRender(items, title = 'Suggestions', selectedIndex = 0, stashTab = n
           item.favorite = favorite;
           btn.setAttribute('aria-pressed', String(item.favorite));
           btn.title = item.favorite ? 'Remove favorite' : 'Add favorite';
-          btn.textContent = item.favorite ? '★' : '☆';
+          btn.textContent = favoriteStar(item.favorite);
           return;
         }
       }
@@ -23801,10 +23805,10 @@ function openFileViewer(initialPath, initialLine, initialEndLine, inlineContaine
   const folderStar = document.createElement('button');
   folderStar.type = 'button';
   folderStar.className = 'fv-action-btn fv-folder-star';
-  folderStar.innerHTML = fvIcon('star');
   folderStar.hidden = true;
   function showFolderStar(folder, shortcut, signal, favoriteStatus) {
     const favorite = !!shortcut;
+    folderStar.innerHTML = `<span class="fv-star" aria-hidden="true">${favoriteStar(favorite)}</span>`;
     folderStar.hidden = false;
     folderStar.disabled = !!shortcut?.default;
     folderStar.title = shortcut?.default ? 'Default shortcut' :
@@ -25113,7 +25117,7 @@ function openFileViewer(initialPath, initialLine, initialEndLine, inlineContaine
       if (entry.default) {
         const star = document.createElement('span');
         star.className = 'fv-nav-btn fv-favorite-star fv-favorite-default';
-        star.innerHTML = fvIcon('star');
+        star.innerHTML = '<span class="fv-star" aria-hidden="true">★</span>';
         star.title = 'Default shortcut';
         star.setAttribute('role', 'img');
         star.setAttribute('aria-label', 'Default shortcut');
@@ -25122,7 +25126,7 @@ function openFileViewer(initialPath, initialLine, initialEndLine, inlineContaine
         const star = document.createElement('button');
         star.type = 'button';
         star.className = 'fv-nav-btn fv-favorite-star';
-        star.innerHTML = fvIcon('star');
+        star.innerHTML = '<span class="fv-star" aria-hidden="true">★</span>';
         star.title = 'Remove from favorites';
         star.setAttribute('aria-label', `Remove ${entry.path} from favorites`);
         star.addEventListener('click', async () => {
@@ -25563,7 +25567,7 @@ function _renderDirListing(container, data, opts) {
           const favoriteButton = document.createElement('button');
           favoriteButton.type = 'button';
           favoriteButton.className = 'fv-dir-favorite-action';
-          favoriteButton.innerHTML = '<span class="material-symbols-outlined" aria-hidden="true">star</span><span></span>';
+          favoriteButton.innerHTML = '<span class="fv-star" aria-hidden="true">★</span><span></span>';
           const favoriteLabel = favoriteButton.lastElementChild;
           let favorite = false;
           let busy = false;
