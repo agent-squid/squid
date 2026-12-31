@@ -1592,6 +1592,8 @@ def test_unmanaged_install_rejected():
     ('[tool]\nrequirements = [{ specifier = "==1.0", name = "agentsquid" }]', True),
     ("[[tool.requirements]]\nname = 'agentsquid'\nspecifier = '==1.2rc1'", True),
     ('[tool]\nrequirements = [{ name = "agentsquid", specifier = ">=0.dev0" }]', False),
+    ('[tool]\nrequirements = [{ name = "agentsquid", specifier = "==1.*" }]', False),
+    ('[tool]\nrequirements = [{ name = "agentsquid", specifier = ">=1, ==1.2" }]', True),
     ('[tool]\nentrypoints = [{ name = "agentsquid" }]', None),
     ('[tool]\nrequirements = [{ name = "agentsquid",', None),
 ])
@@ -3224,6 +3226,7 @@ async def test_lifespan_releases_idle_database_connection(tmp_path, monkeypatch,
 
     monkeypatch.setattr(stats_db, "_connect", track_connect)
     monkeypatch.setattr(server, "_server_lifespan", fake_server_lifespan)
+    monkeypatch.setattr(server, "_check_deps", lambda: None)
 
     async def run():
         async with server._lifespan(server.app):
@@ -3807,3 +3810,35 @@ def test_topic_env_requires_direct_browser_turn(fields):
     assert server._environment_owner(direct, {"shared_topic": True}, "browser") is None
     assert server._environment_owner(direct, {"harness": "squid"}, "browser") is None
     assert server._environment_owner(direct, {}, "browser") == "browser"
+
+
+@pytest.mark.asyncio
+async def test_lifespan_serves_while_dependencies_are_checked(tmp_path, monkeypatch):
+    import asyncio
+    import threading
+    from contextlib import asynccontextmanager
+
+    @asynccontextmanager
+    async def serve(app):
+        yield
+
+    started = asyncio.Event()
+    release = threading.Event()
+    finished = threading.Event()
+    loop = asyncio.get_running_loop()
+
+    def check():
+        loop.call_soon_threadsafe(started.set)
+        release.wait(5)
+        finished.set()
+
+    monkeypatch.setattr(stats_db, "_DB_PATH", tmp_path / "squid.db")
+    stats_db.init_db()
+    monkeypatch.setattr(server, "_server_lifespan", serve)
+    monkeypatch.setattr(server, "_check_deps", check)
+    async with server._lifespan(server.app):
+        try:
+            await asyncio.wait_for(started.wait(), 2)
+            assert not finished.is_set()
+        finally:
+            release.set()

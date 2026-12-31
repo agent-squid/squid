@@ -58,6 +58,7 @@ from pydantic import BaseModel, Field
 from .features import shore_enabled
 from .tailscale_serve import _configure_tailscale_serve, _print_tailscale_access
 from .auth_sessions import AUTH_SESSION_MODES
+from . import desktop_preview
 from .config import (
     CLAUDE_PATH, CODEX_PATH, COPILOT_PATH, CURSOR_PATH, AGY_PATH,
     OPENCODE_PATH, SQUID_HOME, RESPONSE_TIMEOUT, NATIVE_SHELL_TIMEOUT, WORKTREE_ISOLATION_ENABLED,
@@ -338,7 +339,6 @@ def _public_agent_map(*, inventory=False) -> dict:
     return agents
 
 
-_check_deps()
 sync_now()
 
 def _sync_pi_agents_models_store() -> None:
@@ -418,7 +418,12 @@ async def _lifespan(_app: FastAPI):
     try:
         with monitor_vm_io(), database_lifetime():
             async with _server_lifespan(_app):
-                yield
+                # Claude auth can take seconds. Probe once per serving process.
+                deps = asyncio.create_task(asyncio.to_thread(_check_deps))
+                try:
+                    yield
+                finally:
+                    await _cancel_background_task(deps)
     finally:
         store.clear()
         await _cancel_background_task(sweeper)
@@ -917,7 +922,12 @@ def _uv_version_pinned() -> Optional[bool]:
             requirements = tomllib.load(receipt)["tool"]["requirements"]
         for req in requirements:
             if req["name"] == "agentsquid":
-                return req.get("specifier", "").startswith("==")
+                # Wildcards allow upgrades within a series. An exact constraint
+                # can appear anywhere in a comma-separated specifier set.
+                return any(
+                    part.strip().startswith("==") and not part.strip().endswith(".*")
+                    for part in req.get("specifier", "").split(",")
+                )
         return None
     except (OSError, ValueError, KeyError, TypeError, AttributeError):
         return None
@@ -1008,6 +1018,8 @@ def _validate_config_content(content: str) -> dict:
     port = server_cfg.get("port")
     if not isinstance(port, int) or isinstance(port, bool) or not 1 <= port <= 65535:
         raise ValueError("server.port must be an integer from 1 to 65535")
+    if not isinstance(server_cfg.get("desktop_control", True), bool):
+        raise ValueError("server.desktop_control must be a boolean")
     roots = server_cfg.get("localfile_roots") or []
     if not isinstance(roots, list) or not all(isinstance(root, str) and root for root in roots):
         raise ValueError("server.localfile_roots must be a list of paths")
@@ -6699,6 +6711,17 @@ async def _handle_realtime_mutation(websocket: WebSocket, frame: dict, principal
     return attach
 
 
+@app.get("/desktop/displays")
+async def desktop_displays(request: Request):
+    if not desktop_preview.enabled() or not await asyncio.to_thread(instance_auth.browser_session, request):
+        return JSONResponse([], status_code=403)
+    return JSONResponse(await asyncio.to_thread(desktop_preview.display_layout),
+                        headers={"Cache-Control": "no-store"})
+
+
+app.websocket("/ws/desktop/vnc")(desktop_preview.serve)
+
+
 @app.websocket("/ws/peer/v1")
 async def peer_socket(websocket: WebSocket):
     await remote_squid.serve(websocket)
@@ -6717,6 +6740,7 @@ async def realtime_v1(websocket: WebSocket):
     cursor = await asyncio.to_thread(get_realtime_cursor)
     await websocket.send_json({
         "v": 1, "type": "hello", "payload": {
+            "desktop_control": desktop_preview.enabled(),
             "supported_versions": list(_REALTIME_SUPPORTED_VERSIONS), "cursor": cursor,
             "replay_limit": _REALTIME_REPLAY_LIMIT,
             "replay_byte_limit": _REALTIME_REPLAY_BYTE_LIMIT,

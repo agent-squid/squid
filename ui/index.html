@@ -52,7 +52,7 @@
   <link rel="stylesheet" href="/vendor/atom-one-dark.min.css" />
   <link rel="stylesheet" href="/vendor/xterm.css" />
   <link rel="stylesheet" href="/vendor/katex.min.css" />
-  <link rel="stylesheet" href="style.css?v=20261230-655" />
+  <link rel="stylesheet" href="style.css?v=20261230-706" />
   <script src="/vendor/highlight.min.js"></script>
   <script src="/vendor/katex.min.js"></script>
   <script src="/vendor/marked.min.js"></script>
@@ -174,7 +174,7 @@
       </nav>
 
       <!-- Process status dot -->
-      <button id="proc-status" type="button" title="Status · click to view" aria-label="Status"></button>
+      <button id="proc-status" type="button" title="Status &amp; Flows" aria-label="Status &amp; Flows"></button>
 
       <div id="right-rail">
         <div id="antigravity-quota-display" title="Antigravity usage"></div>
@@ -392,6 +392,7 @@
           <div class="help-row"><code>/bad</code><span>toggle to show only marked bad responses</span></div>
           <div class="help-row"><code>/prompts</code><span>toggle to show only your prompts in history</span></div>
           <div class="help-row"><code>/status</code><span>toggle the Status tab</span></div>
+          <div class="help-row"><code>/desk</code><span>open Mac Screen Sharing</span></div>
           <div class="help-row"><code>/flows</code><span>toggle the Flows tab</span></div>
           <div class="help-row"><code>/restart</code><span>restart the squid server — kills any in-flight prompts (confirms first)</span></div>
           <div class="help-row"><code>/refresh</code><span>hard refresh this browser tab — clears cache, server untouched</span></div>
@@ -508,6 +509,47 @@
 
     <!-- ── CHAT VIEW ─────────────────────────────────────────────────────── -->
     <div id="view-chat" class="view active">
+      <section id="desktop-preview" hidden aria-label="Mac Screen Sharing">
+        <div class="desktop-bar">
+          <span class="desktop-status" role="status"><button type="button" id="desktop-live" aria-label="Live stream statistics" title="Live stream statistics" aria-controls="desktop-stats" aria-expanded="false" hidden>●</button><span id="desktop-state"></span><select id="desktop-display" aria-label="Display" hidden></select></span>
+          <div class="desktop-actions">
+            <button type="button" data-btn="secondary" id="desktop-retry" hidden>Retry</button>
+            <button type="button" class="composer-tool-btn" id="desktop-control" aria-label="Control Mac" aria-pressed="false" hidden>
+              <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M2 12Q12 -4 22 12Q12 28 2 12Z"/><circle cx="12" cy="12" r="3"/></svg>
+              <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 3l16 10-7 1-3 7Z"/></svg>
+            </button>
+            <button type="button" class="composer-tool-btn" id="desktop-keyboard" aria-label="Toggle keyboard" title="Toggle keyboard" hidden><span class="material-symbols-outlined">keyboard</span></button>
+            <button type="button" class="composer-tool-btn" id="desktop-fit" aria-label="Reset zoom and position" title="Reset zoom and position" hidden disabled><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 4v6h6M3 10a9 9 0 1 1 2 8"/></svg></button>
+            <button type="button" class="composer-tool-btn" id="desktop-pin" aria-label="Pin desktop" title="Pin desktop"><svg width="14" height="15" viewBox="0 0 32 32" fill="currentColor" aria-hidden="true">
+            <path d="M25 21v1H8v-1l2-2L11 4L9 2V1h15v1l-2 2l1 15l2 2zM16 31h1l1-8h-3l1 8z"/>
+          </svg></button>
+            <button type="button" class="composer-tool-btn" id="desktop-expand" aria-label="Expand desktop" title="Expand desktop"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 9V3h6m6 0h6v6m0 6v6h-6m-6 0H3v-6"/><path d="M9 3v6H3m18 0h-6V3m0 18v-6h6M3 15h6v6"/></svg></button>
+            <button type="button" class="composer-tool-btn" id="desktop-disconnect" aria-label="Disconnect" title="Disconnect" hidden><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M22 2l-3 3M10 7l2-2a5 5 0 0 1 7 7l-2 2zM2 22l3-3M7 10l7 7-2 2a5 5 0 0 1-7-7zM9 12l2-2m1 5 2-2"/></svg></button>
+            <button type="button" class="composer-tool-btn" id="desktop-close" aria-label="Close desktop" title="Close desktop"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 5l14 14M19 5L5 19"/></svg></button>
+          </div>
+        </div>
+        <div id="desktop-stats" hidden></div>
+        <form id="desktop-login" method="post" autocomplete="on" hidden>
+          <input id="desktop-user" name="username" autocomplete="username" placeholder="Mac username" aria-label="Mac username" autocapitalize="none" spellcheck="false" required>
+          <input id="desktop-password" name="password" type="password" autocomplete="current-password" placeholder="Password" aria-label="Password" required>
+          <button data-btn="primary" type="submit">Sign in</button>
+        </form>
+        <div id="desktop-stage" hidden>
+          <div id="desktop-view"><div id="desktop-crop"><div id="desktop-screen"></div></div></div>
+          <div id="desktop-pan"></div>
+          <div id="desktop-cursor" hidden aria-hidden="true"></div>
+        </div>
+        <div id="desktop-typing" hidden>
+          <input id="desktop-keys" type="text" data-1p-ignore data-lpignore="true" data-bwignore autocomplete="off" autocapitalize="none" autocorrect="off" spellcheck="false" enterkeyhint="send" placeholder="Type on Mac" aria-label="Type on Mac">
+          <button id="desktop-mask" type="button" data-btn="secondary" aria-label="Hide typed text" aria-controls="desktop-keys">
+            <svg width="1em" height="1em" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M2 12Q12 -4 22 12Q12 28 2 12Z"/><circle cx="12" cy="12" r="3"/><path id="desktop-slash" d="M3 3L21 21"/></svg>
+          </button>
+          <button id="desktop-backspace" type="button" data-btn="secondary" aria-label="Backspace">⌫</button>
+          <button id="desktop-enter" type="button" data-btn="secondary" aria-label="Send text and press Enter" title="Send text and press Enter">
+            <svg width="1em" height="1em" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 4v10H3m6-6-6 6 6 6"/></svg>
+          </button>
+        </div>
+      </section>
       <div id="messages" tabindex="-1"></div>
       <div id="scroll-btn" role="button" aria-label="Scroll to bottom">↓</div>
 
@@ -971,7 +1013,7 @@
       </div>
       <div id="settings-agents" role="tabpanel" aria-labelledby="agents-tab">
         <div id="agents-list"></div>
-        <form id="agent-form">
+        <form id="agent-form" autocomplete="off">
           <div id="af-remote" hidden>
             <label for="af-name">Local alias</label>
             <span id="af-destination"></span>
@@ -979,12 +1021,12 @@
             <button type="button" id="af-cancel" data-btn="neutral">Cancel</button>
           </div>
           <div class="agent-form-row">
-            <input id="af-name"    type="text" placeholder="name" spellcheck="false" required title="Agent name. Mention it as @name in chat to send a prompt to this agent. Saving an existing name updates that agent." />
+            <input id="af-name"    type="text" autocomplete="off" data-1p-ignore placeholder="name" spellcheck="false" required title="Agent name. Mention it as @name in chat to send a prompt to this agent. Saving an existing name updates that agent." />
             <fieldset id="af-runtime">
               <select id="af-harness" title="Harness: the agent CLI that runs the turn (for example Claude Code, Codex or OpenCode)."></select>
               <select id="af-provider" title="Provider: the account or API used for billing and credentials. Only providers the selected harness supports are listed."></select>
               <span class="agent-model-effort">
-              <input id="af-model"   type="text" placeholder="e.g. claude-haiku-4-5, claude-sonnet-4-6, claude-opus-4-7" spellcheck="false" title="Model ID passed to the harness. Leave blank to use the harness or provider default." />
+              <input id="af-model"   type="text" autocomplete="off" data-1p-ignore placeholder="e.g. claude-haiku-4-5, claude-sonnet-4-6, claude-opus-4-7" spellcheck="false" title="Model ID passed to the harness. Leave blank to use the harness or provider default." />
               <select id="af-model-picker" class="model-picker" title="Pick a known model" aria-label="Pick a known model" hidden></select>
               <select id="af-effort" aria-label="Reasoning effort" title="Reasoning effort: how much the model thinks before answering. Default uses the model’s own setting. Only shown options are supported by the model."><option value="">Default</option></select>
               </span>
@@ -995,7 +1037,7 @@
                   <option value="blank_home">Blank Home</option>
                 </select>
               </span>
-              <input id="af-cwd" type="text" placeholder="/tmp/<user>/squid/…" spellcheck="false" aria-label="Working directory" title="Working directory where the agent runs. Leave blank to use Squid’s default directory; topic or task settings may override it." />
+              <input id="af-cwd" type="text" autocomplete="off" data-1p-ignore placeholder="/tmp/<user>/squid/…" spellcheck="false" aria-label="Working directory" title="Working directory where the agent runs. Leave blank to use Squid’s default directory; topic or task settings may override it." />
             </fieldset>
             <button type="submit" class="agent-save-btn" aria-label="Save agent" title="Save agent" data-btn="primary">
               <span class="agent-save-label">Save</span>
@@ -1132,6 +1174,7 @@
   <div id="app-tooltip"></div>
   <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.4/dist/chart.umd.min.js"></script>
   <script src="flow-lang.js?v=20261212-387"></script>
-  <script src="app.js?v=20261230-655"></script>
+  <script src="desktop.js?v=20261230-706"></script>
+  <script src="app.js?v=20261230-706"></script>
 </body>
 </html>

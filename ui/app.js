@@ -772,6 +772,7 @@ function switchView(name) {
   if (currentView === 'files' && name !== 'files') {
     fileViewerLoads.get(document.querySelector('#view-files > #file-modal-box'))?.abort();
   }
+  if (name !== 'chat') window.desktopPreview?.close();
   document.querySelectorAll('.view').forEach(v => v.classList.remove('active'));
   document.getElementById('view-' + name).classList.add('active');
   document.querySelectorAll('.nav-tab, .hmenu-item').forEach(btn => {
@@ -902,7 +903,7 @@ function initMobileViewNavigation() {
   let swipeStart = null;
   const EDGE_EXCLUSION = 24; // px from screen edge reserved for OS back-gesture; don't start our swipe there
   const ignoredSwipeTarget = target => !!target.closest(
-    'input, textarea, select, button, a, [contenteditable="true"], .cm-editor, #input-area, #stats-content, #file-modal-breadcrumb, #file-modal-body, iframe'
+    'input, textarea, select, button, a, [contenteditable="true"], .cm-editor, #input-area, #stats-content, #file-modal-breadcrumb, #file-modal-body, #desktop-preview, iframe'
   );
 
   app.addEventListener('pointerdown', e => {
@@ -4563,6 +4564,7 @@ const SQUID_COMMANDS = [
   { name: 'bad',        desc: 'toggle marked bad responses only',                     args: false },
   { name: 'prompts',     desc: 'toggle user prompts only',                            args: false },
   { name: 'status',       desc: 'show active processes panel',                        args: false },
+  { name: 'desk',         desc: 'open Mac Screen Sharing',       args: false },
   { name: 'flows',        desc: 'show the Flows tab in the status popup',            args: false },
   { name: 'gh', desc: 'Repository GitHub accounts · /gh login to sign in', args: false },
   { name: 'login', desc: 'sign in to the selected agent', args: true },
@@ -4584,6 +4586,7 @@ function parseCommand(message) {
   if (/^bad$/i.test(t))          return { command: 'bad' };
   if (/^prompts$/i.test(t))      return { command: 'prompts' };
   if (/^status$/i.test(t))       return { command: 'status' };
+  if (/^desk$/i.test(t))         return { command: 'desk' };
   if (/^flows$/i.test(t))        return { command: 'flows' };
   if (/^help$/i.test(t))         return { command: 'help' };
   if (/^remote$/i.test(t))       return { command: 'remote' };
@@ -4612,6 +4615,16 @@ function parseCommand(message) {
 }
 
 async function handleCommand(cmd, topic, agent, adhoc = false, lookback = 0, opts = {}) {
+  if (cmd.command === 'desk') {
+    if (!window.desktopPreview?.enabled) {
+      reportComposerError('Desktop control is unavailable on this connection.');
+    } else if (window.desktopPreview.inPopup) {
+      window.desktopPreview.retry();
+    } else {
+      toggleProcPopup('desktop');
+    }
+    return;
+  }
   if (cmd.command === 'status' || cmd.command === 'flows') {
     toggleProcPopup(cmd.command === 'flows' ? 'flows' : 'activity');
     return;
@@ -6050,7 +6063,7 @@ function closeEscSurfaces() {
   if (document.getElementById('topic-delete-modal')?.classList.contains('open')) { closeTopicDeleteModal(); return true; }
   if (document.getElementById('preset-name-modal')?.classList.contains('open')) { _closePresetNameModal(null); return true; }
   // Floating popup
-  if (procStatusPopup?.classList.contains('open')) { procStatusPopup.classList.remove('open'); return true; }
+  if (procStatusPopup?.classList.contains('open')) { closeProcPopup(); return true; }
   // Search overlay
   if (acOpen) {
     const restoreComposerFocus = acEl.contains(document.activeElement);
@@ -11315,6 +11328,7 @@ const realtimeV1 = (() => {
       }
       armHeartbeat();
       if (frame.type === 'hello') {
+        globalThis.desktopPreview?.available(frame.payload?.desktop_control === true);
         subscribe(needsSnapshot);
         needsSnapshot = false;
       }
@@ -13859,7 +13873,7 @@ function initQuota() {
     display.addEventListener('click', event => {
       if (!display.classList.contains('error')) return;
       event.stopImmediatePropagation();
-      procStatusPopup.classList.remove('open');
+      closeProcPopup();
       document.querySelectorAll('#codex-creds-popup, #cursor-creds-popup, #balance-max-popup')
         .forEach(popup => popup.classList.remove('open'));
       const guide = document.getElementById('claude-meter-guide');
@@ -16188,7 +16202,19 @@ function renderProcFlows() {
   return sections || '<div class="proc-status-empty">No active flows.</div>';
 }
 
+function closeProcPopup() {
+  procStatusPopup.classList.remove('open');
+  if (procPopupView === 'desktop') {
+    procPopupView = 'activity';
+    window.desktopPreview.leave();
+  }
+}
+
 function renderProcPopup(processes, queued) {
+  // Polling must leave the live canvas, gestures and socket intact.
+  if (procPopupView === 'desktop' && window.desktopPreview.inPopup) return;
+  if (procPopupView !== 'desktop') window.desktopPreview?.leave();
+
   const focused = document.activeElement;
   const focusSelector = procStatusPopup.contains(focused)
     ? focused.dataset.procView ? `[data-proc-view="${focused.dataset.procView}"]`
@@ -16200,16 +16226,18 @@ function renderProcPopup(processes, queued) {
     <div class="proc-popup-views" role="group" aria-label="Status views">
       <button type="button" data-proc-view="activity" aria-pressed="${procPopupView === 'activity'}">Status</button>
       <button type="button" data-proc-view="flows" aria-pressed="${procPopupView === 'flows'}">Flows</button>
+      ${window.desktopPreview?.enabled && currentView === 'chat' ? `<button type="button" data-proc-view="desktop" aria-pressed="${procPopupView === 'desktop'}"><span class="material-symbols-outlined" aria-hidden="true">desktop_windows</span> Desktop</button>` : ''}
     </div>
     <button id="proc-popup-close" type="button"><span class="close-desktop">Esc</span><span class="close-mobile">✕</span></button>
   </div>`;
-  const body = procPopupView === 'flows' ? renderProcFlows() : renderProcActivity(processes, queued);
+  const body = procPopupView === 'desktop' ? '' : procPopupView === 'flows' ? renderProcFlows() : renderProcActivity(processes, queued);
   // Polling replaces the rows even while a long route is being read.
   const offsets = new Map();
   for (const el of procStatusPopup.querySelectorAll('.proc-route-text')) {
     if (el.scrollLeft) offsets.set(el.dataset.routeKey + ':' + el.textContent, el.scrollLeft);
   }
   procStatusPopup.innerHTML = header + body;
+  if (procPopupView === 'desktop') window.desktopPreview.show(procStatusPopup, closeProcPopup);
   if (offsets.size) {
     for (const el of procStatusPopup.querySelectorAll('.proc-route-text')) {
       el.scrollLeft = offsets.get(el.dataset.routeKey + ':' + el.textContent) || 0;
@@ -16240,7 +16268,10 @@ function renderProcPopup(processes, queued) {
   procStatusPopup.querySelectorAll('[data-proc-view]').forEach(btn => {
     btn.addEventListener('click', e => {
       e.stopPropagation();
-      if (procPopupView === btn.dataset.procView) return;
+      if (procPopupView === btn.dataset.procView) {
+        if (procPopupView === 'desktop') window.desktopPreview.retry();
+        return;
+      }
       if (btn.dataset.procView === 'flows') {
         procStatusPopup.style.setProperty('--status-width', getComputedStyle(procStatusPopup).width);
       } else {
@@ -16248,14 +16279,14 @@ function renderProcPopup(processes, queued) {
       }
       procPopupView = btn.dataset.procView;
       if (procPopupView === 'flows') refreshFlowStatus();
-      else refreshStatusAgyQuota();
+      else if (procPopupView === 'activity') refreshStatusAgyQuota();
       renderProcPopup(cachedProcRows, cachedQueueRows);
     });
   });
   procStatusPopup.querySelectorAll('.quota-setup-btn[data-popup]').forEach(btn => {
     btn.addEventListener('click', e => {
       e.stopPropagation();
-      procStatusPopup.classList.remove('open');
+      closeProcPopup();
       if (btn.dataset.popup === 'quota-creds-popup') showClaudeWebMeterSetup();
       document.getElementById(btn.dataset.popup)?.classList.add('open');
     });
@@ -16265,7 +16296,7 @@ function renderProcPopup(processes, queued) {
       e.stopPropagation();
       const provider = btn.dataset.provider;
       if (btn.dataset.recovery === 'true') {
-        procStatusPopup.classList.remove('open');
+        closeProcPopup();
         openQuotaMeterGuide(provider);
         return;
       }
@@ -16320,7 +16351,7 @@ function renderProcPopup(processes, queued) {
   procStatusPopup.querySelectorAll('.proc-watch-job, .proc-flow-link').forEach(btn => {
     btn.addEventListener('click', e => {
       e.stopPropagation();
-      procStatusPopup.classList.remove('open');
+      closeProcPopup();
       jumpToStatusMessage(Number(btn.dataset.msgid));
     });
   });
@@ -16385,7 +16416,7 @@ function renderProcPopup(processes, queued) {
     if (!Number.isFinite(msgId)) return;
     row.addEventListener('click', e => {
       if (e.target.closest('button')) return;
-      procStatusPopup.classList.remove('open');
+      closeProcPopup();
       jumpToStatusMessage(msgId);
     });
   });
@@ -16413,7 +16444,7 @@ function renderProcPopup(processes, queued) {
 
   document.getElementById('proc-popup-close').addEventListener('click', e => {
     e.stopPropagation();
-    procStatusPopup.classList.remove('open');
+    closeProcPopup();
   });
 }
 
@@ -16435,6 +16466,7 @@ function toggleProcPopup(view = null) {
   document.querySelectorAll('#quota-creds-popup, #codex-creds-popup, #cursor-creds-popup, #balance-max-popup').forEach(popup => popup.classList.remove('open'));
   const show = view != null && view !== procPopupView;
   const open = procStatusPopup.classList.toggle('open', show || !procStatusPopup.classList.contains('open'));
+  if (!open) closeProcPopup();
   if (open) {
     procPopupOpenedAt = Date.now();
     procStatusPopup.style.removeProperty('--status-width');
@@ -23466,10 +23498,10 @@ document.addEventListener('click', e => {
     statsTurnPopup._forStatsTurnsEl = null;
   }
   if (
-    !procStatusPopup.contains(e.target) && e.target !== procStatusBtn && !procStatusBtn.contains(e.target)
+    !clickPath.includes(document.getElementById('desktop-preview')) && !clickPath.includes(procStatusPopup) && e.target !== procStatusBtn && !procStatusBtn.contains(e.target)
     && Date.now() - procPopupOpenedAt > 300
   ) {
-    procStatusPopup.classList.remove('open');
+    closeProcPopup();
   }
 });
 // ── file viewer ───────────────────────────────────────────────────────────────

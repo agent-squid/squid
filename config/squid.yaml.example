@@ -8,6 +8,9 @@ server:
   # config editor.
   host: "127.0.0.1"
   port: 8000
+  # Allow directly paired browsers to connect to local macOS Screen Sharing.
+  # Grants access to attempt full remote control. Restrict allowed users on the Mac.
+  # desktop_control: false  # Optional opt-out on macOS
 
 agent:
   first_byte_timeout: 600

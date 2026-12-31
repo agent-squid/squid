@@ -403,6 +403,70 @@ Useful for hitting a local model server from your phone or another machine
 on the tailnet without exposing it to the public internet or opening a
 router port.
 
+### Mac Screen Sharing
+
+Desktop is available by default on macOS. It lets **every directly paired browser**
+connect to the Mac’s Screen Sharing service and attempt full desktop control.
+Only pair browsers you trust. Shore-only sessions cannot use it.
+
+1. On the Mac, open **System Settings → General → Sharing → Screen Sharing**.
+   Turn it on and limit access to the Mac accounts you intend to use.
+   Use Mac account authentication. Leave the separate legacy VNC password disabled.
+   Screen Sharing also listens outside Squid, so restrict network access and
+   never forward port 5900 to the internet.
+2. From a directly paired browser over HTTPS (or localhost), type `/desk`
+   in chat or open **Status → Desktop**. Sign in with the Mac account’s
+   short username and password. After sign-in, this browser remembers the
+   username. Squid never saves the password.
+
+On a multi-monitor Mac, choose **All** or a single display in the Desktop
+toolbar. Squid remembers your choice and requests updates for the visible
+region to reduce network traffic. If Squid can’t match the shared desktop
+to the Mac’s display layout, it shows the full desktop.
+
+Sessions start in **view-only** mode. Drag with one finger to pan or use
+the mouse wheel to zoom. In either mode, pinch to zoom, drag with two
+fingers to pan, or tap **Reset zoom and position**.
+
+In **Control** mode, drag one finger to position the pointer. Lift your
+finger, then tap near the pointer to click or hold there for at least
+0.6 seconds to right-click. To type, click in the Mac text field first,
+then open the keyboard. Your draft stays on your device until you send it.
+
+| Action | With a draft | With an empty draft |
+| --- | --- | --- |
+| Phone keyboard **Send** | Send text only | Press Enter on the Mac |
+| Desktop **Enter** | Send text, then press Enter | Press Enter on the Mac |
+| Desktop **Backspace** | Edit the draft | Press Backspace on the Mac |
+
+**Expand** fills the window. **Pin** keeps Desktop above chat when you
+dismiss the popup. Hiding Desktop or backgrounding the tab switches the
+live session to view-only. Reopen it in the same tab within an hour to
+resume while the connection stays live.
+
+After a network drop, the tab retries automatically for up to 30 minutes.
+After a reload or app restart, open **Desktop** within that window using
+the same paired browser. Squid keeps only the most recently disconnected
+session for that pairing and resumes in view-only mode. A Squid server
+restart, expired session, or unusually large unfinished screen update
+can require a new sign-in.
+
+Use **Disconnect** (the unplug icon) to end the live session and clear
+any saved connection for that pairing. Other active tabs stay connected.
+If you’re offline, the server releases the connection when the 30-minute
+window expires. Disconnecting does not lock the Mac.
+
+If connection fails, check that the Mac is awake, Screen Sharing is enabled,
+and your account has access, then select **Retry**. The Squid host must
+already be running. Desktop cannot wake a sleeping host or unlock FileVault
+before startup. Only the shared desktop is available, with no app picker.
+To disable the bridge, set `desktop_control: false` under `server:` in
+`~/.squid/squid.yaml` and restart Squid.
+Turn off macOS Screen Sharing separately if you no longer use it.
+
+The [noVNC 1.7.0 source](ui/vendor/novnc-1.7.0/core/rfb.js) ships unminified
+with Squid under [its own licenses](ui/vendor/novnc-1.7.0/LICENSE.txt).
+
 ## How Squid Is Different
 
 Squid is not another general AI chat app. Open WebUI and LibreChat are broad self-hosted chat platforms for many providers, RAG, plugins, users, memory, and web search.
