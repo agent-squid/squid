@@ -1,7 +1,7 @@
 """Measure outgoing VNC payloads after WebSocket compression."""
 
 from uvicorn.protocols.websockets.auto import AutoWebSocketsProtocol
-from websockets.frames import OP_BINARY
+from websockets.frames import Opcode
 
 VNC_PATH = "/ws/desktop/vnc"
 
@@ -11,7 +11,7 @@ class _PayloadMeter:
     total = 0
 
     def encode(self, frame):
-        if frame.opcode == OP_BINARY:
+        if frame.opcode == Opcode.BINARY:
             self.total += len(frame.data)
         return frame
 

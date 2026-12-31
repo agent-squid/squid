@@ -11,7 +11,7 @@ import struct
 import time
 
 from websockets.extensions.permessage_deflate import PerMessageDeflate
-from websockets.frames import Frame, OP_BINARY
+from websockets.frames import Frame, Opcode
 
 from agent.desktop_scale import DesktopScale
 
@@ -54,7 +54,7 @@ def replay(data, step, level):
                 if step > 1:
                     part = scaler.feed(part)
                 if part:
-                    size = len(encoder.encode(Frame(OP_BINARY, part)).data)
+                    size = len(encoder.encode(Frame(Opcode.BINARY, part)).data)
                     chunks.append((time.perf_counter() - start, size))
             yield kind, time.thread_time() - cpu, chunks
 
