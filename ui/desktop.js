@@ -253,6 +253,11 @@ function desktopClient(RFB, afterInput) {
       return result;
     }
 
+    _handleMouseMove(x, y) {
+      super._handleMouseMove(x, y);
+      if (!this.viewOnly && !this._mouseButtonMask) afterInput?.();
+    }
+
     _handleMouseButton(x, y, mask) {
       if (mask && !this.viewOnly) this._streamStats?.input();
       const released = !this.viewOnly && !mask && (this._mouseButtonMask & 7);
@@ -613,8 +618,12 @@ window.desktopPreview = (() => {
       // Resting a finger near the target must not move it or introduce tap jitter.
       x = tap.startX + (tap.moved ? e.clientX - box.left - tap.x : 0);
       y = tap.startY + (tap.moved ? e.clientY - box.top - tap.y : 0);
-      x = Math.max(left, Math.min(right - 1, x));
-      y = Math.max(top, Math.min(bottom - 1, y));
+      // A CSS pixel can span several remote pixels on a phone.
+      // Aim inside the final pixel so fractional layout rounding cannot
+      // push noVNC's integer coordinate into the preceding pixel.
+      const inset = Math.min(1, (connection.client._display?.scale || 1) / 2);
+      x = Math.max(left, Math.min(right - inset, x));
+      y = Math.max(top, Math.min(bottom - inset, y));
       pointer = { x: (x - frame.left) / frame.width, y: (y - frame.top) / frame.height };
     }
     cursor.style.left = x - box.left + 'px';
@@ -732,6 +741,15 @@ window.desktopPreview = (() => {
   function label(name, title) {
     el(name).title = title;
     el(name).setAttribute('aria-label', title);
+  }
+  const pinKey = 'squid.desktop.pinned';
+  function setPinned(value) {
+    pinned = value;
+    try {
+      if (value) sessionStorage.setItem(pinKey, '1');
+      else sessionStorage.removeItem(pinKey);
+    } catch {}
+    updatePin();
   }
   function updatePin() {
     label('pin', pinned ? 'Unpin desktop' : 'Pin desktop');
@@ -1008,7 +1026,7 @@ window.desktopPreview = (() => {
     if (!pinned) hide();
   }
   function hide() {
-    pinned = false;
+    setPinned(false);
     if (dismiss) dismiss();
     else {
       panel.hidden = true;
@@ -1018,15 +1036,14 @@ window.desktopPreview = (() => {
     }
   }
   function stop() {
-    pinned = false;
+    setPinned(false);
     if (dismiss) dismiss();
     close();
   }
   el('disconnect').onclick = stop;
   el('pin').onclick = () => {
     const follow = isAtBottom();
-    pinned = !pinned;
-    updatePin();
+    setPinned(!pinned);
     if (!pinned) {
       expand(false);
       if (!popup) toggleProcPopup('desktop');
@@ -1044,7 +1061,12 @@ window.desktopPreview = (() => {
   });
   window.addEventListener('pagehide', () => {
     connection?.socket?.detach();
-    stop();
+    close();
+  });
+  // A back/forward cache restore retains the capability and panel placement,
+  // but pagehide detached the old connection.
+  window.addEventListener('pageshow', e => {
+    if (e.persisted && enabled && (pinned || popup) && !connection) open();
   });
   document.addEventListener('keydown', e => { if (e.key === 'Escape' && !panel.hidden) expand(false); });
   close();
@@ -1056,11 +1078,19 @@ window.desktopPreview = (() => {
     get enabled() { return enabled; },
     get inPopup() { return !!popup; },
     available(value) {
+      const newlyEnabled = value && !enabled;
       enabled = value;
       const button = document.getElementById('proc-status');
       button.title = value ? 'Status, Flows & Desktop' : 'Status & Flows';
       button.setAttribute('aria-label', button.title);
       if (!value) stop();
+      else if (newlyEnabled && !popup && !connection) {
+        try { pinned = sessionStorage.getItem(pinKey) === '1'; } catch {}
+        if (pinned) {
+          place();
+          open();
+        }
+      }
     },
     show(container, onDismiss) {
       if (!enabled || popup) return;

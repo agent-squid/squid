@@ -3,7 +3,7 @@ const assert = require('node:assert/strict');
 const vm = require('node:vm');
 const source = require('node:fs').readFileSync('ui/desktop.js', 'utf8');
 
-function setup() {
+function setup(sessionStorage = new Map(), showPopup = true) {
   const elements = {};
   const element = id => elements[id] ||= {
     style: {}, classList: { toggle(_, value) { this.on = value; }, contains() { return this.on; } },
@@ -28,10 +28,11 @@ function setup() {
     blur() {}
     sendCredentials(value) { this.credentials = value; }
     sendKey(value) { this.key = value; }
+    _handleMouseMove(x, y) { this.move = [x, y]; }
     _handleMouseButton(x, y, mask) { this._mouseButtonMask = mask; }
   }
   const document = { body: element('body'), getElementById: element, addEventListener(k, fn) { this[k] = fn; } };
-  const window = { isSecureContext: true, addEventListener() {} };
+  const window = { isSecureContext: true, addEventListener(k, fn) { this[k] = fn; } };
   let timer, now = 1;
   for (const id of ['pin', 'expand']) element('desktop-' + id).parentElement = element('actions');
   element('desktop-close').parentElement = element('actions');
@@ -40,6 +41,7 @@ function setup() {
     Date: { now: () => now }, performance: { now: () => now },
     setTimeout(fn, ms) { timer = { fn, ms }; return timer; },
     clearTimeout(id) { if (timer === id) timer = null; },
+    sessionStorage: { getItem: k => sessionStorage.get(k), setItem: (k, v) => sessionStorage.set(k, v), removeItem: k => sessionStorage.delete(k) },
     localStorage: { getItem(key) { return this[key]; }, setItem(key, value) { this[key] = value; } }, window, document, URL, location: new URL('https://test/'), RFB,
     queueMicrotask, Uint8Array,
     WebSocket: class {
@@ -53,10 +55,54 @@ function setup() {
   vm.runInContext(source.replace(/await import\(.*?\)/, 'await ({ default: globalThis.RFB })'), context);
   const preview = window.desktopPreview, popup = element('proc-status-popup');
   preview.available(true);
-  preview.show(popup, preview.leave);
+  if (showPopup) preview.show(popup, preview.leave);
   return { transports, get timer() { return timer; }, advance(ms) { now += ms; }, get socket() { return socket; }, document, preview, popup, element, context,
     async frame() { await Promise.resolve(); socket.connect(); } };
 }
+
+test('refresh restores a pinned desktop in view-only mode until closed', async () => {
+  const storage = new Map();
+  const first = setup(storage);
+  await first.frame();
+  first.element('desktop-pin').onclick();
+  first.element('desktop-control').onclick();
+  first.context.window.pagehide();
+  const next = setup(storage, false);
+  await next.frame();
+  assert.equal(next.element('desktop-preview').parentElement, next.element('view-chat'));
+  assert.equal(next.element('desktop-preview').hidden, false);
+  assert.equal(next.socket.viewOnly, true);
+  next.element('desktop-close').onclick();
+  const closed = setup(storage, false);
+  await Promise.resolve();
+  assert.equal(closed.socket, undefined);
+});
+
+test('cached pages reconnect only visible Desktop panels and never restore control', async () => {
+  for (const mode of ['popup', 'pinned', 'closed']) {
+    const env = setup();
+    await env.frame();
+    const { element, context, socket, transports } = env;
+    if (mode === 'pinned') element('desktop-pin').onclick();
+    element('desktop-control').onclick();
+    if (mode === 'closed') element('desktop-close').onclick();
+    context.window.pagehide();
+    context.window.pageshow({ persisted: true });
+    env.preview.available(true);
+    await Promise.resolve();
+    if (mode === 'closed') {
+      assert.equal(transports.length, 1);
+      assert.equal(element('desktop-preview').hidden, true);
+      continue;
+    }
+    assert.equal(transports.length, 2);
+    assert.notEqual(env.socket, socket);
+    await env.frame();
+    assert.equal(env.socket.viewOnly, true);
+    assert.equal(element('desktop-preview').hidden, false);
+    assert.equal(env.preview.inPopup, mode === 'popup');
+  }
+});
 
 test('Mac authentication, view-only start, control and background timeout', async () => {
   const env = setup();
@@ -693,16 +739,34 @@ test('touch aims above the finger, preserves zoom and cancels clicks on pinch', 
   pan.onpointerup(touch(300, 190));
   assert.equal(element('desktop-cursor').style.top, '130px');
   pan.onpointerdown(touch(280, 100));
+  socket._display = { scale: 0.25 };
   pan.onpointermove(touch(300, 190));
+  assert.deepEqual(moves.at(-1), [310, 199.875]);
   pan.onpointerup(touch(300, 190));
   assert.equal(clicks.length, 6);
-  assert.equal(element('desktop-cursor').style.top, '199px');
-  pan.onpointerdown(touch(310, 160));
-  pan.onpointerup(touch(312, 162));
-  assert.deepEqual(clicks.slice(-2), [[310,199,1],[310,199,0]]);
+  assert.equal(element('desktop-cursor').style.top, '199.875px');
+  pan.onpointerdown(touch(310, 165));
+  pan.onpointerup(touch(312, 167));
+  assert.deepEqual(clicks.slice(-2), [[310,199.875,1],[310,199.875,0]]);
   assert.equal(element('desktop-cursor').hidden, false);
   element('desktop-control').onclick();
   assert.equal(element('desktop-cursor').hidden, true);
+});
+
+test('hover retries a missing repaint without clicking', async () => {
+  const env = setup();
+  await env.frame();
+  const { socket, element } = env;
+  element('desktop-control').onclick();
+  let requests = 0;
+  socket._requestFreshFrame = () => requests++;
+  socket.options.streamStats.bytes = 100;
+  socket._handleMouseMove(90, 60);
+  assert.deepEqual(socket.move, [90, 60]);
+  env.advance(env.timer.ms);
+  env.timer.fn();
+  assert.equal(requests, 1);
+  assert.ok(!socket._mouseButtonMask);
 });
 
 test('click recovery requests pixels once unless a new visible frame arrived', async () => {
