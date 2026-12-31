@@ -537,6 +537,37 @@ test('cart clicks stay inside the panel after the clicked row is replaced', () =
   assert.equal(closeCount, 1);
 });
 
+test('remote screen mouse capture does not dismiss the desktop popup', () => {
+  const start = source.indexOf('let desktopScreenPointerDown = false;');
+  const end = source.indexOf('// ── file viewer', start);
+  assert.ok(start >= 0 && end > start);
+  const screen = {}, preview = {}, popup = {}, button = { contains: () => false };
+  const handlers = {};
+  let closed = 0;
+  vm.runInNewContext(source.slice(start, end), {
+    document: {
+      addEventListener: (name, fn) => { handlers[name] = fn; },
+      getElementById: id => ({ 'desktop-screen': screen, 'desktop-preview': preview })[id] || null,
+    },
+    acEl: { contains: () => true }, topicChipEl: {}, input: {},
+    pinPanel: {}, pinBtn: {}, closePinPanel() {},
+    procStatusPopup: popup, procStatusBtn: button, procPopupOpenedAt: 0,
+    closeProcPopup() { closed++; }, Date,
+  });
+  const outside = { closest: () => null };
+  handlers.pointerdown({ composedPath: () => [screen, preview, popup] });
+  handlers.click({ target: outside, detail: 1, composedPath: () => [outside] });
+  assert.equal(closed, 0);
+  handlers.pointerdown({ composedPath: () => [outside] });
+  handlers.click({ target: outside, detail: 1, composedPath: () => [outside] });
+  assert.equal(closed, 1);
+  // A click stopped by noVNC can leave a pending pointer down. Keyboard
+  // activation must still dismiss the popup without a new pointer event.
+  handlers.pointerdown({ composedPath: () => [screen, preview, popup] });
+  handlers.click({ target: outside, detail: 0, composedPath: () => [outside] });
+  assert.equal(closed, 2);
+});
+
 test('late success consumes the override and shows reported context even after completion', () => {
   const helperStart = source.indexOf('  let reportedContextIds;');
   const helperEnd = source.indexOf('  function markSessionContextDelivered(', helperStart);

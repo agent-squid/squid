@@ -179,13 +179,18 @@ function desktopClient(RFB, afterInput) {
     }
 
     _refreshCursor() {
-      // noVNC attaches its touch fallback to body, outside the preview.
-      // Leave that canvas empty and use the stage ring or native mouse.
-      if (this._cursor?._canvas?.parentNode === document.body) {
-        this._canvas.style.cursor = 'auto';
-        return;
+      // The body-level touch fallback belongs outside the preview; touch uses
+      // the stage indicator. Use a system pointer for transparent cursors.
+      const pixels = this._cursorImage?.rgbaPixels;
+      let visible = false;
+      for (let i = 3; pixels && i < pixels.length; i += 4) {
+        if (pixels[i]) { visible = true; break; }
       }
-      super._refreshCursor();
+      if (visible && this._cursor?._canvas?.parentNode !== document.body) {
+        super._refreshCursor();
+      } else if (this._canvas) {
+        this._canvas.style.cursor = 'default';
+      }
     }
 
     sendKey(keysym, code, down) {

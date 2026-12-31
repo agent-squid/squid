@@ -713,19 +713,25 @@ test('click recovery requests pixels once unless a new visible frame arrived', a
   assert.equal(requests, 1);
 });
 
-test('Desktop skips the body-level noVNC cursor but keeps native cursor updates', () => {
+test('Desktop uses remote cursor shapes when visible and a system pointer otherwise', () => {
   const { desktopClient, document } = setup().context;
   let paints = 0;
   const Client = desktopClient(class { _refreshCursor() { paints++; } });
   const client = new Client();
   client._canvas = { style: { cursor: 'none' } };
   client._cursor = { _canvas: { parentNode: document.body } };
+  client._cursorImage = { rgbaPixels: [0, 0, 0, 255] };
   client._refreshCursor();
   client._refreshCursor();
   assert.equal(paints, 0);
-  assert.equal(client._canvas.style.cursor, 'auto');
+  assert.equal(client._canvas.style.cursor, 'default');
   client._cursor._canvas.parentNode = null;
+  client._canvas.style.cursor = 'none';
   client._refreshCursor();
+  assert.equal(paints, 1);
+  client._cursorImage.rgbaPixels = [0, 0, 0, 0];
+  client._refreshCursor();
+  assert.equal(client._canvas.style.cursor, 'default');
   assert.equal(paints, 1);
 });
 

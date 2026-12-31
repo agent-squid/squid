@@ -23474,6 +23474,10 @@ document.addEventListener('keydown', e => {
     e.preventDefault();
   }
 });
+let desktopScreenPointerDown = false;
+document.addEventListener('pointerdown', e => {
+  desktopScreenPointerDown = e.composedPath().includes(document.getElementById('desktop-screen'));
+}, true);
 document.addEventListener('click', e => {
   if (!acEl.contains(e.target) && e.target !== input && !topicChipEl.contains(e.target)) {
     hideAutocomplete();
@@ -23498,11 +23502,12 @@ document.addEventListener('click', e => {
     statsTurnPopup._forStatsTurnsEl = null;
   }
   if (
-    !clickPath.includes(document.getElementById('desktop-preview')) && !clickPath.includes(procStatusPopup) && e.target !== procStatusBtn && !procStatusBtn.contains(e.target)
+    !(desktopScreenPointerDown && e.detail !== 0) && !clickPath.includes(document.getElementById('desktop-preview')) && !clickPath.includes(procStatusPopup) && e.target !== procStatusBtn && !procStatusBtn.contains(e.target)
     && Date.now() - procPopupOpenedAt > 300
   ) {
     closeProcPopup();
   }
+  desktopScreenPointerDown = false;
 });
 // ── file viewer ───────────────────────────────────────────────────────────────
 
