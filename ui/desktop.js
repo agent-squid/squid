@@ -95,16 +95,15 @@ function desktopGestures(stage, pan, screen, reset, aspect, changed, aim) {
   for (const type of ['pointerdown', 'pointermove', 'pointerup', 'pointercancel', 'lostpointercapture']) {
     stage.addEventListener(type, e => {
       if (!pan.hidden || e.pointerType !== 'touch') return;
+      e.stopPropagation();
       e.preventDefault();
       pan['on' + type](e);
     }, true);
   }
   for (const type of ['touchstart', 'touchmove', 'touchend', 'touchcancel']) {
     stage.addEventListener(type, e => {
-      if (!pan.hidden) {
-        e.stopPropagation();
-        if (e.cancelable) e.preventDefault();
-      }
+      e.stopPropagation();
+      if (e.cancelable) e.preventDefault();
     }, { capture: true, passive: false });
   }
   pan.onwheel = e => {

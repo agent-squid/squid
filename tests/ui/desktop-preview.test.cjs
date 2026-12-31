@@ -12,7 +12,7 @@ function setup() {
     before(...children) {
       for (const child of children) child.parentElement = id === 'messages' ? element('view-chat') : this.parentElement;
     },
-    addEventListener() {}, setAttribute() {}, setPointerCapture() {}, focus() {}, reset() {}, replaceChildren() {},
+    listeners: {}, addEventListener(type, fn) { this.listeners[type] = fn; }, setAttribute() {}, setPointerCapture() {}, focus() {}, reset() {}, replaceChildren() {},
     getBoundingClientRect: () => ({ left: 0, top: 0 }),
     clientWidth: 400, clientHeight: 200,
   };
@@ -631,7 +631,8 @@ test('touch aims above the finger, preserves zoom and cancels clicks on pinch', 
     el.getBoundingClientRect = () => ({ left: 10, top: 20, right: 410, bottom: 220, width: 400, height: 200 });
   }
   const clicks = [];
-  socket._handleMouseMove = () => {};
+  const moves = [];
+  socket._handleMouseMove = (...args) => moves.push(args);
   socket._handleMouseButton = (...args) => clicks.push(args);
   element('desktop-cursor').animate = () => ({ cancel() {} });
   const event = { button: 0, pointerId: 1, clientX: 100, clientY: 120, timeStamp: 0 };
@@ -644,7 +645,14 @@ test('touch aims above the finger, preserves zoom and cancels clicks on pinch', 
   assert.equal(element('desktop-view').style.width, width);
   element('desktop-control').onclick();
   stage.setPointerCapture = () => {};
-  pan.onpointerdown(event);
+  for (const type of ['touchstart', 'touchmove', 'touchend', 'touchcancel', 'pointerdown']) {
+    let stopped = false, prevented = false;
+    stage.listeners[type]({ ...event, pointerType: 'touch', cancelable: true,
+      stopPropagation() { stopped = true; }, preventDefault() { prevented = true; } });
+    assert.ok(stopped && prevented, type);
+  }
+  stage.listeners.pointermove({ pointerType: 'mouse' });
+  assert.deepEqual(moves, [[90, 60]]);
   pan.onpointerup(event);
   assert.equal(clicks.length, 0);
   assert.equal(element('desktop-cursor').style.top, '60px');
