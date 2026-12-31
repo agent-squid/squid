@@ -10,6 +10,7 @@ squid.db
 tests/e2e/node_modules
 tests/e2e/playwright-report/
 tests/e2e/test-results/
+/test-results/
 context/journals/
 context/topics/*
 !context/topics/default
