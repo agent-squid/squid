@@ -662,14 +662,16 @@ def _rename_in_yaml(content: str, name: str) -> str:
         node = values[0]
         updated = content[:node.start_mark.index] + encoded + content[node.end_mark.index:]
     elif root.flow_style:
-        i = root.start_mark.index + 1
+        i = content.index("{", root.start_mark.index, root.end_mark.index) + 1
         updated = content[:i] + "app_name: " + encoded + (", " if root.value else "") + content[i:]
     else:
-        i = root.end_mark.index
-        prefix = content[:i]
-        if not prefix.endswith("\n"):
-            prefix += "\n"
-        updated = prefix + " " * root.start_mark.column + "app_name: " + encoded + "\n" + content[i:]
+        mark = next(token.start_mark for token in yaml.scan(content, Loader=yaml.SafeLoader)
+                    if isinstance(token, yaml.KeyToken))
+        line_start = mark.index - mark.column
+        if content[line_start:mark.index].strip():
+            updated = content[:mark.index] + "app_name: " + encoded + "\n" + " " * root.start_mark.column + content[mark.index:]
+        else:
+            updated = content[:line_start] + " " * mark.column + "app_name: " + encoded + "\n" + content[line_start:]
     expected = yaml.safe_load(content)
     expected["app_name"] = name
     if yaml.safe_load(updated) != expected:

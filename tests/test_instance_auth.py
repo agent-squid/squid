@@ -217,7 +217,7 @@ def test_instance_app_name(tmp_path, monkeypatch):
     assert public.put(path, json={"name": "Other"}).status_code == 401
     assert owner.put(path, json={"name": "X" * 11}).status_code == 422
     assert owner.put(path, json={"name": "Squid Work"}).status_code == 200
-    assert original in path_yaml.read_text()
+    assert path_yaml.read_text() == '# Keep this comment\napp_name: "Squid Work"\nserver:\n  port: 1234  # port\n'
     assert server.yaml.safe_load(path_yaml.read_text())["app_name"] == "Squid Work"
     manifest = public.get("/manifest.webmanifest").json()
     assert manifest["name"] == manifest["short_name"] == "Squid Work"
@@ -226,3 +226,15 @@ def test_instance_app_name(tmp_path, monkeypatch):
     assert owner.put(path, json={"name": ""}).json()["app_name"] == "AgentSquid"
     assert path_yaml.read_text().count("app_name:") == 1
     assert public.get("/manifest.webmanifest").json()["name"] == "AgentSquid"
+
+
+def test_app_name_insertion_with_root_yaml_properties():
+    from agent.server import _rename_in_yaml
+    import yaml
+
+    for content in ('&root\nserver: {}\n', '!!map\nserver: {}\n',
+                    '&root server: {}\n', '&root {server: {}}\n',
+                    '---\n# header\nserver: {}\n', '? server\n: {}\n'):
+        updated = _rename_in_yaml(content, 'Squid')
+        assert list(yaml.safe_load(updated)) == ['app_name', 'server']
+        assert yaml.safe_load(updated)['server'] == {}
