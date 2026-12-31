@@ -2466,7 +2466,8 @@ def test_omitted_path_is_ineligible_for_revert(tmp_path, monkeypatch):
     }
 
 
-def test_get_messages_by_ids_includes_compact_gitdiff_context(tmp_path, monkeypatch):
+@pytest.mark.parametrize("remote", [False, True])
+def test_get_messages_by_ids_includes_compact_gitdiff_context(tmp_path, monkeypatch, remote):
     monkeypatch.setattr(stats_db, "_DB_PATH", tmp_path / "squid.db")
     stats_db.init_db()
 
@@ -2487,6 +2488,9 @@ def test_get_messages_by_ids_includes_compact_gitdiff_context(tmp_path, monkeypa
         ],
         "diff": "full diff should not be injected",
     }])
+    if remote:
+        from agent.remote_squid import _tool
+        context = json.dumps([_tool(json.loads(context)[0])])
     stats_db.update_assistant_message(
         assistant_id, "implemented", "session-1", "done", context=context,
     )

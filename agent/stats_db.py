@@ -2647,9 +2647,13 @@ def _gitdiff_context_summary(context: Optional[str]) -> str:
 
     blocks = []
     for tool in tools:
-        if not isinstance(tool, dict) or tool.get("name") != "GitDiff":
+        if not isinstance(tool, dict) or tool.get("name") not in ("GitDiff", "Remote GitDiff"):
             continue
-        files = [f for f in tool.get("files", []) if isinstance(f, dict) and f.get("path")]
+        if tool["name"] == "Remote GitDiff":
+            tool = tool.get("input")
+        if not isinstance(tool, dict) or not isinstance(tool.get("files"), list):
+            continue
+        files = [f for f in tool["files"] if isinstance(f, dict) and f.get("path")]
         if not files:
             continue
 
@@ -2665,7 +2669,7 @@ def _gitdiff_context_summary(context: Optional[str]) -> str:
         if repo:
             lines.append(f"Repo: {repo}")
         lines.append(f"Summary: {total}")
-        stat = (tool.get("stat") or "").strip()
+        stat = tool["stat"].strip() if isinstance(tool.get("stat"), str) else ""
         if stat:
             lines.extend(["Stat:", stat])
         lines.append("Files:")

@@ -858,12 +858,12 @@ test('remote composer gauge follows account mapping, remote color and token fall
   })).toBe('anthropic');
 });
 
-test('forwarded pins expand inside the context popup', async ({ page }) => {
+test('forwarded pins open the message viewer with read-only Markdown', async ({ page }) => {
   await mockApp(page);
   await page.goto('/');
   await page.evaluate(() => {
     const forwarded = { host: 'laptop', pins: [
-      { topic: 'plan', agent: 'codex', user: 'Check login', assistant: 'Use <button> then verify' },
+      { topic: 'plan', agent: 'codex', user: 'Check login', assistant: 'Use **login** <button> then verify\n\nChanged files from this response:\n<changed_files>\nFiles:\n- M login.js\n</changed_files>' },
     ] };
     document.querySelector('#messages').append(makeHistoryContextControl({
       topic: 'testing', agent: 'echo', prompt_context: JSON.stringify({ forwarded }),
@@ -872,12 +872,40 @@ test('forwarded pins expand inside the context popup', async ({ page }) => {
   await page.locator('#messages > .user-ctx').click();
   const popup = page.locator('#ctx-popup');
   await expect(popup).toContainText('laptop');
-  const summary = popup.locator('summary');
-  await expect(summary).toContainText('#plan@codex');
-  const answer = popup.getByText('Use <button> then verify', { exact: false });
-  await expect(answer).toBeHidden();
-  await summary.click();
-  await expect(answer).toBeVisible();
-  await summary.click();
-  await expect(answer).toBeHidden();
+  const pin = popup.locator('.ctx-popup-pin');
+  await expect(pin).toContainText('#plan@codex');
+  await pin.click();
+  await expect(popup).toBeHidden();
+  const viewer = page.locator('#msg-modal');
+  await expect(viewer).toBeVisible();
+  await expect(viewer.locator('#msg-modal-title')).toContainText('laptop');
+  await expect(viewer.locator('.history-prompt')).toContainText('Check login');
+  await expect(viewer.locator('strong')).toHaveText('login');
+  await expect(viewer.locator('pre')).toContainText('- M login.js');
+  await expect(viewer.locator('#msg-modal-body button, .user-ctx, .topic-tag.clickable')).toHaveCount(0);
+  await viewer.locator('#msg-modal-close').click();
+  await expect(viewer).toBeHidden();
+});
+
+test('late message and trace responses leave the current forwarded pin intact', async ({ page }) => {
+  await mockApp(page);
+  await page.goto('/');
+  await page.evaluate(async () => {
+    const original = window.fetch;
+    const pending = [];
+    window.fetch = (url, ...args) => String(url).startsWith('/chat/987/')
+      ? new Promise(resolve => pending.push(resolve)) : original(url, ...args);
+    try {
+      const message = openMsgModal(987);
+      const trace = openTraceModal(987);
+      await openMsgModal(null, { topic: 'plan', agent: 'codex', user: 'Check', assistant: 'Current pin' }, 'laptop');
+      pending[0](Response.json({ id: 987, prompt: 'Old', content: 'Old message' }));
+      pending[1](new Response(''));
+      await Promise.all([message, trace]);
+    } finally {
+      window.fetch = original;
+    }
+  });
+  await expect(page.locator('#msg-modal-title')).toContainText('laptop');
+  await expect(page.locator('#msg-modal-body')).toContainText('Current pin');
 });

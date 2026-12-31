@@ -1462,9 +1462,8 @@ body {
 .ctx-popup-inline { padding: 0.1rem 0; word-break: break-all; }
 .ctx-popup-divider { border-top: 1px solid #2a2a3a; margin: 0.3rem 0; }
 .ctx-popup-pin { display: flex; gap: 0.4rem; padding: 0.1rem 0; align-items: baseline; cursor: pointer; }
-.ctx-forwarded { overflow-wrap: anywhere; }
-.ctx-forwarded summary { cursor: pointer; }
-.ctx-forwarded > div { white-space: pre-wrap; margin-block: var(--space-sm); }
+button.ctx-popup-pin { width: 100%; background: none; border: 0; font: inherit; text-align: left; }
+.ctx-popup-pin[data-forwarded-index] .ctx-popup-tag { flex-shrink: 1; overflow-wrap: anywhere; }
 .ctx-popup-pin:hover .ctx-popup-preview { color: var(--text-muted); }
 .ctx-popup-tag { color: var(--accent-light); flex-shrink: 0; }
 .ctx-popup-preview { color: var(--text-lo); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }

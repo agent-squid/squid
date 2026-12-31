@@ -10573,7 +10573,7 @@ function makeHistoryContextControl(item, nativeShell) {
   return ctxSpan;
 }
 
-function appendHistoryItem(item, container) {
+function appendHistoryItem(item, container, { forwarded = false } = {}) {
   if (item.source === 'monitor') return appendMonitorItem(item, container);
   const lb = item.stats?.lookback ?? 0;
   const asstBubble = document.createElement('div');
@@ -10590,7 +10590,7 @@ function appendHistoryItem(item, container) {
   const asstHeader = document.createElement('div');
   asstHeader.className = 'response-header';
   const asstLabel = item.agent || item.backend;
-  const asstTag = makeTopicTag(item.topic || 'default', asstLabel, { displayTopic: item.display_topic, clickable: true, adhoc: item.loop_adhoc ?? !!item.adhoc, lookback: item.loop_lookback ?? lb, loopPass: item.loop_pass ?? 1, backend: item.backend || null, loopPasses: item.loop_passes });
+  const asstTag = makeTopicTag(item.topic || 'default', asstLabel, { displayTopic: item.display_topic, clickable: !forwarded, adhoc: item.loop_adhoc ?? !!item.adhoc, lookback: item.loop_lookback ?? lb, loopPass: item.loop_pass ?? 1, backend: item.backend || null, loopPasses: item.loop_passes });
   const asstHeaderText = document.createElement('span');
   asstHeaderText.className = 'response-header-text';
   asstHeaderText.appendChild(asstTag);
@@ -10599,8 +10599,8 @@ function appendHistoryItem(item, container) {
   asstHeaderText.appendChild(promptToggle);
   asstHeader.appendChild(asstHeaderText);
 
-  const ctxSpan = makeHistoryContextControl(item, nativeShell);
-  asstHeader.appendChild(ctxSpan);
+  const ctxSpan = forwarded ? null : makeHistoryContextControl(item, nativeShell);
+  if (ctxSpan) asstHeader.appendChild(ctxSpan);
 
   asstBubble.appendChild(asstHeader);
   asstBubble.appendChild(promptFullDiv);
@@ -10633,6 +10633,7 @@ function appendHistoryItem(item, container) {
     asstContent.innerHTML = `<span class="msg-error">${cancelledTurnLabel(item.content)}</span>`;
   } else {
     if (nativeShell) asstContent.textContent = shellResultOutput(item.content || '');
+    else if (forwarded) renderForwardedMarkdown(asstContent, item.content);
     else setAssistantMarkdown(asstContent, item.content || '');
   }
   asstBubble.appendChild(asstContent);
@@ -20659,15 +20660,12 @@ function showCtxPopup(spanEl) {
   if (!shell && forwarded?.pins.length) {
     if (html) html += '<div class="ctx-popup-divider"></div>';
     html += `<div class="ctx-popup-row"><span class="ctx-popup-key">forwarded pins</span><span class="ctx-popup-inline">${escapeHtml(forwarded.host)}</span></div>`;
-    for (const pin of forwarded.pins) {
-      html += `<details class="ctx-forwarded">
-        <summary><span class="ctx-popup-tag">#${escapeHtml(pin.topic)}@${escapeHtml(pin.agent)}</span> ${escapeHtml(truncate(pin.user, 60))}</summary>
-        <div><span class="ctx-popup-key">User</span>
-${escapeHtml(pin.user)}</div>
-        <div><span class="ctx-popup-key">Assistant</span>
-${escapeHtml(pin.assistant)}</div>
-      </details>`;
-    }
+    forwarded.pins.forEach((pin, index) => {
+      html += `<button type="button" class="ctx-popup-pin" data-forwarded-index="${index}">
+        <span class="ctx-popup-tag">#${escapeHtml(pin.topic)}@${escapeHtml(pin.agent)}</span>
+        <span class="ctx-popup-preview">${escapeHtml(truncate(pin.user || pin.assistant, 80))}</span>
+      </button>`;
+    });
   }
   if (attachedPaths.length) {
     if (html) html += '<div class="ctx-popup-divider"></div>';
@@ -20691,8 +20689,11 @@ ${escapeHtml(pin.assistant)}</div>
   popup.innerHTML = html;
   popup.classList.add('open');
 
-  popup.querySelectorAll('.ctx-forwarded').forEach(entry => {
-    entry.addEventListener('toggle', () => _positionCtxPopupNearAnchor(popup, spanEl));
+  popup.querySelectorAll('[data-forwarded-index]').forEach(row => {
+    row.addEventListener('click', () => {
+      _closeCtxPopup(popup);
+      openMsgModal(null, forwarded.pins[row.dataset.forwardedIndex], forwarded.host);
+    });
   });
 
   const flowStop = popup.querySelector('.ctx-flow-stop');
@@ -21009,19 +21010,51 @@ async function loadCtxSources(popup, spanEl, msgId) {
   }
 }
 
-async function openMsgModal(msgId) {
+function renderForwardedMarkdown(container, text) {
+  // Peer snapshots must never resolve source paths or load embedded HTML on this host.
+  const renderer = new marked.Renderer();
+  renderer.html = ({ text }) => escapeHtml(text);
+  renderer.image = ({ text }) => escapeHtml(text);
+  renderer.link = function (token) {
+    return /^https?:\/\//i.test(token.href)
+      ? marked.Renderer.prototype.link.call(this, token)
+      : this.parser.parseInline(token.tokens);
+  };
+  const parser = new marked.Marked({ renderer, gfm: true, breaks: true });
+  const [answer, ...changes] = text.split('\n\nChanged files from this response:\n<changed_files>\n');
+  container.innerHTML = parser.parse(escapeMarkdownTildes(answer));
+  for (const change of changes) {
+    const pre = document.createElement('pre');
+    pre.textContent = 'Changed files from this response:\n' + change.replace(/\n<\/changed_files>$/, '');
+    container.appendChild(pre);
+  }
+}
+
+async function openMsgModal(msgId, pin = null, host = '') {
   const modal = document.getElementById('msg-modal');
   const title = document.getElementById('msg-modal-title');
   const body  = document.getElementById('msg-modal-body');
+  if (pin) {
+    title.textContent = `Forwarded pin · ${host}`;
+    body.replaceChildren();
+    appendHistoryItem({ topic: pin.topic, agent: pin.agent, prompt: pin.user, content: pin.assistant },
+      body, { forwarded: true });
+    modal.classList.add('open');
+    return;
+  }
   title.textContent = `Message #${msgId}`;
+  // Every viewer replaces the title node, even when reopening the same message.
+  const requestTitle = title.firstChild;
   body.innerHTML = '<div class="ctx-popup-row" style="padding:1rem"><span class="ctx-popup-key">Loading…</span></div>';
   modal.classList.add('open');
   try {
     const msg = await fetch(`/chat/${msgId}/status`).then(r => r.json());
-    title.textContent = `Message #${msgId} · #${msg.topic || ''}${msg.agent ? ' @' + msg.agent : ''}`;
+    if (title.firstChild !== requestTitle) return;
     body.innerHTML = '';
     appendHistoryItem(msg, body);
+    title.textContent = `Message #${msgId} · #${msg.topic || ''}${msg.agent ? ' @' + msg.agent : ''}`;
   } catch {
+    if (title.firstChild !== requestTitle) return;
     body.innerHTML = '<div class="ctx-popup-row" style="padding:1rem"><span class="ctx-popup-key">Failed to load</span></div>';
   }
 }
@@ -21495,10 +21528,13 @@ async function openTraceModal(msgId) {
   const title = document.getElementById('msg-modal-title');
   const body  = document.getElementById('msg-modal-body');
   title.textContent = `Message #${msgId} · thought trace`;
+  // Every viewer replaces the title node, even when reopening the same message.
+  const requestTitle = title.firstChild;
   body.innerHTML = '<div class="ctx-popup-row" style="padding:1rem"><span class="ctx-popup-key">Loading…</span></div>';
   modal.classList.add('open');
   try {
     const eventsText = await fetch(`/chat/${msgId}/events?after_seq=-1`).then(r => r.text());
+    if (title.firstChild !== requestTitle) return;
     const events = _parseSseEvents(eventsText);
     body.innerHTML = '';
     const rendered = renderTraceTimeline(events, body);
@@ -21506,9 +21542,11 @@ async function openTraceModal(msgId) {
       // Older messages predate the run_events log — fall back to the collapsed
       // status_raw/context fields, which have no cross-type ordering.
       const msg = await fetch(`/chat/${msgId}/status`).then(r => r.json());
+      if (title.firstChild !== requestTitle) return;
       renderTraceBody(msg, body);
     }
   } catch {
+    if (title.firstChild !== requestTitle) return;
     body.innerHTML = '<div class="ctx-popup-row" style="padding:1rem"><span class="ctx-popup-key">Failed to load</span></div>';
   }
 }
