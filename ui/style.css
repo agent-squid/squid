@@ -3660,15 +3660,21 @@ button.fv-favorite-star:hover:not(:disabled) { color: var(--accent); }
   color: var(--text-muted);
   cursor: default;
 }
+.fv-starred-folder::before,
 .fv-favorite-star .material-symbols-outlined { font-size: var(--text-fixed-md); }
 .fv-starred-folder::before {
-  content: '★' / '';
+  content: 'star' / '';
+  font-family: 'Material Symbols Outlined';
+  font-weight: normal;
+  line-height: 1;
+  vertical-align: middle;
   color: var(--accent);
   margin-right: 0.35em;
 }
 .fv-folder-star[aria-pressed="true"] { color: var(--accent); }
 .fv-folder-star[aria-pressed="true"] .material-symbols-outlined,
 .fv-favorites-nav .material-symbols-outlined,
+.fv-starred-folder::before,
 .fv-favorite-star .material-symbols-outlined {
   font-variation-settings: 'FILL' 1, 'wght' 400, 'GRAD' 0, 'opsz' 20;
 }
