@@ -10,6 +10,7 @@ from contextlib import suppress
 from fastapi import WebSocket, WebSocketDisconnect
 
 from . import config, instance_auth
+from .desktop_scale import DesktopScale
 
 
 def enabled():
@@ -17,6 +18,7 @@ def enabled():
 
 
 _PROTOCOL = "squid-vnc-v1"
+_SCALED = "squid-vnc-v2"
 _GRACE = 30 * 60
 _streams = {}
 
@@ -35,6 +37,8 @@ class _Stream:
 
         # Only the reload-capable client negotiates independent rectangles.
         self.reloadable = reloadable
+        self.scalable = False
+        self.scaler = None
         self.size = None
         self.offset = self.base = 0
         self.tail = deque()
@@ -127,8 +131,10 @@ async def serve(ws: WebSocket):
         await ws.close(code=1008)
         return
 
-    resumable = _PROTOCOL in ws.scope.get("subprotocols", ())
-    await ws.accept(subprotocol=_PROTOCOL if resumable else None)
+    offered = ws.scope.get("subprotocols", ())
+    scalable = _SCALED in offered
+    resumable = scalable or _PROTOCOL in offered
+    await ws.accept(subprotocol=_SCALED if scalable else _PROTOCOL if resumable else None)
     stream = None
     restoring = False
     hello = None
@@ -147,7 +153,7 @@ async def serve(ws: WebSocket):
             return await ws.close(code=1008)
         if hello == "open":
             now = asyncio.get_running_loop().time()
-            candidates = (s for s in _streams.values() if s.owner == session and s.size
+            candidates = (s for s in _streams.values() if s.owner == session and s.size and s.scalable == scalable
                           and s.deadline is not None and s.deadline > now and not s.reader.at_eof())
             stream = max(candidates, key=lambda s: s.deadline, default=None)
             if stream:
@@ -156,7 +162,7 @@ async def serve(ws: WebSocket):
         elif hello != "new":
             token, _, count = hello.partition(" ")
             stream = _streams.get(token)
-            if (not stream or stream.owner != session or not count.isascii()
+            if (not stream or stream.owner != session or stream.scalable != scalable or not count.isascii()
                     or not count.isdecimal() or len(count) > 16):
                 return await ws.close(code=1008)
             if stream.deadline is None:
@@ -171,7 +177,15 @@ async def serve(ws: WebSocket):
             await ws.close(code=4503, reason="Local VNC server unavailable")
             return
         stream = _Stream(session, reader, writer, hello == "open")
+        stream.scalable = scalable
         stream.monitor = asyncio.create_task(stream.watch())
+
+    meter = None
+    if resumable and "squid-stats-v1" in offered and "squid.vnc_meter" in ws.scope:
+        meter = ws.scope["squid.vnc_meter"]()
+
+    def reading():
+        return f"wire {meter.total} {int(asyncio.get_running_loop().time() * 1000)}"
 
     async def to_mac():
         while True:
@@ -185,6 +199,12 @@ async def serve(ws: WebSocket):
                     return 1003
                 if text == "ready":
                     _streams[stream.token] = stream
+                elif meter and text == "wire":
+                    await ws.send_text(reading())
+                elif scalable and text in ("scale 1", "scale 2", "scale 3", "scale 4"):
+                    if stream.scaler is None:
+                        stream.scaler = DesktopScale()
+                    stream.scaler.factor = int(text[-1])
                 elif stream.reloadable and text.startswith("frame "):
                     if not stream.checkpoint(text):
                         return 1003
@@ -202,6 +222,8 @@ async def serve(ws: WebSocket):
     async def to_browser():
         try:
             if resumable:
+                if meter:
+                    await ws.send_text(reading())
                 await ws.send_text(stream.token)
                 for data in tuple(stream.pending):
                     await ws.send_bytes(data)
@@ -211,7 +233,17 @@ async def serve(ws: WebSocket):
                 if len(stream.pending) >= 64:
                     stream.space.clear()
                     await stream.space.wait()
-                data = stream.replay.popleft() if stream.replay else await stream.reader.read(65536)
+                if stream.replay:
+                    data = stream.replay.popleft()
+                else:
+                    data = await stream.reader.read(65536)
+                    if data and stream.scaler:
+                        data = stream.scaler.feed(data)
+                        if not data:
+                            continue
+                        if len(data) > 65536:
+                            stream.replay.extend(data[i:i+65536] for i in range(65536, len(data), 65536))
+                            data = data[:65536]
                 if not data:
                     return 1000
                 if resumable:

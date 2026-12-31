@@ -4,6 +4,10 @@ function desktopGestures(stage, pan, screen, reset, aspect, changed, aim) {
   const points = new Map();
   let width = 0, height = 0, zoom = 1, x = 0, y = 0;
   let tap;
+  function setTap(value) {
+    tap = value;
+    stage.classList.toggle('aiming', !!tap);
+  }
   const clamp = (value, size, extent) => size <= extent
     ? (extent - size) / 2 : Math.max(extent - size, Math.min(0, value));
 
@@ -43,7 +47,7 @@ function desktopGestures(stage, pan, screen, reset, aspect, changed, aim) {
     changed();
   }
   function cancelGesture() {
-    tap = null;
+    setTap(null);
     points.clear();
     aim(null);
   }
@@ -60,10 +64,14 @@ function desktopGestures(stage, pan, screen, reset, aspect, changed, aim) {
   }
   pan.onpointerdown = e => {
     if (e.button !== 0 || points.size >= 2) return;
+    // Captured touch gestures can leave the chat keyboard focused on Android.
+    if (!points.size && document.activeElement === document.getElementById('input')) {
+      document.activeElement.blur();
+    }
     const controlling = pan.hidden;
     (controlling ? stage : pan).setPointerCapture(e.pointerId);
     points.set(e.pointerId, position(e));
-    tap = controlling && points.size === 1 ? { ...position(e), time: e.timeStamp } : null;
+    setTap(controlling && points.size === 1 ? { ...position(e), time: e.timeStamp } : null);
     if (tap) aim(e, tap);
   };
   pan.onpointermove = e => {
@@ -83,11 +91,11 @@ function desktopGestures(stage, pan, screen, reset, aspect, changed, aim) {
     if (distance(tap, position(e)) > 4) tap.moved = true;
     const click = tap.near && !tap.moved;
     aim(e, tap, click ? (e.timeStamp - tap.time >= 600 ? 4 : 1) : 0);
-    tap = null;
+    setTap(null);
   };
   pan.onpointercancel = pan.onlostpointercapture = e => {
     if (points.delete(e.pointerId)) {
-      tap = null;
+      setTap(null);
     }
   };
   // In control mode leave real mouse events to noVNC. Consume touch before
@@ -152,6 +160,42 @@ function desktopRegion(canvas, crop, stage) {
   return w > 0 && h > 0 ? [x, y, w, h] : null;
 }
 
+// Private encodings on the Squid link only. Preserve native framebuffer
+// coordinates so pointer input, display crops and partial refreshes still agree.
+const desktopSampleBase = 0x53514400;
+function desktopSampleStep(width, cssWidth) {
+  if (!cssWidth) return 1;
+  const density = Math.min(window.devicePixelRatio || 1, 2);
+  return Math.min(4, Math.max(1, Math.round(width / (cssWidth * density))));
+}
+
+function sampledDesktopDecoder(step) {
+  let row = 0, block;
+  return {
+    decodeRect(x, y, width, height, sock, display) {
+      const count = Math.ceil(width / step);
+      if (!block || block.length !== width * step * 4) block = new Uint8Array(width * step * 4);
+      while (row < height) {
+        if (sock.rQwait('sampled row', count * 4)) return false;
+        const pixels = sock.rQshiftBytes(count * 4, false);
+        for (let i = 0; i < width; i++) {
+          const src = Math.floor(i / step) * 4;
+          block[i * 4] = pixels[src];
+          block[i * 4 + 1] = pixels[src + 1];
+          block[i * 4 + 2] = pixels[src + 2];
+          block[i * 4 + 3] = 255;
+        }
+        const rows = Math.min(step, height - row);
+        for (let i = 1; i < rows; i++) block.copyWithin(i * width * 4, 0, width * 4);
+        display.blitImage(x, y + row, width, rows, block, 0);
+        row += rows;
+      }
+      row = 0;
+      return true;
+    },
+  };
+}
+
 // Keep protocol adaptation here so the bundled noVNC modules stay unchanged.
 function desktopClient(RFB, afterInput) {
   return class extends RFB {
@@ -161,6 +205,16 @@ function desktopClient(RFB, afterInput) {
     }
 
     _sendEncodings() {
+      if (this._rawChannel.scalable && this._fbDepth === 24) {
+        for (let step = 2; step <= 4; step++) {
+          this._decoders[desktopSampleBase + step] = sampledDesktopDecoder(step);
+        }
+        const region = this._initialRegion?.(this._fbWidth, this._fbHeight);
+        this.sampleStep = desktopSampleStep(region?.[2] || this._fbWidth, window.innerWidth);
+        this._rawChannel.send('scale ' + this.sampleStep);
+        RFB.messages.clientEncodings(this._sock, [0, -223, -224, -239]);
+        return;
+      }
       // Hextile, RRE and Raw need neither previous pixels nor a persistent
       // compression dictionary. Keep desktop resize, LastRect and cursor.
       RFB.messages.clientEncodings(this._sock, [5, 2, 0, -223, -224, -239]);
@@ -214,6 +268,20 @@ function desktopClient(RFB, afterInput) {
     }
 
     setUpdateRegion(...bounds) {
+      if (this.sampleStep && this._rawChannel.readyState === 1) {
+        const step = desktopSampleStep(this._fbWidth, this._canvas.getBoundingClientRect().width);
+        if (step !== this.sampleStep) {
+          const sharpen = step < this.sampleStep;
+          this.sampleStep = step;
+          this._rawChannel.send('scale ' + step);
+          if (sharpen) {
+            const before = this._updateBounds();
+            super.setUpdateRegion(...bounds);
+            if (before.every((v, i) => v === bounds[i])) super._requestFreshFrame();
+            return;
+          }
+        }
+      }
       this.previousRegion = this._updateBounds();
       try {
         super.setUpdateRegion(...bounds);
@@ -253,6 +321,9 @@ function desktopClient(RFB, afterInput) {
 function desktopChannel(url, offline, resumed) {
   let transport, token, received = 0, authenticated = false, retry, deadline, delay = 500;
   const listeners = {};
+  const protocols = window.matchMedia?.('(pointer: coarse)').matches
+    ? ['squid-vnc-v2', 'squid-vnc-v1'] : ['squid-vnc-v1'];
+  protocols.push('squid-stats-v1');
   const channel = {
     url, binaryType: 'arraybuffer', protocol: '', readyState: 0,
     onmessage: null, onopen: null, onclose: null, onerror: null,
@@ -290,14 +361,22 @@ function desktopChannel(url, offline, resumed) {
   }
   function connect() {
     if (deadline && Date.now() >= deadline) return finish({ code: 1008 });
-    const ws = transport = new WebSocket(url, 'squid-vnc-v1');
+    channel.metered = false;
+    const ws = transport = new WebSocket(url, protocols);
     ws.binaryType = 'arraybuffer';
     ws.onopen = () => {
+      channel.scalable = ws.protocol === 'squid-vnc-v2';
       if (channel.readyState !== 3) ws.send(token ? token + ' ' + received : 'open');
     };
     ws.onmessage = event => {
       if (channel.readyState === 3) return;
       if (typeof event.data === 'string') {
+        if (event.data.startsWith('wire ')) {
+          const [, bytes, ms] = event.data.split(' ');
+          channel.onwire?.(Number(bytes), Number(ms), !channel.metered);
+          channel.metered = true;
+          return;
+        }
         if (event.data !== 'live' && event.data !== 'restore') {
           token = event.data;
         } else if (deadline) {
@@ -365,9 +444,29 @@ function batchDesktopInput(socket) {
   };
 }
 
+// Subtract a decoded rectangle from the missing area. Overlapping updates
+// must not count twice, and an update can span more than one RFB message.
+function desktopUncovered(missing, x, y, width, height) {
+  const rest = [];
+  for (const [l, t, r, b] of missing) {
+    const a = Math.max(l, x), c = Math.min(r, x + width);
+    const u = Math.max(t, y), v = Math.min(b, y + height);
+    if (a >= c || u >= v) {
+      rest.push([l, t, r, b]);
+      continue;
+    }
+    if (t < u) rest.push([l, t, r, u]);
+    if (v < b) rest.push([l, v, r, b]);
+    if (l < a) rest.push([l, u, a, v]);
+    if (c < r) rest.push([c, u, r, v]);
+  }
+  return rest;
+}
+
 // Session-local counters only. Never retain pixel data or input events.
-function desktopStats() {
-  const latency = [], processing = [];
+function desktopStats(currentEncoding = () => null, frameStart = () => Infinity) {
+  const latency = [], processing = [], refreshTimes = [];
+  let refresh, wire;
   let pending, work = 0, hasPixels = false;
   function record(samples, ms) {
     samples.push(ms);
@@ -382,6 +481,10 @@ function desktopStats() {
   return {
     bytes: 0, frames: 0, refreshes: 0, partial: 0, peak: 0, outside: 0, pixels: 0,
     region: '', codecs: new Set(), lastVisibleStart: -1,
+    wire(bytes, ms, reset) {
+      const rate = !reset && wire && ms > wire.ms ? (bytes - wire.bytes) * 8 / (ms - wire.ms) / 1000 : null;
+      wire = { bytes, ms, rate };
+    },
     input() {
       pending = { time: performance.now(), offset: this.bytes };
     },
@@ -389,6 +492,10 @@ function desktopStats() {
       work += ms;
       if (!complete) return;
       if (hasPixels) {
+        if (refresh && !refresh.missing.length && start >= refresh.offset) {
+          record(refreshTimes, performance.now() - refresh.time);
+          refresh = null;
+        }
         this.lastVisibleStart = start;
         record(processing, work);
         // Ignore updates already in flight locally when input was sent.
@@ -402,6 +509,8 @@ function desktopStats() {
       hasPixels = false;
     },
     refresh([x, y, w, h], strips) {
+      refresh = strips === undefined ? { time: performance.now(), offset: this.bytes,
+        missing: [[x, y, x + w, y + h]] } : null;
       if (strips === undefined) this.refreshes++;
       else this.partial += strips;
       this.region = w + '×' + h;
@@ -412,9 +521,15 @@ function desktopStats() {
       const dx = Math.max(0, Math.min(left + w, x + width) - Math.max(left, x));
       const dy = Math.max(0, Math.min(top + h, y + height) - Math.max(top, y));
       if (dx && dy) hasPixels = true;
+      if (refresh && frameStart() >= refresh.offset) {
+        refresh.missing = desktopUncovered(refresh.missing, x, y, width, height);
+        // Drop pathological samples rather than slowing down rendering.
+        if (refresh.missing.length > 256) refresh = null;
+      }
       this.pixels += width * height;
       this.outside += width * height - dx * dy;
-      this.codecs.add(codec);
+      const step = currentEncoding() - desktopSampleBase;
+      this.codecs.add(step >= 2 && step <= 4 ? 'Raw 1/' + step : codec);
     },
     frame(bytes) {
       this.frames++;
@@ -424,7 +539,10 @@ function desktopStats() {
       const outside = this.pixels ? (100 * this.outside / this.pixels).toFixed(1) + '%' : '—';
       return [this.region, [...this.codecs].join('/'), outside + ' outside request',
         this.frames + ' updates', this.refreshes + ' full requests', this.partial + ' partial requests',
-        (this.bytes / 1e6).toFixed(1) + ' MB total', (this.peak / 1e6).toFixed(2) + ' MB largest update',
+        wire && (wire.bytes / 1e6).toFixed(2) + ' MB WS payload',
+        wire && wire.rate !== null && wire.rate.toFixed(2) + ' Mbps',
+        (this.bytes / 1e6).toFixed(1) + ' MB decoded', (this.peak / 1e6).toFixed(2) + ' MB largest update',
+        timing('full refresh p50/p95', refreshTimes),
         timing('input → next update p50/p95', latency), timing('frame processing p50/p95', processing)]
         .filter(Boolean).join(' · ');
     },
@@ -441,6 +559,7 @@ window.desktopPreview = (() => {
     stats.hidden = !show;
     live.setAttribute('aria-expanded', String(show));
     if (show) {
+      if (connection.socket.metered) connection.socket.send('wire');
       stats.textContent = connection.stats.summary();
       statsTimer = setTimeout(() => showStats(true), 1000);
     }
@@ -461,6 +580,8 @@ window.desktopPreview = (() => {
     return rect && rect.width / rect.height;
   }, scheduleRegion, aim);
   const cursor = el('cursor');
+  const dragRadius = 60;
+  cursor.style.width = 2 * dragRadius + 'px';
   let pointer, ripple;
   function aim(e, tap, button) {
     if (!connection?.canvas || connection.client.viewOnly) {
@@ -485,7 +606,7 @@ window.desktopPreview = (() => {
       if (!visible) return;
     } else {
       if (tap.near === undefined) {
-        tap.near = !!visible && Math.hypot(e.clientX - x, e.clientY - y) <= 80;
+        tap.near = !!visible && Math.hypot(e.clientX - x, e.clientY - y) <= dragRadius;
         tap.startX = tap.near ? x : e.clientX;
         tap.startY = tap.near ? y : e.clientY - 40;
       }
@@ -514,7 +635,7 @@ window.desktopPreview = (() => {
     client._handleMouseButton(x, y, button);
     client._handleMouseButton(x, y, 0);
     ripple?.cancel();
-    ripple = cursor.animate([{ scale: 1 }, { scale: 2, opacity: 0.4 }, { scale: 1 }],
+    ripple = el('cursor-dot').animate([{ scale: 1 }, { scale: 2, opacity: 0.4 }, { scale: 1 }],
       { duration: 300 });
   }
   function scheduleRegion(panning = false) {
@@ -725,7 +846,8 @@ window.desktopPreview = (() => {
         picker.hidden = !layout;
         current.client._requestFreshFrame();
       });
-      current.stats = desktopStats();
+      current.stats = desktopStats(() => current.client?._FBU?.encoding, () => current.client?._frameStart);
+      socket.onwire = (bytes, ms, reset) => current.stats.wire(bytes, ms, reset);
       // Register before noVNC so the decoder can subtract its unread queue.
       socket.addEventListener('message', e => {
         current.stats.bytes += e.data.byteLength;

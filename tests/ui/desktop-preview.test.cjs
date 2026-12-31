@@ -525,6 +525,17 @@ test('noVNC requests fresh pixels on pan and restricts both update modes', () =>
     [3, 0, 0, 0, 100, 100],
     [3, 0, 0, 100, 800, 300], [3, 0, 100, 0, 700, 100],
   ]);
+
+  // Zooming into an already covered region must replace sampled pixels.
+  client.sampleStep = 2;
+  client._canvas = { getBoundingClientRect: () => ({ width: 800 }) };
+  client._rawChannel = { readyState: 1, send: text => packets.push(text) };
+  client.setUpdateRegion(100, 50, 400, 200);
+  assert.deepEqual(packets.slice(-2), ['scale 1', [3, 0, 100, 50, 400, 200]]);
+  client.sampleStep = 2;
+  client.setUpdateRegion(100, 50, 400, 200);
+  assert.deepEqual(packets.slice(-2), ['scale 1', [3, 0, 100, 50, 400, 200]]);
+  assert.equal(packets.length, 13);
 });
 
 test('first request can target the saved Mac display before connect', async () => {
@@ -634,7 +645,7 @@ test('touch aims above the finger, preserves zoom and cancels clicks on pinch', 
   const moves = [];
   socket._handleMouseMove = (...args) => moves.push(args);
   socket._handleMouseButton = (...args) => clicks.push(args);
-  element('desktop-cursor').animate = () => ({ cancel() {} });
+  element('desktop-cursor-dot').animate = () => ({ cancel() {} });
   const event = { button: 0, pointerId: 1, clientX: 100, clientY: 120, timeStamp: 0 };
   pan.onwheel({ ...event, preventDefault() {}, deltaY: -500 });
   const width = element('desktop-view').style.width;
@@ -645,6 +656,7 @@ test('touch aims above the finger, preserves zoom and cancels clicks on pinch', 
   assert.equal(element('desktop-view').style.width, width);
   element('desktop-control').onclick();
   stage.setPointerCapture = () => {};
+  assert.equal(element('desktop-cursor').style.width, '120px');
   for (const type of ['touchstart', 'touchmove', 'touchend', 'touchcancel', 'pointerdown']) {
     let stopped = false, prevented = false;
     stage.listeners[type]({ ...event, pointerType: 'touch', cancelable: true,
@@ -653,7 +665,12 @@ test('touch aims above the finger, preserves zoom and cancels clicks on pinch', 
   }
   stage.listeners.pointermove({ pointerType: 'mouse' });
   assert.deepEqual(moves, [[90, 60]]);
+  assert.equal(stage.classList.contains('aiming'), true);
   pan.onpointerup(event);
+  assert.equal(stage.classList.contains('aiming'), false);
+  pan.onpointerdown(event);
+  pan.onpointercancel(event);
+  assert.equal(stage.classList.contains('aiming'), false);
   assert.equal(clicks.length, 0);
   assert.equal(element('desktop-cursor').style.top, '60px');
   for (const timeStamp of [10, 180]) {
@@ -667,6 +684,7 @@ test('touch aims above the finger, preserves zoom and cancels clicks on pinch', 
   assert.equal(clicks[4][2], 4);
   pan.onpointerdown(event);
   pan.onpointerdown({ ...event, pointerId: 2 });
+  assert.equal(stage.classList.contains('aiming'), false);
   pan.onpointerup({ ...event, pointerId: 2 });
   pan.onpointerup(event);
   assert.equal(clicks.length, 6);
@@ -807,4 +825,86 @@ test('restored noVNC accepts ServerInit and requests independent fresh pixels', 
   assert.equal(client._rfbConnectionState, 'connected');
   assert.deepEqual(packets.map(p => p[0]), [0, 2, 3]);
   assert.deepEqual(packets[2], [3, 0, 0, 0, 800, 600]);
+});
+
+test('touch sampling restores detail on zoom and expands partial edge blocks', () => {
+  const { context } = setup();
+  context.window.devicePixelRatio = 3;
+  assert.equal(context.desktopSampleStep(1405, 390), 2);
+  assert.equal(context.desktopSampleStep(1405, 780), 1);
+  assert.equal(context.desktopSampleStep(5000, 390), 4);
+  const decoder = context.sampledDesktopDecoder(2);
+  const rows = [], data = [];
+  const sock = { rQwait: (_, n) => data.length < n, rQshiftBytes: n => data.splice(0, n) };
+  const display = { blitImage(x, y, w, h, block) {
+    rows.push([x, y, w, h, ...block.slice(0, w*h*4).filter((_, i) => i % 4 === 0)]);
+  }};
+  data.push(1,0,0,0,2,0,0,0);
+  assert.equal(decoder.decodeRect(5, 8, 3, 3, sock, display), false);
+  data.push(3,0,0,0,4,0,0,0);
+  assert.equal(decoder.decodeRect(5, 8, 3, 3, sock, display), true);
+  assert.deepEqual(rows, [[5,8,3,2,1,1,2,1,1,2], [5,10,3,1,3,3,4]]);
+});
+
+test('full refresh counts complete coverage once, excluding queued frames and duplicates', () => {
+  const env = setup();
+  let start = 10;
+  const stats = env.context.desktopStats(() => null, () => start);
+  const bounds = [10, 20, 100, 50];
+  stats.bytes = 20;
+  stats.refresh(bounds);
+  stats.rect(bounds, ...bounds, 'Raw');
+  stats.processed(1, true, start);
+  start = 20;
+  for (let i = 0; i < 2; i++) {
+    env.advance(30);
+    stats.rect(bounds, 0, 0, 80, 100, 'Raw');
+    stats.processed(1, true, start);
+  }
+  assert.doesNotMatch(stats.summary(), /full refresh p50/);
+  stats.rect(bounds, 80, 20, 30, 50, 'Raw');
+  stats.processed(1, false, start);
+  assert.doesNotMatch(stats.summary(), /full refresh p50/);
+  env.advance(40);
+  stats.processed(1, true, start);
+  assert.match(stats.summary(), /full refresh p50\/p95 100\/100 ms \(1\)/);
+});
+
+test('wire samples stay outside the decoder and the resume token', async () => {
+  const env = setup();
+  await Promise.resolve();
+  const ws = env.transports[0], sent = [];
+  ws.readyState = 1;
+  ws.send = value => sent.push(value);
+  ws.onopen();
+  for (const data of ['wire 0 100', 'token', 'live', 'wire 125000 1100']) ws.onmessage({ data });
+  env.socket.connect();
+  env.element('desktop-live').onclick();
+  const summary = env.element('desktop-stats').textContent;
+  assert.match(summary, /0.13 MB WS payload · 1.00 Mbps/);
+  assert.equal(env.socket.options.streamStats.bytes, 0);
+  assert.equal(sent.at(-1), 'wire');
+  assert.equal(sent.some(value => String(value).startsWith('frame NaN')), false);
+});
+
+test('desktop gestures blur only the prompt composer in view and control modes', async () => {
+  const env = setup();
+  await env.frame();
+  env.socket._handleMouseMove = () => {};
+  const { element, document } = env;
+  const pan = element('desktop-pan');
+  const point = { pointerId: 1, pointerType: 'touch', button: 0, clientX: 100, clientY: 100 };
+  element('input').blur = () => { document.activeElement = document.body; };
+  element('desktop-keys').blur = () => assert.fail('blurred remote keyboard');
+  for (const control of [false, true]) {
+    if (control) element('desktop-control').onclick();
+    document.activeElement = element('input');
+    pan.onpointerdown(point);
+    assert.equal(document.activeElement, document.body);
+    pan.onpointercancel(point);
+    document.activeElement = element('desktop-keys');
+    pan.onpointerdown(point);
+    pan.onpointercancel(point);
+    assert.equal(document.activeElement, element('desktop-keys'));
+  }
 });

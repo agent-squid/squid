@@ -286,3 +286,115 @@ def test_only_latest_detached_viewer_survives_until_disconnect(app, monkeypatch)
             assert third.receive()["code"] == 1000
             assert all(w.close.called for w in writers)
             assert not {a, b, c}.intersection(preview._streams)
+
+
+@pytest.mark.asyncio
+async def test_vnc_meter_preserves_default_deflate(monkeypatch):
+    from uvicorn import Config
+    from uvicorn.server import ServerState
+    from websockets.asyncio.client import connect
+    from websockets.extensions.permessage_deflate import ServerPerMessageDeflateFactory
+    from agent.desktop_websocket import SquidWebSocketProtocol, VNC_PATH
+
+    settings = []
+    negotiate = ServerPerMessageDeflateFactory.process_request_params
+
+    def record(factory, *args, **kwargs):
+        result = negotiate(factory, *args, **kwargs)
+        settings.append(dict(factory.compress_settings or {}))
+        return result
+
+    monkeypatch.setattr(ServerPerMessageDeflateFactory, "process_request_params", record)
+    payload = bytes(range(256)) * 256
+
+    totals = []
+
+    async def send_frame(scope, receive, send):
+        await receive()
+        await send({"type": "websocket.accept"})
+        if scope["path"] == VNC_PATH:
+            await receive()  # ensure negotiation has finished on legacy Uvicorn
+            meter = scope["squid.vnc_meter"]()
+        else:
+            assert "squid.vnc_meter" not in scope
+        await send({"type": "websocket.send", "bytes": payload})
+        if scope["path"] == VNC_PATH:
+            assert (await receive())["text"] == "wire"
+            totals.append(meter.total)
+        await send({"type": "websocket.close", "code": 1000})
+
+    config = Config(send_frame, ws=SquidWebSocketProtocol, log_config=None)
+    config.load()
+    state = ServerState()
+    loop = asyncio.get_running_loop()
+    async with await loop.create_server(
+        lambda: config.ws_protocol_class(config, state, {}), "127.0.0.1", 0
+    ) as server:
+        url = f"ws://127.0.0.1:{server.sockets[0].getsockname()[1]}"
+        for path, compression in [("/chat", "deflate"), (VNC_PATH, "deflate"),
+                                  (VNC_PATH, None), ("/chat", "deflate")]:
+            async with connect(url + path, compression=compression) as ws:
+                if path == VNC_PATH:
+                    await ws.send("open")
+                assert await ws.recv() == payload
+                if path == VNC_PATH:
+                    await ws.send("wire")
+                    await ws.wait_closed()
+
+    assert 0 < totals[0] < len(payload)
+    assert totals[1] == len(payload)
+    before, desktop, after = settings
+    assert before == desktop == after
+
+
+def test_sample_rows_across_chunks_and_scale_changes():
+    import struct
+    from agent.desktop_scale import DesktopScale
+
+    def rect(w, h, codec=0):
+        return struct.pack(">HHHHi", 3, 7, w, h, codec)
+
+    scaler = DesktopScale()
+    scaler.factor = 3
+    pixels = [struct.pack(">I", i) for i in range(17 * 16)]
+    prefix = b"\x02\x03\0\0\0\0\0\0\x03abc\0\0\0\x04" + rect(1, 1, -239) + bytes(5)
+    suffix = rect(1, 1) + b"abcd" + rect(0, 0, -224) + b"\x02"
+    wire = prefix + rect(17, 16) + b"".join(pixels) + suffix
+    sampled = b"".join(pixels[y*17+x] for y in range(0, 16, 3) for x in range(0, 17, 3))
+    result = bytearray()
+    for i, byte in enumerate(wire):
+        result.extend(scaler.feed(bytes([byte])))
+        if i == len(prefix) + 30:
+            scaler.factor = 1
+    assert result == prefix + rect(17, 16, 0x53514403) + sampled + suffix
+    assert scaler.feed(wire) == wire
+
+
+def test_mobile_stream_negotiates_after_server_init(app, monkeypatch):
+    from unittest.mock import AsyncMock, Mock
+    import struct
+
+    writer = Mock(drain=AsyncMock())
+    frame = struct.pack(">BBHHHHHi", 0, 0, 1, 0, 0, 64, 32, 0) + bytes(64*32*4)
+
+    async def connect(*args):
+        reader = asyncio.StreamReader()
+        reader.feed_data(b"handshake")
+        writer.write.side_effect = lambda data: reader.feed_data(frame)
+        return reader, writer
+
+    monkeypatch.setattr(asyncio, "open_connection", connect)
+    with PairedBrowserClient(app) as client:
+        with client.websocket_connect("/ws/desktop/vnc", subprotocols=[preview._SCALED, preview._PROTOCOL]) as ws:
+            assert ws.accepted_subprotocol == preview._SCALED
+            ws.send_text("open")
+            ws.receive_text()
+            assert ws.receive_text() == "live"
+            assert ws.receive_bytes() == b"handshake"
+            ws.send_text("scale 2")
+            ws.send_bytes(b"request")
+            assert ws.receive_bytes() == frame[:12] + b"SQD\x02" + bytes(32*16*4)
+            ws.send_text("scale 1")
+            ws.send_bytes(b"request")
+            assert ws.receive_bytes() == frame
+            ws.send_text("stop")

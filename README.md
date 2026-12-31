@@ -424,6 +424,19 @@ toolbar. Squid remembers your choice and requests updates for the visible
 region to reduce network traffic. If Squid can’t match the shared desktop
 to the Mac’s display layout, it shows the full desktop.
 
+On touch-first devices, Squid reduces the resolution of large Raw updates
+before sending them to the browser. The live statistics show **Raw 1/2**,
+**1/3** or **1/4** for sampled updates. Zoom in for finer detail. The Mac’s
+display resolution and pointer coordinates stay unchanged.
+
+Tap the live indicator for statistics. **WS payload** counts outgoing binary
+bytes after WebSocket compression on the current connection, excluding
+headers and TLS. Mbps averages the interval between readings. **Full refresh**
+times the request until decoded updates cover the requested area. It excludes
+superseded requests and does not measure when the phone paints the result.
+Run `python -m benchmarks.desktop_stream` from the repository root to compare
+compression and sampling on synthetic frames without accessing a desktop.
+
 Sessions start in **view-only** mode. Drag with one finger to pan or use
 the mouse wheel to zoom. In either mode, pinch to zoom, drag with two
 fingers to pan, or tap **Reset zoom and position**.

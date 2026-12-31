@@ -59,6 +59,7 @@ from .features import shore_enabled
 from .tailscale_serve import _configure_tailscale_serve, _print_tailscale_access
 from .auth_sessions import AUTH_SESSION_MODES
 from . import desktop_preview
+from .desktop_websocket import SquidWebSocketProtocol, VNC_PATH
 from .config import (
     CLAUDE_PATH, CODEX_PATH, COPILOT_PATH, CURSOR_PATH, AGY_PATH,
     OPENCODE_PATH, SQUID_HOME, RESPONSE_TIMEOUT, NATIVE_SHELL_TIMEOUT, WORKTREE_ISOLATION_ENABLED,
@@ -6721,7 +6722,7 @@ async def desktop_displays(request: Request):
                         headers={"Cache-Control": "no-store"})
 
 
-app.websocket("/ws/desktop/vnc")(desktop_preview.serve)
+app.websocket(VNC_PATH)(desktop_preview.serve)
 
 
 @app.websocket("/ws/peer/v1")
@@ -7386,6 +7387,7 @@ def main():
         _print_browser_pairing_link(host, port)
     uvicorn.run(
         "agent.server:app",
+        ws=SquidWebSocketProtocol,
         host=host,
         port=port,
         reload="--reload" in sys.argv,

@@ -6404,6 +6404,8 @@ button:focus-visible, select:focus-visible, :is(.agent-filter, .fv-filter, #topi
   min-height: 0;
 }
 #autocomplete.open { display: flex; }
+#view-chat:has(> #autocomplete.open) { --chat-row-gap: var(--composer-row-gap); }
+#view-chat:has(> #autocomplete.open) > #messages { padding-bottom: 0; }
 #view-chat:has(> #autocomplete.open) #form { flex-shrink: 0; }
 #view-chat > #autocomplete.open + #tag-bar { display: none; }
 .ac-list {
@@ -7573,9 +7575,26 @@ mark.search-kw-highlight {
   position: absolute;
   pointer-events: none;
   translate: -50% -50%;
-  width: 1em;
   aspect-ratio: 1;
   border-radius: 50%;
+}
+#desktop-cursor::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  background: color-mix(in srgb, var(--accent) 14%, transparent);
+  opacity: 0.3;
+  transition: opacity 0.15s;
+}
+#desktop-stage.aiming #desktop-cursor::before { opacity: 0.8; }
+#desktop-cursor-dot {
+  position: absolute;
+  inset: 0;
+  margin: auto;
+  width: 1em;
+  height: 1em;
+  border-radius: inherit;
   border: 2px solid var(--accent);
   box-shadow: 0 0 0 1px var(--bg), inset 0 0 0 1px var(--bg);
 }
