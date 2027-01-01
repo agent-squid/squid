@@ -204,7 +204,10 @@ test('status polling preserves Desktop and switching to Flows hides the session'
   context.renderProcPopup([], []);
   assert.equal(socket.closed, undefined);
   assert.equal(element('desktop-preview').hidden, true);
-  assert.match(popup.innerHTML, /Status<.*\s+.*Flows<.*\s+.*Desktop</);
+  assert.deepEqual(
+    Array.from(popup.innerHTML.matchAll(/<button [^>]*data-proc-view="[^"]+"[^>]*>(.*?)<\/button>/g), match => match[1]),
+    ['Status', 'Flows', 'Preview', 'Desktop']
+  );
   context.window.desktopPreview.available(false);
   context.renderProcPopup([], []);
   assert.doesNotMatch(popup.innerHTML, /data-proc-view="desktop"/);

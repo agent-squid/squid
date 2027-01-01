@@ -4,9 +4,9 @@ const vm = require('node:vm');
 const { readFileSync } = require('node:fs');
 
 const source = readFileSync('ui/app.js', 'utf8');
-const context = vm.createContext({ URLSearchParams, _isHtmlPreviewPath: () => false });
+const context = vm.createContext({ URL, URLSearchParams, _isHtmlPreviewPath: () => false });
 vm.runInContext(readFileSync('ui/vendor/marked.min.js', 'utf8'), context);
-for (const name of ['_decodeFileLink', '_isSquidWorktreePath']) {
+for (const name of ['_decodeFileLink', '_isSquidWorktreePath', 'localPreviewURL']) {
   const start = source.indexOf('function ' + name + '(');
   vm.runInContext(source.slice(start, source.indexOf('\n}', start) + 2), context);
 }
@@ -41,3 +41,9 @@ for (const [prefix, attr] of [['', 'href'], ['!', 'src']]) {
     assert.equal(render('/localfile?path=%2F.squid%2Fworktrees%2Ffile.png'), '#');
   });
 }
+
+test('only localhost links get a preview button alongside the link', () => {
+  const render = url => context.marked.parseInline('[Site](' + url + ')');
+  assert.match(render('http://localhost:8080/'), /<\/a> <button [^>]*local-preview-link/);
+  assert.doesNotMatch(render('https://example.org/'), /local-preview-link/);
+});

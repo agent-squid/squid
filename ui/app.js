@@ -16371,7 +16371,7 @@ function renderProcPopup(processes, queued) {
       <button type="button" data-proc-view="activity" aria-pressed="${procPopupView === 'activity'}">Status</button>
       <button type="button" data-proc-view="flows" aria-pressed="${procPopupView === 'flows'}">Flows</button>
       <button type="button" data-proc-view="preview" aria-pressed="${procPopupView === 'preview'}">Preview</button>
-      ${window.desktopPreview?.enabled && currentView === 'chat' ? `<button type="button" data-proc-view="desktop" aria-pressed="${procPopupView === 'desktop'}"><span class="material-symbols-outlined" aria-hidden="true">desktop_windows</span> Desktop</button>` : ''}
+      ${window.desktopPreview?.enabled && currentView === 'chat' ? `<button type="button" data-proc-view="desktop" aria-pressed="${procPopupView === 'desktop'}">Desktop</button>` : ''}
     </div>
     <button id="proc-popup-close" type="button"><span class="close-desktop">Esc</span><span class="close-mobile">✕</span></button>
   </div>`;
