@@ -152,6 +152,14 @@ logging.basicConfig(level=logging.INFO, handlers=[_log_handler], force=True)
 log = logging.getLogger(__name__)
 
 
+class _PreviewLogFilter(logging.Filter):
+    def filter(self, record: logging.LogRecord) -> bool:
+        # Uvicorn records upgrades on its error logger, HTTP on its access logger.
+        return not (isinstance(record.args, tuple) and any(
+            isinstance(arg, str) and arg.startswith(("/preview/", "/previews/")) for arg in record.args
+        ))
+
+
 class _AccessLogNoiseFilter(logging.Filter):
     """Drop routine polling GETs (health checks, /queue, /processes, static
     assets, etc.) from the access log — they fire every second or two per
@@ -171,6 +179,8 @@ class _AccessLogNoiseFilter(logging.Filter):
             return True
 
 
+for _logger in ("uvicorn.access", "uvicorn.error"):
+    logging.getLogger(_logger).addFilter(_PreviewLogFilter())
 logging.getLogger("uvicorn.access").addFilter(_AccessLogNoiseFilter())
 
 def _publish_process_changed(processes: list[dict]) -> None:
@@ -551,11 +561,12 @@ async def _cancel_background_task(task: "asyncio.Task | None") -> None:
         await task
 
 
-from . import instance_auth
+from . import instance_auth, local_preview
 
 
 app = FastAPI(title="Squid", version=SQUID_VERSION, lifespan=_lifespan)
 app.include_router(instance_auth.router)
+app.include_router(local_preview.router)
 app.include_router(peer_settings.router)
 
 
@@ -563,7 +574,7 @@ app.include_router(peer_settings.router)
 # inside their handlers. All other routes default to the browser session gate.
 _SCOPED_ENDPOINTS = {
     "GET": re.compile(
-        r"/(?:capabilities|routes(?:/[^/]+)?|continuations(?:/[^/]+)?"
+        r"/(?:preview/[A-Za-z0-9_-]{43}/.*|capabilities|routes(?:/[^/]+)?|continuations(?:/[^/]+)?"
         r"|tools|watch-tools|watches(?:/[^/]+(?:/runs)?)?"
         r"|watch-control/[^/]+/(?:tools|watch-tools|watches(?:/[^/]+(?:/runs)?)?)"
         r"|task-workspaces/peer-approvals|task-publications/[^/]+)"

@@ -730,7 +730,8 @@ function populateModelPicker(pickerId, inputId, backend) {
           const path = new URLSearchParams(url.slice('/localfile?'.length)).get('path');
           if (_isHtmlPreviewPath(path)) return htmlPreviewLink(url, this.parser.parseInline(tokens), title);
         }
-        return marked.Renderer.prototype.link.call(this, { href: url, title, tokens });
+        const link = marked.Renderer.prototype.link.call(this, { href: url, title, tokens });
+        return localPreviewURL(url) ? link + ' <button type="button" class="proc-flow-link local-preview-link" title="Open web preview" aria-label="Open web preview"><span class="material-symbols-outlined" aria-hidden="true">visibility</span></button>' : link;
       },
       image({ href, title, text }) {
         return marked.Renderer.prototype.image.call(this, { href: fileToLocal(href), title, text });
@@ -6066,6 +6067,7 @@ function closeEscSurfaces() {
   if (document.getElementById('memory-modal')?.classList.contains('open')) { closeMemoryEditor(); return true; }
   if (document.getElementById('topic-delete-modal')?.classList.contains('open')) { closeTopicDeleteModal(); return true; }
   if (document.getElementById('preset-name-modal')?.classList.contains('open')) { _closePresetNameModal(null); return true; }
+  if (document.getElementById('local-preview')) { closeLocalPreview(); return true; }
   // Floating popup
   if (procStatusPopup?.classList.contains('open')) { closeProcPopup(); return true; }
   // Search overlay
@@ -16209,8 +16211,142 @@ function renderProcFlows() {
   return sections || '<div class="proc-status-empty">No active flows.</div>';
 }
 
+function localPreviewURL(value) {
+  try {
+    const url = new URL(value);
+    if (url.protocol === 'http:' && ['localhost', '127.0.0.1', '[::1]'].includes(url.hostname)
+        && !url.username && !url.password && Number(url.port) >= 1024) return url;
+  } catch {}
+}
+
+const previewPanel = `<section id="preview-ports">
+  <div class="preview-list" aria-live="polite">Finding servers…</div>
+  <form><input type="number" required min="1024" max="65535" inputmode="numeric" placeholder="Local port" aria-label="Local port">
+    <button class="proc-flow-link">Open local port</button></form>
+</section>`;
+let previewRequest = 0;
+async function refreshPreviews() {
+  if (document.hidden) return;
+  const id = ++previewRequest;
+  const list = procStatusPopup.querySelector('.preview-list');
+  if (!list) return;
+  try {
+    const response = await fetch('/previews?topic=' + encodeURIComponent(stickyChip?.topic || ''));
+    if (!response.ok) throw Error();
+    const servers = await response.json();
+    if (id !== previewRequest) return;
+    if (!Array.isArray(servers)) throw Error();
+    list.replaceChildren();
+    let recent = [];
+    try { recent = JSON.parse(localStorage.getItem('preview-recent') || '[]'); } catch {}
+    for (const server of servers) {
+      const url = new URL('http://' + (server.ipv6 ? '[::1]' : '127.0.0.1') + ':' + server.port);
+      const button = document.createElement('button');
+      button.className = 'proc-flow-link';
+      const name = server.name?.trim();
+      button.textContent = (server.topic ? '● ' : '') + (name ? name + '  :' : 'localhost:') + server.port;
+      button.onclick = () => openLocalPreview(url);
+      list.append(button);
+    }
+    if (!servers.length) list.textContent = 'No development servers detected.';
+    for (const item of recent) {
+      const url = localPreviewURL(item);
+      if (!url) continue;
+      const button = document.createElement('button');
+      button.className = 'proc-flow-link';
+      button.textContent = 'Recent · localhost:' + url.port + url.pathname;
+      button.onclick = () => openLocalPreview(url);
+      list.append(button);
+    }
+  } catch {
+    if (id !== previewRequest) return;
+    list.textContent = 'Server discovery unavailable.';
+  }
+}
+
+function setupPreviewPanel() {
+  procStatusPopup.querySelector('#preview-ports form').onsubmit = event => {
+    event.preventDefault();
+    openLocalPreview(new URL('http://localhost:' + Number(event.target.querySelector('input').value)));
+  };
+  refreshPreviews();
+}
+
+function revokePreview(prefix) {
+  if (prefix) fetch(prefix.replace('/preview/', '/previews/'), { method: 'DELETE', keepalive: true }).catch(() => {});
+}
+
+function closeLocalPreview() {
+  const modal = document.getElementById('local-preview');
+  if (!modal) return;
+  modal.remove();
+  revokePreview(modal.dataset.prefix);
+  procStatusBtn.focus({ preventScroll: true });
+}
+
+async function openLocalPreview(url) {
+  if (!localPreviewURL(url)) return;
+  closeProcPopup();
+  closeLocalPreview();
+  const modal = document.createElement('div');
+  modal.id = 'local-preview';
+  modal.className = 'viewer-overlay';
+  modal.setAttribute('role', 'dialog');
+  modal.setAttribute('aria-modal', 'true');
+  modal.setAttribute('aria-label', 'Local preview');
+  modal.innerHTML = `<div class="viewer-box"><div class="viewer-header">
+    <button class="fv-action-btn" aria-label="Back"><span class="material-symbols-outlined">arrow_back</span></button>
+    <strong></strong>
+    <button class="fv-action-btn" aria-label="Refresh"><span class="material-symbols-outlined">refresh</span></button>
+    <button class="fv-action-btn" aria-label="Close">✕</button>
+    </div><p role="status">Connecting…</p></div>`;
+  document.body.append(modal);
+  modal.querySelector('strong').textContent = url.host + url.pathname;
+  const [back, refresh, close] = modal.querySelectorAll('button');
+  close.onclick = closeLocalPreview;
+  close.focus();
+  back.onclick = () => { closeLocalPreview(); toggleProcPopup('preview'); };
+  refresh.onclick = () => openLocalPreview(url);
+  const status = modal.querySelector('p');
+  try {
+    const family = url.hostname === 'localhost' ? '' : '?ipv6=' + (url.hostname === '[::1]');
+    const response = await fetch('/previews/' + url.port + family, { method: 'POST' });
+    const result = await response.json();
+    if (!response.ok || !result.prefix) throw Error(result.detail || 'Preview unavailable');
+    if (!modal.isConnected) return revokePreview(result.prefix);
+    modal.dataset.prefix = result.prefix;
+    const frame = document.createElement('iframe');
+    frame.title = 'Local preview';
+    frame.setAttribute('sandbox', 'allow-scripts');
+    frame.referrerPolicy = 'no-referrer';
+    frame.src = result.prefix + url.pathname + url.search + url.hash;
+    status.replaceWith(frame);
+    try {
+      const key = 'preview-recent';
+      const entry = url.origin + url.pathname;
+      const previous = JSON.parse(localStorage.getItem(key) || '[]');
+      localStorage.setItem(key, JSON.stringify([entry, ...previous.filter(v => v !== entry)].slice(0, 3)));
+    } catch {}
+  } catch (error) {
+    status.textContent = error.message;
+  }
+}
+
+document.addEventListener('click', event => {
+  const action = event.target.closest('#messages .local-preview-link');
+  if (!action) return;
+  const url = localPreviewURL(action.previousElementSibling?.href);
+  if (url) openLocalPreview(url);
+});
+window.addEventListener('pagehide', closeLocalPreview);
+setInterval(refreshPreviews, 60000);
+
 function closeProcPopup() {
   procStatusPopup.classList.remove('open');
+  if (procPopupView === 'preview') {
+    procPopupView = 'activity';
+    procStatusPopup.replaceChildren();
+  }
   if (procPopupView === 'desktop') {
     procPopupView = 'activity';
     window.desktopPreview.leave();
@@ -16218,6 +16354,7 @@ function closeProcPopup() {
 }
 
 function renderProcPopup(processes, queued) {
+  if (procPopupView === 'preview' && procStatusPopup.querySelector('#preview-ports')) return;
   // Polling must leave the live canvas, gestures and socket intact.
   if (procPopupView === 'desktop' && window.desktopPreview.inPopup) return;
   if (procPopupView !== 'desktop') window.desktopPreview?.leave();
@@ -16233,17 +16370,19 @@ function renderProcPopup(processes, queued) {
     <div class="proc-popup-views" role="group" aria-label="Status views">
       <button type="button" data-proc-view="activity" aria-pressed="${procPopupView === 'activity'}">Status</button>
       <button type="button" data-proc-view="flows" aria-pressed="${procPopupView === 'flows'}">Flows</button>
+      <button type="button" data-proc-view="preview" aria-pressed="${procPopupView === 'preview'}">Preview</button>
       ${window.desktopPreview?.enabled && currentView === 'chat' ? `<button type="button" data-proc-view="desktop" aria-pressed="${procPopupView === 'desktop'}"><span class="material-symbols-outlined" aria-hidden="true">desktop_windows</span> Desktop</button>` : ''}
     </div>
     <button id="proc-popup-close" type="button"><span class="close-desktop">Esc</span><span class="close-mobile">✕</span></button>
   </div>`;
-  const body = procPopupView === 'desktop' ? '' : procPopupView === 'flows' ? renderProcFlows() : renderProcActivity(processes, queued);
+  const body = procPopupView === 'preview' ? previewPanel : procPopupView === 'desktop' ? '' : procPopupView === 'flows' ? renderProcFlows() : renderProcActivity(processes, queued);
   // Polling replaces the rows even while a long route is being read.
   const offsets = new Map();
   for (const el of procStatusPopup.querySelectorAll('.proc-route-text')) {
     if (el.scrollLeft) offsets.set(el.dataset.routeKey + ':' + el.textContent, el.scrollLeft);
   }
   procStatusPopup.innerHTML = header + body;
+  if (procPopupView === 'preview') setupPreviewPanel();
   if (procPopupView === 'desktop') window.desktopPreview.show(procStatusPopup, closeProcPopup);
   if (offsets.size) {
     for (const el of procStatusPopup.querySelectorAll('.proc-route-text')) {
@@ -16277,6 +16416,7 @@ function renderProcPopup(processes, queued) {
       e.stopPropagation();
       if (procPopupView === btn.dataset.procView) {
         if (procPopupView === 'desktop') window.desktopPreview.retry();
+        if (procPopupView === 'preview') refreshPreviews();
         return;
       }
       if (btn.dataset.procView === 'flows') {
@@ -23764,7 +23904,7 @@ function openFileViewer(initialPath, initialLine, initialEndLine, inlineContaine
   const FV_ICON_CHEVRON_LEFT = fvIcon('chevron_left');
   const FV_ICON_CHEVRON_RIGHT = fvIcon('chevron_right');
   const FV_ICON_HOME = fvIcon('home');
-  const FV_ICON_EXTERNAL_LINK = fvIcon('open_in_new');
+  const FV_ICON_PREVIEW = fvIcon('visibility');
   const FV_ICON_SOURCE = fvIcon('code');
   const FV_ICON_PENCIL = fvIcon('edit');
   const FV_ICON_HISTORY = fvIcon('history');
@@ -23887,7 +24027,7 @@ function openFileViewer(initialPath, initialLine, initialEndLine, inlineContaine
   previewBtn.className = 'fv-action-btn';
   previewBtn.title = 'Preview';
   previewBtn.setAttribute('aria-label', 'Preview');
-  previewBtn.innerHTML = FV_ICON_EXTERNAL_LINK;
+  previewBtn.innerHTML = FV_ICON_PREVIEW;
   const editBtn = document.createElement('button');
   editBtn.className = 'fv-action-btn';
   editBtn.title = 'Edit file';
@@ -24093,12 +24233,12 @@ function openFileViewer(initialPath, initialLine, initialEndLine, inlineContaine
     if (_isMarkdownPath(path || '')) {
       previewBtn.title = markdownPreview ? 'Show Markdown source' : 'Preview Markdown';
       previewBtn.setAttribute('aria-label', previewBtn.title);
-      previewBtn.innerHTML = markdownPreview ? FV_ICON_SOURCE : FV_ICON_EXTERNAL_LINK;
+      previewBtn.innerHTML = markdownPreview ? FV_ICON_SOURCE : FV_ICON_PREVIEW;
       return;
     }
     previewBtn.title = webPreview ? 'Show source' : 'Preview';
     previewBtn.setAttribute('aria-label', previewBtn.title);
-    previewBtn.innerHTML = webPreview ? FV_ICON_SOURCE : FV_ICON_EXTERNAL_LINK;
+    previewBtn.innerHTML = webPreview ? FV_ICON_SOURCE : FV_ICON_PREVIEW;
   }
 
   function updateNav() {

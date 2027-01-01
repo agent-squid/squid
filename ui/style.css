@@ -3259,7 +3259,7 @@ button.ctx-popup-pin { width: 100%; background: none; border: 0; font: inherit; 
 }
 
 /* ── file viewer modal ─────────────────────────────────────────────────────── */
-#file-modal {
+#file-modal, .viewer-overlay {
   display: flex;
   position: fixed;
   inset: 0;
@@ -3270,7 +3270,7 @@ button.ctx-popup-pin { width: 100%; background: none; border: 0; font: inherit; 
   padding: 1rem;
 }
 
-#file-modal-box {
+#file-modal-box, .viewer-box {
   width: min(960px, 98%);
   height: min(88vh, 900px);
   background: var(--bg);
@@ -3287,7 +3287,7 @@ button.ctx-popup-pin { width: 100%; background: none; border: 0; font: inherit; 
   box-shadow: 0 0 0 1px rgba(240, 112, 64, 0.12), 0 18px 50px rgba(0, 0, 0, 0.38);
 }
 
-#file-modal-header {
+#file-modal-header, .viewer-header {
   display: flex;
   align-items: center;
   gap: 0.4rem;
@@ -7573,7 +7573,8 @@ mark.search-kw-highlight {
 .desktop-bar { display: flex; flex: none; align-items: center; gap: var(--space-sm); }
 .desktop-status:has(#desktop-display:not([hidden])) { display: flex; align-items: center; min-width: 0; }
 #desktop-display { min-width: 0; }
-.desktop-status { flex: 1; font-size: var(--text-md); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.desktop-status, #preview-ports .preview-list, #local-preview p[role="status"] { font-size: var(--text-md); }
+.desktop-status { flex: 1; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 #desktop-stage {
   flex: 1;
   min-height: 0;
@@ -7624,3 +7625,15 @@ mark.search-kw-highlight {
 }
 #desktop-login input { flex: 1 1 10ch; }
 #desktop-keyboard .material-symbols-outlined { font-size: 1em; }
+
+.proc-popup-views { flex-wrap: wrap; }
+#preview-ports, .preview-list { display: grid; gap: var(--space-sm); }
+#preview-ports form { display: flex; gap: var(--space-sm); }
+#preview-ports input { min-width: 0; width: 8em; font: inherit; color: inherit; background: var(--bg); border: 1px solid var(--border); border-radius: var(--radius-sm); padding: var(--space-sm); }
+.local-preview-link .material-symbols-outlined { vertical-align: middle; font-size: 1em; }
+#preview-ports button, .local-preview-link { text-align: left; border: 0; color: var(--accent-light); overflow-wrap: anywhere; padding: var(--space-sm); }
+#local-preview.viewer-overlay { padding: 0; }
+#local-preview .viewer-box { width: 100%; height: 100%; border: 0; border-radius: 0; padding-block: env(safe-area-inset-top) env(safe-area-inset-bottom); }
+#local-preview strong { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+#local-preview iframe { flex: 1; width: 100%; border: 0; background: Canvas; }
+#local-preview p { padding: var(--space-sm); }

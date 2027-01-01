@@ -975,6 +975,7 @@ test('md file shows preview button and renders preview inline', async ({ page })
     window._openedUrl = 'not-opened';
     window.open = (url) => { window._openedUrl = url; };
   });
+  await expect(page.getByRole('button', { name: 'Preview Markdown', exact: true })).toHaveText('visibility');
   await page.getByRole('button', { name: 'Preview Markdown' }).click();
   const openedUrl = await page.evaluate(() => window._openedUrl);
   expect(openedUrl).toBe('not-opened');
@@ -1061,7 +1062,8 @@ test('html preview stays in file viewer and back returns to source', async ({ pa
     window._openedUrl = 'not-opened';
     window.open = url => { window._openedUrl = url; };
   });
-  await page.getByRole('button', { name: 'Preview' }).click();
+  await expect(page.getByRole('button', { name: 'Preview', exact: true })).toHaveText('visibility');
+  await page.getByRole('button', { name: 'Preview', exact: true }).click();
   expect(await page.evaluate(() => window._openedUrl)).toBe('not-opened');
   await expect(page.locator('#file-modal-body iframe.fv-web-preview')).toBeVisible();
   await expect(page.getByRole('button', { name: 'Show source' })).toBeVisible();
@@ -1070,13 +1072,13 @@ test('html preview stays in file viewer and back returns to source', async ({ pa
   await expect(page.locator('#file-modal-body iframe.fv-web-preview')).toHaveCount(0);
   await expect(page.locator('#file-modal-body')).toContainText('<h1>Community</h1>');
 
-  await page.getByRole('button', { name: 'Preview' }).click();
+  await page.getByRole('button', { name: 'Preview', exact: true }).click();
   await expect(page.locator('#file-modal-body iframe.fv-web-preview')).toBeVisible();
   await page.getByRole('button', { name: 'Back' }).click();
   await expect(page.locator('#file-modal-body iframe.fv-web-preview')).toHaveCount(0);
   await expect(page.locator('#file-modal-body')).toContainText('<h1>Community</h1>');
 
-  await page.getByRole('button', { name: 'Preview' }).click();
+  await page.getByRole('button', { name: 'Preview', exact: true }).click();
   await expect(page.locator('#file-modal-body iframe.fv-web-preview')).toBeVisible();
   await page.evaluate(() => history.back());
   await expect(page.locator('#file-modal-body iframe.fv-web-preview')).toHaveCount(0);
