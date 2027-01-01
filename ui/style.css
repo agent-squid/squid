@@ -7627,7 +7627,9 @@ mark.search-kw-highlight {
 #desktop-keyboard .material-symbols-outlined { font-size: 1em; }
 
 .proc-popup-views { flex-wrap: wrap; }
-#preview-ports, .preview-list { display: grid; gap: var(--space-sm); }
+#preview-ports { display: grid; gap: var(--space-sm); }
+#preview-ports .preview-list { display: grid; gap: var(--space-xs); }
+#preview-ports .preview-list button { padding-block: var(--space-xs); }
 #preview-ports form { display: flex; gap: var(--space-sm); }
 #preview-ports input { min-width: 0; width: 8em; font: inherit; color: inherit; background: var(--bg); border: 1px solid var(--border); border-radius: var(--radius-sm); padding: var(--space-sm); }
 .local-preview-link .material-symbols-outlined { vertical-align: middle; font-size: 1em; }
