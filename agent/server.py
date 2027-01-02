@@ -3423,9 +3423,12 @@ async def get_session(topic: str, agent: str):
     topic = _normalize_topic_response(topic)
     if isinstance(topic, JSONResponse):
         return topic
-    if not get_agent(agent) and agent not in remote_squid.aliases():
+    if get_agent(agent):
+        stored = get_topic_session(topic, agent)
+    elif alias := remote_squid.aliases().get(agent):
+        stored = remote_squid.mirrored_session(topic, alias["destination"])
+    else:
         return JSONResponse({"error": f"agent not found: {agent}"}, status_code=404)
-    stored = get_topic_session(topic, agent)
     if not stored:
         return JSONResponse({"session_id": None, "cwd": None, "session_turn_count": 0})
     injected_context = get_session_injected_context(stored["session_id"])

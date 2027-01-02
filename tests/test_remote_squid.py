@@ -261,7 +261,7 @@ uvicorn.main()
         client = start(local)
         try:
             wait_for(lambda: rows(local, "SELECT id FROM chat_messages WHERE status='done' AND role='assistant'"))
-            assert rows(local, "SELECT substr(content,-5),session_id FROM chat_messages WHERE role='assistant'") == [("first", None)]
+            assert rows(local, "SELECT substr(content,-5),session_turn_index FROM chat_messages WHERE role='assistant'") == [("first", 1)]
             assert rows(remote, "SELECT count(*) FROM peer_requests") == [(1,)]
             edit = dict(prefix="desk", agent="testecho", name="echo_remote", enabled=False)
             assert client.post("/config/peers/aliases", json=edit).is_success
@@ -282,6 +282,10 @@ uvicorn.main()
             wait_for(lambda: not rows(local, "SELECT 1 FROM remote_turns WHERE json_type(payload,'$.attachments') IS NOT NULL"))
             sessions = rows(remote, "SELECT session_id FROM chat_messages WHERE role='assistant' ORDER BY id")
             assert sessions[0] == sessions[2] != sessions[1]
+            mirrored = client.get("/topics/one/session?agent=echo_remote").json()
+            assert mirrored["session_id"].startswith("remote-")
+            assert mirrored["session_id"] != sessions[0][0]
+            assert mirrored["session_turn_count"] == 2
             uid = rows(remote, "SELECT uid FROM peer_agents WHERE name='testecho'")[0][0]
             assert rows(local, "SELECT agent_uid FROM remote_turns") == [(uid,)] * 3
             assert rows(local, "SELECT count(*) FROM run_events WHERE event_type='stats'") == [(3,)]
@@ -302,6 +306,10 @@ uvicorn.main()
                 assert metadata["pins"] == [] and metadata["forwarded"]["host"] == "laptop"
                 assert metadata["forwarded"]["pins"][0]["user"] == "next"
                 assert json.loads(rows(local, f"SELECT context FROM chat_messages WHERE content='{prompt}'")[0][0])["pins"] == [pin]
+            after_pin = client.get("/topics/one/session?agent=echo_remote").json()
+            assert after_pin["session_id"] == mirrored["session_id"]
+            assert after_pin["session_turn_count"] == 4
+            assert after_pin["injected_ids"] == [pin]
             response = client.post("/chat", json=dict(agent="echo_remote", topic="sequence", message="sequence-test"))
             assert "declared" in response.text, response.text
             processes[-1].kill()
@@ -432,7 +440,8 @@ uvicorn.main()
             assert [r[2] for r in replayed[2:]] == ['desktop-chain', 'desktop root', 'desktop child',
                                                     'completed child', 'fail child', 'completed child']
             assert [r[1] for r in replayed[3:]] == [r[0] for r in replayed[2:-1]]
-            assert all(r[3] is None for r in replayed)
+            assert all(r[3] is None for r in replayed[::2])
+            assert all(r[3] == mirrored["session_id"] for r in replayed[1::2])
             assert rows(local, "SELECT count(*) FROM remote_turns r JOIN run_events e USING(msg_id) "
                                "WHERE json_extract(r.payload,'$.reverse') IS NOT NULL AND event_type='stats'") == [(3,)]
             assert rows(local, "SELECT count(*) FROM continuations") == [(0,)]
@@ -512,6 +521,58 @@ def test_forwarded_pin_source_distinguishes_unknown_agent_from_lookback():
     assert "From #source@_:" in peer.forwarded_prefix(pins, False)
 
 
+def test_mirrored_session_follows_current_host_lane(tmp_path, monkeypatch):
+    from agent import remote_squid as peer, stats_db as db
+    monkeypatch.setattr(db, "_DB_PATH", tmp_path / "db")
+    db.init_db()
+    record = dict(token="token", epoch="epoch", providers={"worker": "echo"},
+                  profiles={"worker": {"agent_uid": "current"}})
+    monkeypatch.setattr(peer, "pairing", lambda *_: record)
+    endpoint = "desk:443/worker"
+
+    def mirror(rid, sid, uid="current", **payload):
+        user = db.insert_user_message("topic", "alias", "prompt")
+        mid = db.insert_assistant_message("topic", "alias", user)
+        db.update_assistant_message(mid, "answer", sid)
+        with db._connection() as conn:
+            conn.execute("""INSERT INTO remote_turns(msg_id,endpoint,principal,payload,remote_id,agent_uid)
+                            VALUES (?,?,?,?,?,?)""",
+                         (mid, endpoint, peer.identity(record), json.dumps(payload), rid, uid))
+
+    mirror(20, "active", origin_epoch="origin")
+    mirror(10, "late-replay", reverse="link")
+    mirror(30, "loop", loop_passes=2)
+    mirror(40, "replaced", uid="old", origin_epoch="origin")
+    assert peer.mirrored_session("topic", endpoint)["session_id"] == "active"
+    mirror(50, "reply", reverse="link")
+    assert peer.mirrored_session("topic", endpoint)["session_id"] == "reply"
+    record["profiles"]["worker"]["agent_uid"] = "new"
+    assert peer.mirrored_session("topic", endpoint) is None
+
+
+def test_stats_arrive_during_snapshot(tmp_path, monkeypatch):
+    from agent import remote_squid as peer, stats_db as db
+    monkeypatch.setattr(db, "_DB_PATH", tmp_path / "db")
+    db.init_db()
+    mid = db.insert_assistant_message("topic", "agent", db.insert_user_message("topic", "agent", "prompt"))
+    get_message = db.get_message
+
+    def finish_after_read(msg_id):
+        row = get_message(msg_id)
+        if row["status"] == "pending":
+            db.ensure_session_turn_index(mid, "private")
+            db.insert_run_event(mid, 1, "stats", '{"session_id":"private","session_turn_count":1}')
+            db.update_assistant_message(mid, "answer", "private")
+        return row
+
+    monkeypatch.setattr(db, "get_message", finish_after_read)
+    live = peer.snapshot(mid, 0, "pairing")
+    assert live["events"][0][1] == "stats" and "final" not in live
+    assert live["session"]["count"] == 1
+    assert "private" not in json.dumps(live)
+    assert live["session"] == peer.snapshot(mid, 1, "pairing")["session"]
+
+
 def test_filtered_snapshot(tmp_path, monkeypatch):
     from agent import remote_squid as peer, stats_db as db
     monkeypatch.setattr(db, "_DB_PATH", tmp_path / "db")
@@ -524,7 +585,12 @@ def test_filtered_snapshot(tmp_path, monkeypatch):
     db.insert_run_event(mid, 4, "context", "secret")
     db.insert_run_event(mid + 1, 5, "text", "secret")
     db.update_assistant_message(mid, "final", "secret", context=json.dumps([tool]))
-    result = peer.snapshot(mid, 0)
+    result = peer.snapshot(mid, 0, "pairing")
+    assert result["session"]["count"] == 1
+    assert result["session"] != peer.snapshot(mid, 0, "other")["session"]
+    for bad in ({"key": "invalid", "count": 1}, {**result["session"], "count": True}):
+        with pytest.raises(ValueError):
+            peer._validate_snapshot(dict(result, session=bad), 0)
     assert "secret" not in json.dumps(result)
     assert [e[0] for e in result["events"]] == [2, 3]
     assert result["final"]["context"][0]["name"] == "Remote GitDiff"

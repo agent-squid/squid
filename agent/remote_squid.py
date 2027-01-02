@@ -91,7 +91,30 @@ def _tool(tool):
             "input": scrub(tool)}
 
 
-def snapshot(mid, cursor):
+def mirrored_session(topic, endpoint):
+    """Read display state without registering a resumable local harness session."""
+    host, agent = endpoint.split("/")
+    try:
+        record = pairing("outgoing", host)
+    except PermissionError:
+        return None
+    uid = record.get("profiles", {}).get(agent, {}).get("agent_uid")
+    provider = record.get("providers", {}).get(agent)
+    with db._connection() as conn:
+        # Match the lane register() will use. Replay can insert older host turns last.
+        sharing = shared_chat(conn, record, endpoint, topic, uid, provider)
+        row = conn.execute("""
+            SELECT m.session_id FROM chat_messages m JOIN remote_turns r ON r.msg_id=m.id
+            WHERE m.topic=? AND r.endpoint=? AND r.principal=? AND m.adhoc=0
+              AND (? IS NULL OR r.agent_uid=?)
+              AND (json_extract(r.payload,'$.origin_epoch') IS NOT NULL
+                   OR json_extract(r.payload,'$.reverse') IS NOT NULL)=?
+              AND m.session_id IS NOT NULL ORDER BY r.remote_id DESC LIMIT 1
+        """, (topic, endpoint, identity(record), uid, uid, sharing)).fetchone()
+    return dict(session_id=row[0], cwd=None) if row else None
+
+
+def snapshot(mid, cursor, pairing_token=None):
     row = db.get_message(mid)
     if not row:
         raise PermissionError
@@ -121,6 +144,18 @@ def snapshot(mid, cursor):
         times[str(event["seq"])] = event["created_at"]
         events.append([event["seq"], kind, payload])
     result = dict(remote_id=mid, events=events, times=times)
+    # Stats can land after get_message() but before the event query. Refresh
+    # only session metadata so a later completion cannot skip unseen events.
+    if (pairing_token and not row["adhoc"] and not row["session_turn_count"]
+            and any(kind == "stats" for _, kind, _ in events)):
+        current = db.get_message(mid)
+        if not current:
+            raise PermissionError
+        row["session_id"] = current["session_id"]
+        row["session_turn_count"] = current["session_turn_count"]
+    if pairing_token and not row["adhoc"] and row["session_id"] and row["session_turn_count"]:
+        key = hmac.new(pairing_token.encode(), b"session:" + row["session_id"].encode(), "sha256")
+        result["session"] = dict(key=key.hexdigest(), count=row["session_turn_count"])
     if row["status"] != "pending":
         result["final"] = dict(status=row["status"], completed_at=row["completed_at"], content=row["content"] or "",
                                context=[_tool(t) for t in json.loads(row.get("context") or "[]")],
@@ -500,7 +535,7 @@ async def serve(ws):
                 if db.mark_assistant_cancelled(mid, "Cancelled"):
                     server.dispatcher.drain_topic(db.get_message(mid)["topic"], msg_id=mid)
                     await asyncio.to_thread(server.kill_proc_by_msg_id, mid)
-            result = await asyncio.to_thread(snapshot, mid, int(frame["after"]))
+            result = await asyncio.to_thread(snapshot, mid, int(frame["after"]), token)
             recheck()
             if reverse:
                 step = peer_replay.authorize(principal, request)
@@ -735,6 +770,12 @@ def _validate_snapshot(result, cursor):
             or not 0 < result["remote_id"] < 2**63 or not isinstance(result.get("events"), list)
             or not isinstance(result.get("times", {}), dict)):
         raise ValueError
+    if "session" in result:
+        session = result["session"]
+        if (not isinstance(session, dict) or not isinstance(session.get("key"), str)
+                or not re.fullmatch("[0-9a-f]{64}", session["key"])
+                or type(session.get("count")) is not int or not 0 < session["count"] < 2**63):
+            raise ValueError
     for event in result["events"]:
         if not isinstance(event, list) or len(event) != 3:
             raise ValueError
@@ -827,6 +868,7 @@ async def observe(mid):
         row = db.get_message(mid)
         return row and row["status"] == "pending"
 
+    mirrored = None
     offline = False
     refused = ""
     while True:
@@ -972,6 +1014,17 @@ async def observe(mid):
                     if offline:
                         append("status", "Remote Squid reconnected.\n")
                     offline = False
+                    session = result.get("session")
+                    sid = None
+                    if session and not payload.get("adhoc"):
+                        sid = "remote-" + hashlib.sha256(
+                            (turn["principal"] + session["key"]).encode()).hexdigest()
+                        if session != mirrored:
+                            with db._connection() as conn:
+                                conn.execute("""UPDATE chat_messages SET session_id=?, session_turn_index=?
+                                                WHERE id=? AND adhoc=0 AND status='pending'""",
+                                             (sid, session["count"], mid))
+                            mirrored = session
                     for seq, kind, data in result["events"]:
                         if seq > cursor:
                             cursor = seq
@@ -981,6 +1034,8 @@ async def observe(mid):
                                     raise ValueError
                                 for key in ("quota_before", "quota_after", "quota_delta"):
                                     stats.pop(key, None)
+                                if sid:
+                                    stats.update(session_id=sid, session_turn_count=session["count"])
                                 original = json.loads(turn["payload"]).get("provider") or stats.get("provider")
                                 if original:
                                     stats["remote_provider"] = original
@@ -997,7 +1052,7 @@ async def observe(mid):
                         text = db.get_run_event_snapshot(mid)["text"] or ""
                         if final["content"].startswith(text) and len(final["content"]) > len(text):
                             append("text", final["content"][len(text):], final.get("completed_at"))
-                        db.update_assistant_message(mid, final["content"], None, final["status"],
+                        db.update_assistant_message(mid, final["content"], sid, final["status"],
                                                     context=json.dumps(final["context"]), status_raw=final.get("status_raw"),
                                                     completed_at=final.get("completed_at"))
                         ok = final["status"] == "done"
