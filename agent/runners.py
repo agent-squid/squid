@@ -20,7 +20,7 @@ import tempfile
 import time
 from typing import AsyncGenerator, Callable, List, Optional, Union
 
-from . import sandbox_home
+from . import config, sandbox_home
 from . import github_auth
 from .config import CLAUDE_PATH, CODEX_PATH, COPILOT_PATH, CURSOR_PATH, AGY_PATH, OPENCODE_PATH, PI_PATH, FIRST_BYTE_TIMEOUT, RESPONSE_TIMEOUT, NATIVE_SHELL_TIMEOUT, NATIVE_SHELL_SPOOL_DIR, PROXY_ENV
 
@@ -432,16 +432,32 @@ async def run_native_shell(
     async def stop_proc() -> None:
         if terminal:
             terminal.close()
+        async def drain_and_wait():
+            if proc.stdout:
+                while chunk := await proc.stdout.read(65536):
+                    if truncated:
+                        await spool_write(chunk)
+            await proc.wait()
+
         _signal_process_group(proc.pid, signal.SIGTERM)
         try:
-            await asyncio.wait_for(proc.wait(), timeout=2)
+            await asyncio.wait_for(drain_and_wait(), timeout=2)
         except asyncio.TimeoutError:
-            _signal_process_group(proc.pid, signal.SIGKILL)
-            await proc.wait()
-        if proc.stdout:
-            drained = await proc.stdout.read()
-            if drained and truncated:
-                await spool_write(drained)
+            if terminal:
+                _signal_process_group(proc.pid, signal.SIGKILL)
+            else:
+                # setpgrp made the shell the group leader. Its children can
+                # still hold stdout after the leader exits and getpgid fails.
+                try:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+            try:
+                await asyncio.wait_for(drain_and_wait(), timeout=2)
+            except asyncio.TimeoutError:
+                # A detached descendant may still own a copy of the pipe.
+                if proc.returncode is None:
+                    raise
 
     try:
         while True:
@@ -673,6 +689,11 @@ def _apply_topic_exports(env, overrides, *managed):
 
 def _child_env(extra_env: Optional[dict] = None) -> dict:
     env = os.environ.copy()
+    if config.linux_desktop_enabled():
+        env["DISPLAY"] = ":1"
+        env.pop("WAYLAND_DISPLAY", None)
+        # Provider-specific HOME overrides must still reach the X session.
+        env.setdefault("XAUTHORITY", str(Path.home() / ".Xauthority"))
     for name in ("SQUID_WATCH_CONTROL_TOKEN", "SQUID_INTERNAL_WATCH_CONTROL_DIGEST", "SQUID_TURN_TOKEN", "SQUID_CONTINUE_TOKEN", "SQUID_HISTORY_TOKEN", "SQUID_API_URL"):
         env.pop(name, None)
     if PROXY_ENV:

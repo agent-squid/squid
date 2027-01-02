@@ -3,7 +3,7 @@ const assert = require('node:assert/strict');
 const vm = require('node:vm');
 const source = require('node:fs').readFileSync('ui/desktop.js', 'utf8');
 
-function setup(sessionStorage = new Map(), showPopup = true) {
+function setup(sessionStorage = new Map(), showPopup = true, linux = false) {
   const elements = {};
   const element = id => elements[id] ||= {
     style: {}, classList: { toggle(_, value) { this.on = value; }, contains() { return this.on; } },
@@ -54,7 +54,7 @@ function setup(sessionStorage = new Map(), showPopup = true) {
   });
   vm.runInContext(source.replace(/await import\(.*?\)/, 'await ({ default: globalThis.RFB })'), context);
   const preview = window.desktopPreview, popup = element('proc-status-popup');
-  preview.available(true);
+  preview.available(true, linux);
   if (showPopup) preview.show(popup, preview.leave);
   return { transports, get timer() { return timer; }, advance(ms) { now += ms; }, get socket() { return socket; }, document, preview, popup, element, context,
     async frame() { await Promise.resolve(); socket.connect(); } };
@@ -974,4 +974,16 @@ test('desktop gestures blur only the prompt composer in view and control modes',
     pan.onpointercancel(point);
     assert.equal(document.activeElement, element('desktop-keys'));
   }
+});
+
+test('Linux desktop identifies the local VNC endpoint and retries view-only', async () => {
+  const env = setup(new Map(), true, true);
+  await Promise.resolve();
+  env.transports[0].onclose({ code: 4503 });
+  env.socket.ondisconnect();
+  assert.match(env.element('desktop-state').textContent, /127\.0\.0\.1:5901/);
+  await env.element('desktop-retry').onclick();
+  env.socket.connect();
+  assert.equal(env.element('desktop-state').textContent, 'Viewing Linux desktop');
+  assert.equal(env.socket.viewOnly, true);
 });

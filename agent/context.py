@@ -13,6 +13,7 @@ _CONDITIONS = {
     "protocol": {"oneshot-cli", "interactive-cli", "interactive-pty"},
     "worktree_isolated": {True, False},
     "native_shell": {True, False},
+    "linux_desktop": {True, False},
     "has_code_roots": {True, False},
 }
 _VARIABLE = re.compile(r"{{\s*([a-z_][a-z_0-9]*)\s*}}")
@@ -116,7 +117,7 @@ def runtime_templates() -> tuple[RuntimeTemplate, ...]:
     """Load and validate packaged policy once per process, before serving turns."""
     directory = files('agent').joinpath('runtime')
     templates = []
-    for name in ('oneshot', 'global', 'worktree'):
+    for name in ('oneshot', 'global', 'worktree', 'desktop'):
         template = load_template(
             directory.joinpath(name + '.md').read_text(encoding='utf-8'),
             f'agent/runtime/{name}.md',
@@ -144,6 +145,7 @@ def runtime_prompt(blocks: list[ContextBlock], prompt: str) -> str:
 def assemble_runtime(*, protocol: str = '', native_shell: bool = False,
                      code_roots=None, worktree_isolated: bool = False,
                      backing_roots=None) -> list[ContextBlock]:
+    from .config import linux_desktop_enabled
     roots = list(code_roots or [])
     backing = list(backing_roots or []) if worktree_isolated else []
     root_lines = ([f'{root}  (repo: {repo})' for root, repo in zip(roots, backing)]
@@ -153,6 +155,6 @@ def assemble_runtime(*, protocol: str = '', native_shell: bool = False,
         'backing_repos': ('Backing git repos:\n<squid_backing_repos>\n'
                           + '\n'.join(backing) + '\n</squid_backing_repos>\n') if backing else '',
     }
-    state = dict(protocol=protocol, native_shell=native_shell,
+    state = dict(linux_desktop=linux_desktop_enabled(), protocol=protocol, native_shell=native_shell,
                  worktree_isolated=worktree_isolated, has_code_roots=bool(roots))
     return select_blocks(runtime_templates(), state=state, values=values)

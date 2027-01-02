@@ -2,6 +2,7 @@ import getpass
 import hashlib
 import os
 import shutil
+import sys
 import tempfile
 from pathlib import Path
 from typing import Optional
@@ -11,6 +12,10 @@ from .config_lock import config_file_lock
 
 _USER_CONFIG = Path.home() / ".squid" / "squid.yaml"
 _EXAMPLE_CONFIG = Path(__file__).parent.parent / "config" / "squid.yaml.example"
+
+
+def linux_desktop_enabled() -> bool:
+    return sys.platform == "linux" and _cfg.get("server", {}).get("desktop_control") is True
 
 
 def _bootstrap_config() -> None:

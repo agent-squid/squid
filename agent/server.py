@@ -6753,6 +6753,7 @@ async def realtime_v1(websocket: WebSocket):
     await websocket.send_json({
         "v": 1, "type": "hello", "payload": {
             "desktop_control": desktop_preview.enabled(),
+            "linux_desktop": sys.platform == "linux",
             "supported_versions": list(_REALTIME_SUPPORTED_VERSIONS), "cursor": cursor,
             "replay_limit": _REALTIME_REPLAY_LIMIT,
             "replay_byte_limit": _REALTIME_REPLAY_BYTE_LIMIT,

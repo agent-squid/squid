@@ -82,7 +82,7 @@ def test_runtime_templates_cached_but_values_render_each_turn(monkeypatch):
     try:
         first = assemble_runtime(code_roots=['/first'])
         second = assemble_runtime(code_roots=['/second'])
-        assert len(loaded) == 3
+        assert len(loaded) == 4
         assert '/first' in first[0].content
         assert '/second' in second[0].content
     finally:
@@ -96,7 +96,7 @@ def test_bad_packaged_template_prevents_startup(monkeypatch, tmp_path, damage):
 
     runtime = tmp_path / 'runtime'
     runtime.mkdir()
-    for name in ('oneshot', 'global', 'worktree'):
+    for name in ('oneshot', 'global', 'worktree', 'desktop'):
         text = files('agent').joinpath(f'runtime/{name}.md').read_text()
         if name == 'worktree':
             if damage == 'metadata':

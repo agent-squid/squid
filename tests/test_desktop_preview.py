@@ -40,8 +40,21 @@ def test_control_defaults_on_for_mac_only(monkeypatch):
     settings["desktop_control"] = False
     assert not preview.enabled()
     monkeypatch.setattr(preview.sys, "platform", "linux")
-    settings["desktop_control"] = True
+    settings.clear()
     assert not preview.enabled()
+    settings["desktop_control"] = True
+    assert preview.enabled()
+    assert preview.display_layout() == []
+    from agent import runners, context
+    monkeypatch.setenv("WAYLAND_DISPLAY", "wayland-0")
+    env = runners._child_env()
+    assert env["DISPLAY"] == ":1" and "WAYLAND_DISPLAY" not in env
+    assert runners._child_env({"DISPLAY": ":2"})["DISPLAY"] == ":2"
+    assert "--headed" in context.assemble_runtime()[0].content
+    settings["desktop_control"] = False
+    assert not preview.enabled()
+    assert not context.assemble_runtime()
+    assert runners._child_env()["WAYLAND_DISPLAY"] == "wayland-0"
 
 
 @pytest.mark.parametrize("timeout,code", [(False, 1003), (True, 1008)])
@@ -79,7 +92,10 @@ def test_no_remote_target(app):
 
 
 @pytest.mark.parametrize("end,code", [("text", 1003), ("revoke", 1008), ("eof", 1000)])
-def test_vnc_bridge(app, monkeypatch, end, code):
+@pytest.mark.parametrize("platform,port_expected", [("darwin", 5900), ("linux", 5901)])
+def test_vnc_bridge(app, monkeypatch, end, code, platform, port_expected):
+    monkeypatch.setattr(preview.sys, "platform", platform)
+    monkeypatch.setattr(preview.config, "_cfg", {"server": {"desktop_control": True}})
     active = True
     monkeypatch.setattr(instance_auth.InstanceCredentials, "session_active", lambda *_: active)
 
@@ -104,7 +120,7 @@ def test_vnc_bridge(app, monkeypatch, end, code):
     screen = LocalScreen()
 
     async def connect(host, port):
-        assert (host, port) == ("127.0.0.1", 5900)
+        assert (host, port) == ("127.0.0.1", port_expected)
         screen.reader = asyncio.StreamReader()
         screen.reader.feed_data(b"RFB 003.008\n")
         return screen.reader, screen
@@ -126,6 +142,7 @@ def test_vnc_bridge(app, monkeypatch, end, code):
 def test_sleeping_displays_and_mirrored_follower(monkeypatch):
     from unittest.mock import Mock
 
+    monkeypatch.setattr(preview.sys, "platform", "darwin")
     cg = Mock()
     cg.CGGetActiveDisplayList.return_value = 0
 

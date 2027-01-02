@@ -573,6 +573,7 @@ window.desktopPreview = (() => {
   live.onclick = () => showStats(stats.hidden);
   const form = el('login'), user = el('user'), password = el('password');
   const control = el('control'), keys = el('keys'), keyboard = el('keyboard');
+  let host = 'Mac';
   let connection, popup, dismiss, enabled = false, pinned = false;
   const picker = el('display'), crop = el('crop');
   const typing = el('typing');
@@ -824,9 +825,9 @@ window.desktopPreview = (() => {
   function setControl(value) {
     const client = connection.client;
     client.viewOnly = !value;
-    control.title = value ? 'Controlling Mac · Switch to view only' : 'View only · Control Mac';
+    control.title = value ? `Controlling ${host} · Switch to view only` : `View only · Control ${host}`;
     control.setAttribute('aria-pressed', String(value));
-    state.textContent = value ? 'Controlling Mac' : 'Viewing Mac';
+    state.textContent = value ? `Controlling ${host}` : `Viewing ${host}`;
     keys.value = '';
     setMasked(false);
     typing.hidden = true;
@@ -840,7 +841,7 @@ window.desktopPreview = (() => {
   async function open() {
     close();
     panel.hidden = false;
-    state.textContent = 'Connecting to Mac…';
+    state.textContent = `Connecting to ${host}…`;
     const current = connection = {};
     try {
       if (!window.isSecureContext) return close('Use HTTPS or localhost for Screen Sharing.');
@@ -855,11 +856,11 @@ window.desktopPreview = (() => {
         control.disabled = true;
         picker.hidden = true;
         state.hidden = false;
-        state.textContent = 'Reconnecting to Mac…';
+        state.textContent = `Reconnecting to ${host}…`;
       }, () => {
         if (connection !== current) return;
         control.disabled = false;
-        state.textContent = 'Viewing Mac';
+        state.textContent = `Viewing ${host}`;
         state.hidden = !!layout;
         picker.hidden = !layout;
         current.client._requestFreshFrame();
@@ -873,7 +874,9 @@ window.desktopPreview = (() => {
       });
       socket.addEventListener('close', event => {
         if (event.code === 4503) {
-          current.error = 'A VNC server is required. On the Mac, open System Settings > General > Sharing, turn on Screen Sharing, then retry.';
+          current.error = host === 'Linux desktop'
+            ? 'Start the local VNC server on 127.0.0.1:5901 (display :1), then retry.'
+            : 'A VNC server is required. On the Mac, open System Settings > General > Sharing, turn on Screen Sharing, then retry.';
         }
       });
       // Discover displays during authentication so the first frame can be cropped.
@@ -902,7 +905,7 @@ window.desktopPreview = (() => {
         if (connection === current) fn(event);
       });
       on('credentialsrequired', event => {
-        state.textContent = 'Sign in to Mac Screen Sharing';
+        state.textContent = host === 'Mac' ? 'Sign in to Mac Screen Sharing' : 'Sign in to Linux VNC';
         user.hidden = user.disabled = !event.detail.types.includes('username');
         if (!user.hidden && !user.value && !password.value) {
           try { user.value = localStorage.getItem(usernameKey) || ''; } catch {}
@@ -911,7 +914,7 @@ window.desktopPreview = (() => {
         (user.hidden || user.value ? password : user).focus();
       });
       on('securityfailure', () => {
-        current.error = 'Mac rejected sign-in. Check credentials and Screen Sharing access.';
+        current.error = 'Desktop rejected sign-in. Check credentials and access.';
       });
       on('connect', () => {
         client._checkpoint();
@@ -936,7 +939,7 @@ window.desktopPreview = (() => {
       on('disconnect', () => {
         current.client = null;
         close(current.error || (live.hidden
-          ? 'Cannot connect. Check Screen Sharing on the Mac.' : 'Screen Sharing disconnected.'));
+          ? (host === 'Mac' ? 'Cannot connect. Check Screen Sharing on the Mac.' : 'Cannot connect. Check Linux VNC authentication.') : 'Screen Sharing disconnected.'));
       });
     } catch {
       if (connection === current) close('Cannot start Screen Sharing. Reload and retry.');
@@ -1077,7 +1080,8 @@ window.desktopPreview = (() => {
     },
     get enabled() { return enabled; },
     get inPopup() { return !!popup; },
-    available(value) {
+    available(value, linux = false) {
+      host = linux ? 'Linux desktop' : 'Mac';
       const newlyEnabled = value && !enabled;
       enabled = value;
       const button = document.getElementById('proc-status');

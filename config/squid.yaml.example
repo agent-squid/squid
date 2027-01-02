@@ -8,9 +8,10 @@ server:
   # config editor.
   host: "127.0.0.1"
   port: 8000
-  # Allow directly paired browsers to connect to local macOS Screen Sharing.
-  # Grants access to attempt full remote control. Restrict allowed users on the Mac.
-  # desktop_control: false  # Optional opt-out on macOS
+  # Directly paired browsers can attempt full desktop control.
+  # macOS defaults on (Screen Sharing). Linux defaults off. To opt in,
+  # run password-protected VNC on loopback display :1 and set true.
+  # desktop_control: false
 
 agent:
   first_byte_timeout: 600

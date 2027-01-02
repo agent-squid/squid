@@ -403,6 +403,38 @@ Useful for hitting a local model server from your phone or another machine
 on the tailnet without exposing it to the public internet or opening a
 router port.
 
+### Linux desktop and headed Playwright
+
+On a headless Linux host, run a persistent VNC desktop as the same user
+as Squid. Squid connects only to `127.0.0.1:5901` (X display `:1`).
+Every directly paired browser can attempt full control and see other
+topics’ windows after sign-in. Use a dedicated account, require a VNC
+password and keep the listener on loopback. Shore-only sessions cannot connect.
+
+For example, on Debian with [TigerVNC](https://manpages.debian.org/trixie/tigervnc-standalone-server/tigervncserver.1.en.html)
+and XFCE, use an unused display `:1`:
+
+```sh
+sudo apt install tigervnc-standalone-server tigervnc-tools xfce4 dbus-x11
+tigervncpasswd
+tigervncserver :1 -localhost yes -SecurityTypes VncAuth -- xfce
+```
+
+Set `desktop_control: true` under the existing `server:` section in
+`~/.squid/squid.yaml` and restart Squid. Open **Status → Desktop** or
+`/desk` in a paired browser and enter the VNC password. Viewing starts
+in read-only mode. Switching to control can interfere with a running test.
+
+Squid sets `DISPLAY=:1` for local agent processes and asks agents to run
+browser tests headed. Try `npx playwright test --headed`. Headless tests
+and separate `xvfb-run` displays stay invisible. If X authentication fails,
+check that Squid uses the session’s X authority file (usually `~/.Xauthority`).
+
+Squid does not start or stop TigerVNC. Start it before tests, even if the
+viewer is closed. After a reboot, restart the session or use a service.
+To disable access, set `desktop_control: false`, restart Squid and stop
+the desktop separately with `tigervncserver -kill :1` when finished.
+
 ### Mac Screen Sharing
 
 Desktop is available by default on macOS. It lets **every directly paired browser**

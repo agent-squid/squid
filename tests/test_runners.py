@@ -297,6 +297,22 @@ def test_native_shell_timeout_after_truncation_still_spools(tmp_path):
     assert spool_files[0].read_bytes()
 
 
+def test_native_shell_close_with_child_holding_stdout(tmp_path, monkeypatch):
+    monkeypatch.setenv("SHELL", "/bin/bash")
+
+    async def run():
+        # The parent exits on TERM while the child keeps the pipe open.
+        stream = run_native_shell(
+            """bash -c 'trap "" TERM; printf ready; exec sleep 12'; true""",
+            cwd=str(tmp_path), topic="ops",
+        )
+        assert await anext(stream) == "ready"
+        await asyncio.wait_for(stream.aclose(), 6)
+        assert not _proc_registry
+
+    asyncio.run(run())
+
+
 def test_native_shell_timeout_is_total_runtime(tmp_path):
     async def collect():
         chunks = []

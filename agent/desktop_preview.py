@@ -1,4 +1,4 @@
-"""Direct paired browsers only. Bridge binary RFB traffic to local Screen Sharing."""
+"""Direct paired browsers only. Bridge binary RFB traffic to a local VNC server."""
 import asyncio
 import secrets
 import sqlite3
@@ -14,7 +14,9 @@ from .desktop_scale import DesktopScale
 
 
 def enabled():
-    return sys.platform == "darwin" and config._cfg.get("server", {}).get("desktop_control", True) is True
+    return config.linux_desktop_enabled() or (
+        sys.platform == "darwin" and config._cfg.get("server", {}).get("desktop_control", True) is True
+    )
 
 
 _PROTOCOL = "squid-vnc-v1"
@@ -172,7 +174,8 @@ async def serve(ws: WebSocket):
             stream.deadline = None
     if stream is None:
         try:
-            reader, writer = await asyncio.wait_for(asyncio.open_connection("127.0.0.1", 5900), 5)
+            port = 5901 if config.linux_desktop_enabled() else 5900
+            reader, writer = await asyncio.wait_for(asyncio.open_connection("127.0.0.1", port), 5)
         except (OSError, asyncio.TimeoutError):
             await ws.close(code=4503, reason="Local VNC server unavailable")
             return
@@ -278,6 +281,8 @@ async def serve(ws: WebSocket):
 
 def display_layout():
     """Core Graphics uses top-left coordinates, including negative monitor origins."""
+    if sys.platform != "darwin":
+        return []
     import ctypes as ct
 
     class Rect(ct.Structure):

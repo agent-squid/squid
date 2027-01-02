@@ -52,7 +52,7 @@
   <link rel="stylesheet" href="/vendor/atom-one-dark.min.css" />
   <link rel="stylesheet" href="/vendor/xterm.css" />
   <link rel="stylesheet" href="/vendor/katex.min.css" />
-  <link rel="stylesheet" href="style.css?v=20261231-741" />
+  <link rel="stylesheet" href="style.css?v=20270102-742" />
   <script src="/vendor/highlight.min.js"></script>
   <script src="/vendor/katex.min.js"></script>
   <script src="/vendor/marked.min.js"></script>
@@ -392,7 +392,7 @@
           <div class="help-row"><code>/bad</code><span>toggle to show only marked bad responses</span></div>
           <div class="help-row"><code>/prompts</code><span>toggle to show only your prompts in history</span></div>
           <div class="help-row"><code>/status</code><span>toggle the Status tab</span></div>
-          <div class="help-row"><code>/desk</code><span>open Mac Screen Sharing</span></div>
+          <div class="help-row"><code>/desk</code><span>open remote desktop</span></div>
           <div class="help-row"><code>/flows</code><span>toggle the Flows tab</span></div>
           <div class="help-row"><code>/restart</code><span>restart the squid server — kills any in-flight prompts (confirms first)</span></div>
           <div class="help-row"><code>/refresh</code><span>hard refresh this browser tab — clears cache, server untouched</span></div>
@@ -509,12 +509,12 @@
 
     <!-- ── CHAT VIEW ─────────────────────────────────────────────────────── -->
     <div id="view-chat" class="view active">
-      <section id="desktop-preview" hidden aria-label="Mac Screen Sharing">
+      <section id="desktop-preview" hidden aria-label="Remote desktop">
         <div class="desktop-bar">
           <span class="desktop-status" role="status"><button type="button" id="desktop-live" aria-label="Live stream statistics" title="Live stream statistics" aria-controls="desktop-stats" aria-expanded="false" hidden>●</button><span id="desktop-state"></span><select id="desktop-display" aria-label="Display" hidden></select></span>
           <div class="desktop-actions">
             <button type="button" data-btn="secondary" id="desktop-retry" hidden>Retry</button>
-            <button type="button" class="composer-tool-btn" id="desktop-control" aria-label="Control Mac" aria-pressed="false" hidden>
+            <button type="button" class="composer-tool-btn" id="desktop-control" aria-label="Control desktop" aria-pressed="false" hidden>
               <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M2 12Q12 -4 22 12Q12 28 2 12Z"/><circle cx="12" cy="12" r="3"/></svg>
               <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 3l16 10-7 1-3 7Z"/></svg>
             </button>
@@ -530,7 +530,7 @@
         </div>
         <div id="desktop-stats" hidden></div>
         <form id="desktop-login" method="post" autocomplete="on" hidden>
-          <input id="desktop-user" name="username" autocomplete="username" placeholder="Mac username" aria-label="Mac username" autocapitalize="none" spellcheck="false" required>
+          <input id="desktop-user" name="username" autocomplete="username" placeholder="Username" aria-label="Username" autocapitalize="none" spellcheck="false" required>
           <input id="desktop-password" name="password" type="password" autocomplete="current-password" placeholder="Password" aria-label="Password" required>
           <button data-btn="primary" type="submit">Sign in</button>
         </form>
@@ -540,7 +540,7 @@
           <div id="desktop-cursor" hidden aria-hidden="true"><span id="desktop-cursor-dot"></span></div>
         </div>
         <div id="desktop-typing" hidden>
-          <input id="desktop-keys" type="text" data-1p-ignore data-lpignore="true" data-bwignore autocomplete="off" autocapitalize="none" autocorrect="off" spellcheck="false" enterkeyhint="send" placeholder="Type on Mac" aria-label="Type on Mac">
+          <input id="desktop-keys" type="text" data-1p-ignore data-lpignore="true" data-bwignore autocomplete="off" autocapitalize="none" autocorrect="off" spellcheck="false" enterkeyhint="send" placeholder="Type on desktop" aria-label="Type on desktop">
           <button id="desktop-mask" type="button" data-btn="secondary" aria-label="Hide typed text" aria-controls="desktop-keys">
             <svg width="1em" height="1em" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M2 12Q12 -4 22 12Q12 28 2 12Z"/><circle cx="12" cy="12" r="3"/><path id="desktop-slash" d="M3 3L21 21"/></svg>
           </button>
@@ -1174,7 +1174,7 @@
   <div id="app-tooltip"></div>
   <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.4/dist/chart.umd.min.js"></script>
   <script src="flow-lang.js?v=20261212-387"></script>
-  <script src="desktop.js?v=20261231-741"></script>
-  <script src="app.js?v=20261231-741"></script>
+  <script src="desktop.js?v=20270102-742"></script>
+  <script src="app.js?v=20270102-742"></script>
 </body>
 </html>

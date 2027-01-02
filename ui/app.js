@@ -4569,7 +4569,7 @@ const SQUID_COMMANDS = [
   { name: 'bad',        desc: 'toggle marked bad responses only',                     args: false },
   { name: 'prompts',     desc: 'toggle user prompts only',                            args: false },
   { name: 'status',       desc: 'show active processes panel',                        args: false },
-  { name: 'desk',         desc: 'open Mac Screen Sharing',       args: false },
+  { name: 'desk',         desc: 'open remote desktop',       args: false },
   { name: 'flows',        desc: 'show the Flows tab in the status popup',            args: false },
   { name: 'gh', desc: 'Repository GitHub accounts · /gh login to sign in', args: false },
   { name: 'login', desc: 'sign in to the selected agent', args: true },
@@ -11337,7 +11337,7 @@ const realtimeV1 = (() => {
       }
       armHeartbeat();
       if (frame.type === 'hello') {
-        globalThis.desktopPreview?.available(frame.payload?.desktop_control === true);
+        globalThis.desktopPreview?.available(frame.payload?.desktop_control === true, frame.payload?.linux_desktop === true);
         subscribe(needsSnapshot);
         needsSnapshot = false;
       }

@@ -1,9 +1,9 @@
 ---
 status: accepted
 date: 2026-12-29
-updated: 2026-12-30
+updated: 2027-01-02
 ---
-# 0067 Mac desktop access
+# 0067 Desktop access
 
 The initial read-only implementation streamed JPEGs from ScreenCaptureKit.
 It could show blank app windows and could not handle remote input. Desktop
@@ -13,11 +13,15 @@ now uses macOS Screen Sharing for a single shared desktop. See the
 ## Access boundary
 
 Desktop is available on macOS unless `server.desktop_control: false` is set.
-The Mac needs a local VNC server. A failed connection to it returns close
+Linux requires explicit `server.desktop_control: true` and a user-managed
+[virtual desktop](../../README.md#linux-desktop-and-headed-playwright).
+Local agents inherit display `:1` so headed tests can run before a viewer
+connects. Linux uses the full framebuffer without Core Graphics discovery.
+Both platforms need a local VNC server. A failed connection to it returns close
 code 4503 so the viewer can explain how to enable Screen Sharing.
 The direct realtime handshake advertises availability. The binary WebSocket
 at `/ws/desktop/vnc` independently requires a paired browser and matching
-origin. It rejects query parameters and only connects to 127.0.0.1:5900.
+origin. It rejects query parameters and only connects to loopback (macOS port 5900, Linux port 5901).
 Each viewer gets a separate TCP connection. Session revocation is checked
 every second, including while detached. With the squid-vnc-v1 WebSocket
 subprotocol, the server retains the Mac connection for up to 30 minutes
