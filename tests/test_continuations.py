@@ -694,6 +694,7 @@ async def test_continuation_notice_preserves_commands_and_guides_resumes(setup, 
             assert [item['source'] for item in instructions] == ['agent/runtime/launch-continuations.md']
             assert instructions[0]['delivery'] == 'injected'
             assert 'same ordered sequence' in instructions[0]['content']
+            assert 'project dependency maintenance uses host-executed `dependency_sync`' in instructions[0]['content']
             assert actual == instructions[0]['content'] + '\n\n' + prompt
         else:
             assert instructions == []

@@ -10,6 +10,6 @@ Squid supports one durable sequence of up to 30 follow-on steps after successful
 
 Include requested work that depends on a Git step in the same ordered sequence. For example, after a `backing_git` push in a direct human sequence, an `isolated` step can request re-review and check the PR when the original human request explicitly authorizes it. A successful step can report `"continue":false` to finish early, such as when the PR has merged.
 
-Requested dependency maintenance uses host-executed `dependency_sync` after sync; see `agentsquid continue --help`.
+Requested project dependency maintenance uses host-executed `dependency_sync` after sync; see `agentsquid continue --help`.
 
 For a human-requested one-time schedule, use the `schedule_create` MCP tool or add `run_at` to the JSON for `agentsquid continue create`. Supply an ISO 8601 timestamp with its UTC offset and an `isolated` prompt or ordered sequence. The schedule shares the turn’s durable sequence and starts after the specified time and successful sync. Use the continuation tools to inspect or cancel it.
